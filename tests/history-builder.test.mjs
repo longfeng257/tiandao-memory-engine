@@ -160,6 +160,30 @@ test('binding uses original object identity and processed-core indexes', () => {
     assert.equal(bindCoreHistory([f.fullChat[5]], f.fullChat)[0].sourceIndex, 5);
 });
 
+test('binding resolves unique metadata before a stale index and falls back when metadata is ambiguous', () => {
+    const f = fixture(3);
+    const sharedExtra = { marker: true };
+    f.fullChat[0].extra = sharedExtra;
+    assert.equal(bindCoreHistory([{ ...f.fullChat[0], index: 2, extra: sharedExtra }], f.fullChat)[0].sourceIndex, 0);
+
+    f.fullChat[2].extra = sharedExtra;
+    assert.equal(bindCoreHistory([{ ...f.fullChat[0], index: 2, extra: sharedExtra }], f.fullChat)[0].sourceIndex, 2);
+
+    f.fullChat[4].send_date = '2026-01-03T00:00:00Z';
+    f.fullChat[4].name = '旅人';
+    assert.equal(bindCoreHistory([{ ...f.fullChat[4], index: 0, extra: undefined }], f.fullChat)[0].sourceIndex, 4);
+});
+
+test('text fallback binds repeated messages in visible order', () => {
+    const fullChat = [
+        { is_user: true, mes: '重复内容' },
+        { is_user: false, mes: '角色回复' },
+        { is_user: true, mes: '重复内容' },
+    ];
+    const coreChat = [{ is_user: true, mes: '重复内容' }, { is_user: true, mes: '重复内容' }];
+    assert.deepEqual(bindCoreHistory(coreChat, fullChat).map(item => item.sourceIndex), [0, 2]);
+});
+
 test('cached fingerprints still detect edits beyond the first 120 characters', () => {
     const chat = [{ is_user: false, mes: 'a'.repeat(2000) + 'old' }];
     const first = buildChatMessageFingerprint(chat);

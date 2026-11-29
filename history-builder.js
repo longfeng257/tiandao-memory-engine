@@ -3,6 +3,41 @@ import { sanitizeSummaryFlourish, buildInjectedMemoryPrompt, buildRoundMessageIn
 
 const hasHistoricalFacts = hasSummaryFacts;
 
+function addNestedIndex(index, keys, item) {
+    let branch = index;
+    for (let i = 0; i < keys.length - 1; i++) {
+        let next = branch.get(keys[i]);
+        if (!next) branch.set(keys[i], next = new Map());
+        branch = next;
+    }
+    const key = keys.at(-1);
+    const bucket = branch.get(key);
+    if (bucket) bucket.push(item);
+    else branch.set(key, [item]);
+}
+
+function getNestedIndex(index, keys) {
+    let branch = index;
+    for (const key of keys) {
+        branch = branch?.get(key);
+        if (!branch) return undefined;
+    }
+    return branch;
+}
+
+function indexVisibleMessages(visible) {
+    const byExtra = new Map();
+    const byDateAndName = new Map();
+    const byText = new Map();
+    for (const item of visible) {
+        const message = item.message;
+        if (message.extra) addNestedIndex(byExtra, [message.is_user, message.extra], item);
+        if (message.send_date) addNestedIndex(byDateAndName, [message.is_user, message.send_date, message.name], item);
+        addNestedIndex(byText, [message.is_user, message.mes], item);
+    }
+    return { byExtra, byDateAndName, byText };
+}
+
 // Bind the host's preprocessed copies to source positions, never to filtered array offsets.
 export function bindCoreHistory(coreChat, fullChat, canUseTools = false, sourceMessages = null) {
     const identities = new Map(fullChat.map((message, index) => [message, index]));
@@ -10,18 +45,31 @@ export function bindCoreHistory(coreChat, fullChat, canUseTools = false, sourceM
         ? sourceMessages.filter(message => identities.has(message)).map(message => ({ message, index: identities.get(message) }))
         : fullChat.map((message, index) => ({ message, index }))
             .filter(({ message }) => message && (!message.is_system || (canUseTools && Array.isArray(message.extra?.tool_invocations))));
+    let visibleIndexes;
     let previous = -1;
     return coreChat.filter(message => !message?.extra?.suwei_history).map(message => {
         let sourceIndex = identities.get(message);
         if (sourceIndex === undefined) {
-            const candidates = visible.filter(item => item.message.is_user === message.is_user
-                && ((message.extra && item.message.extra === message.extra)
-                    || (message.send_date && item.message.send_date === message.send_date && item.message.name === message.name)));
-            if (candidates.length === 1) sourceIndex = candidates[0].index;
+            visibleIndexes ||= indexVisibleMessages(visible);
+            const candidates = new Set();
+            if (message.extra) {
+                for (const item of getNestedIndex(visibleIndexes.byExtra, [message.is_user, message.extra]) || []) {
+                    if (item.message.is_user === message.is_user && item.message.extra === message.extra) candidates.add(item);
+                }
+            }
+            if (message.send_date) {
+                for (const item of getNestedIndex(visibleIndexes.byDateAndName, [message.is_user, message.send_date, message.name]) || []) {
+                    if (item.message.is_user === message.is_user && item.message.send_date === message.send_date
+                        && item.message.name === message.name) candidates.add(item);
+                }
+            }
+            if (candidates.size === 1) sourceIndex = candidates.values().next().value.index;
         }
         if (sourceIndex === undefined && Number.isInteger(message.index)) sourceIndex = visible[message.index]?.index;
         if (sourceIndex === undefined) {
-            const match = visible.find(item => item.index > previous && item.message.is_user === message.is_user && item.message.mes === message.mes);
+            visibleIndexes ||= indexVisibleMessages(visible);
+            const match = (getNestedIndex(visibleIndexes.byText, [message.is_user, message.mes]) || [])
+                .find(item => item.index > previous && item.message.is_user === message.is_user && item.message.mes === message.mes);
             sourceIndex = match?.index;
         }
         if (sourceIndex !== undefined) previous = sourceIndex;
