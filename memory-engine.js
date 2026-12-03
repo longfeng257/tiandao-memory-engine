@@ -260,6 +260,11 @@ export function numOr(value, fallback) {
  */
 export function deepClone(obj) {
     if (!obj || typeof obj !== "object") return obj;
+    if (typeof globalThis.structuredClone === "function") {
+        try {
+            return globalThis.structuredClone(obj);
+        } catch (_) { /* 含不可克隆属性时回退 JSON 序列化 */ }
+    }
     return JSON.parse(JSON.stringify(obj));
 }
 
@@ -3161,34 +3166,39 @@ export async function retrieveRelevantArchivedMemories(settings, memoryData, que
     const activeL0Ids = new Set((memoryData.levels[0] || []).map(item => item.id));
     const retrievalFocus = String(options.focusQuery || queryText).toLowerCase();
     const retrievalIntent = currentFactQueryIntent(retrievalFocus);
-    const relevantState = Object.entries(memoryData.stateLedger?.characters || {})
-        .filter(([name, character]) => characterMentionedInQuery(name, character, retrievalFocus, retrievalIntent.addressing));
-    const candidates = memoryData.archivePool.filter(item => {
-        if (activeL0Ids.has(item.id)) return false;
-        if (!retrievalIntent.current) return true;
-        const itemEndRound = parseRoundRange(item.roundRange).end;
-        const itemText = String(item.text || '').toLowerCase();
-        return !relevantState.some(([name, character]) => {
-            const aliases = [...characterAliases(name, character)].map(alias => alias.toLowerCase());
-            const sourceRound = retrievalIntent.location ? numOr(character.locationRound, 0) : 0;
-            const addressRound = retrievalIntent.addressing ? numOr(character.addressingRound, 0) : 0;
-            const factRound = Math.max(sourceRound, addressRound);
-            return factRound > itemEndRound && factRound > 0
-                && aliases.some(alias => alias && itemText.includes(alias));
-        });
-    });
-    if (!candidates.length) return [];
     const focus = retrievalFocus;
     const intent = retrievalIntent;
     const names = [];
-    const stateMatches = [];
+    const namePairs = [];
+    const stateMatchChecks = [];
     for (const [name, character] of Object.entries(memoryData.stateLedger?.characters || {})) {
         const aliases = [...characterAliases(name, character)];
-        if (characterMentionedInQuery(name, character, focus, intent.addressing)) {
-            names.push(...aliases);
-            stateMatches.push([name, character]);
+        if (characterMentionedInQuery(name, character, retrievalFocus, retrievalIntent.addressing)) {
+            const lowerAliases = [];
+            for (const alias of aliases) {
+                if (!alias) continue;
+                names.push(alias);
+                const lower = String(alias).toLowerCase();
+                lowerAliases.push(lower);
+                namePairs.push([alias, lower]);
+            }
+            const sourceRound = retrievalIntent.location ? numOr(character.locationRound, 0) : 0;
+            const addressRound = retrievalIntent.addressing ? numOr(character.addressingRound, 0) : 0;
+            if (sourceRound > 0 || addressRound > 0) {
+                stateMatchChecks.push({ aliases: lowerAliases, factRound: Math.max(sourceRound, addressRound) });
+            }
         }
     }
+    const candidates = memoryData.archivePool.filter(item => {
+        if (activeL0Ids.has(item.id)) return false;
+        if (!retrievalIntent.current || !stateMatchChecks.length) return true;
+        const itemEndRound = parseRoundRange(item.roundRange).end;
+        const itemText = String(item.text || '').toLowerCase();
+        return !stateMatchChecks.some(check =>
+            check.factRound > itemEndRound && check.aliases.some(alias => itemText.includes(alias))
+        );
+    });
+    if (!candidates.length) return [];
     const expanded = [focus, ...new Set(names)].join(' ');
     const queryBigrams = extractBigramsAndTokens(expanded);
     const scored = candidates.map(item => {
@@ -3197,8 +3207,8 @@ export async function retrieveRelevantArchivedMemories(settings, memoryData, que
         const keywords = (item.keywords || []).filter(keyword => keyword && expanded.includes(String(keyword).toLowerCase()));
         if (keywords.length) { score += Math.min(3, keywords.length) * 0.45; reasons.push('关键词：' + keywords.slice(0, 3).join('、')); }
         const itemText = String(item.text || '').toLowerCase();
-        const alias = names.find(name => itemText.includes(String(name).toLowerCase()));
-        if (alias) { score += 0.25; reasons.push('人物别名：' + alias); }
+        const aliasPair = namePairs.find(([, lower]) => itemText.includes(lower));
+        if (aliasPair) { score += 0.25; reasons.push('人物别名：' + aliasPair[0]); }
         const tokens = getMemorySearchTokens(item);
         let overlap = 0;
         for (const token of queryBigrams) if (tokens.has(token)) overlap++;

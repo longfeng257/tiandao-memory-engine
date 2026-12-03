@@ -76,6 +76,7 @@ let chatLoadEpoch = 0;
 let visibilitySaveQueue = Promise.resolve();
 const pendingVisibilitySaves = new Map();
 const confirmedMemories = new WeakMap();
+const normalizedMemoryObjects = new WeakSet();
 let hostVisibilityModule;
 let swipePreviewTimer = null;
 let generationSetup = null;
@@ -124,6 +125,7 @@ const pendingStateSaves = new Map();
 let stagedPendingSave = null;
 
 function overwriteMemoryData(target, source) {
+    normalizedMemoryObjects.delete(target);
     for (const key of Object.keys(target)) delete target[key];
     Object.assign(target, clonePlainData(source));
 }
@@ -828,10 +830,15 @@ function getChatMemory() {
     if (!metadata.tiandao_memory) {
         metadata.tiandao_memory = createEmptyMemoryData();
     }
+    if (normalizedMemoryObjects.has(metadata.tiandao_memory)) {
+        if (!confirmedMemories.has(metadata)) confirmedMemories.set(metadata, clonePlainData(metadata.tiandao_memory));
+        return metadata.tiandao_memory;
+    }
     const previousStateStorageVersion = metadata.tiandao_memory.stateStorageVersion;
     const previousMemoryVersion = metadata.tiandao_memory.version;
     const previousCharacterNames = Object.keys(metadata.tiandao_memory.stateLedger?.characters || {}).join("\0");
     const memoryData = normalizeMemoryData(metadata.tiandao_memory);
+    normalizedMemoryObjects.add(memoryData);
     if (previousStateStorageVersion !== memoryData.stateStorageVersion
         || previousMemoryVersion !== memoryData.version) {
         scheduleChatSave();
@@ -1194,7 +1201,13 @@ function renderInjectionPreview() {
 }
 
 function clonePlainData(value) {
-    return value == null ? value : JSON.parse(JSON.stringify(value));
+    if (value == null || typeof value !== "object") return value;
+    if (typeof globalThis.structuredClone === "function") {
+        try {
+            return globalThis.structuredClone(value);
+        } catch (_) { /* 含不可克隆属性时回退 JSON 序列化 */ }
+    }
+    return JSON.parse(JSON.stringify(value));
 }
 
 async function buildL0GroupSummaryInput(chat, turns, settings, ctx) {
@@ -4133,15 +4146,19 @@ function renderFloatingWidgetUI({ forceLedger = false } = {}) {
     }
 
     if (!bodyInner) return;
-    const memoryBusy = recoveryBusy || Boolean(getPendingSummarySave()) || activeSummaryChats.has(getChatKey())
-        || pendingHierarchyEdits.has(getChatKey())
-        || (isBackfilling && activeBackfillChatKey === getChatKey());
-    const ledgerFreshness = getLedgerFreshness(memoryData);
-    const ledgerRenderKey = `${getChatKey()}|${getSTContext().name1 || ""}|${memoryBusy ? 1 : 0}|${JSON.stringify(ledgerFreshness)}|${JSON.stringify(memoryData.stateLedger || {})}`;
-    if (forceLedger || ledgerRenderKey !== lastLedgerRenderKey) {
-        bodyInner.innerHTML = buildLedgerHtml(memoryData, ledgerFreshness, { includeFreshness: false });
-        if (debugFreshness) debugFreshness.innerHTML = buildLedgerFreshnessHtml(ledgerFreshness, memoryBusy);
-        lastLedgerRenderKey = ledgerRenderKey;
+    const ledgerVisible = !document.getElementById("tiandao_tab_ledger_content")?.hidden && isWidgetExpanded;
+    const debugVisible = !document.getElementById("tiandao_tab_debug_content")?.hidden && isWidgetExpanded;
+    if (forceLedger || ledgerVisible || (debugFreshness && debugVisible)) {
+        const memoryBusy = recoveryBusy || Boolean(getPendingSummarySave()) || activeSummaryChats.has(getChatKey())
+            || pendingHierarchyEdits.has(getChatKey())
+            || (isBackfilling && activeBackfillChatKey === getChatKey());
+        const ledgerFreshness = getLedgerFreshness(memoryData);
+        const ledgerRenderKey = `${getChatKey()}|${getSTContext().name1 || ""}|${memoryBusy ? 1 : 0}|${JSON.stringify(ledgerFreshness)}|${JSON.stringify(memoryData.stateLedger || {})}`;
+        if (forceLedger || ledgerRenderKey !== lastLedgerRenderKey) {
+            bodyInner.innerHTML = buildLedgerHtml(memoryData, ledgerFreshness, { includeFreshness: false });
+            if (debugFreshness) debugFreshness.innerHTML = buildLedgerFreshnessHtml(ledgerFreshness, memoryBusy);
+            lastLedgerRenderKey = ledgerRenderKey;
+        }
     }
 
     // 时间线较重，只在剧情页可见时重建，避免每轮总结都刷新隐藏页签。

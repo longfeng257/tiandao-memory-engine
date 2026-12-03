@@ -494,12 +494,24 @@ export async function retrieveRawExcerpts(settings, memoryData, queryText, optio
     const focus = String(options.focusQuery || queryText).toLowerCase();
     const intent = currentFactQueryIntent(focus);
     const names = [];
-    const stateMatches = [];
+    const namePairs = [];
+    const stateMatchChecks = [];
     for (const [name, character] of Object.entries(memoryData.stateLedger?.characters || {})) {
         const aliases = [...characterAliases(name, character)];
         if (characterMentionedInQuery(name, character, focus, intent.addressing)) {
-            names.push(...aliases);
-            stateMatches.push([name, character]);
+            const lowerAliases = [];
+            for (const alias of aliases) {
+                if (!alias) continue;
+                names.push(alias);
+                const lower = String(alias).toLowerCase();
+                lowerAliases.push(lower);
+                namePairs.push([alias, lower]);
+            }
+            const locRound = intent.location ? numOr(character.locationRound, 0) : 0;
+            const addrRound = intent.addressing ? numOr(character.addressingRound, 0) : 0;
+            if (locRound > 0 || addrRound > 0) {
+                stateMatchChecks.push({ aliases: lowerAliases, factRound: Math.max(locRound, addrRound) });
+            }
         }
     }
     const expanded = [focus, ...new Set(names)].join(' ');
@@ -522,16 +534,13 @@ export async function retrieveRawExcerpts(settings, memoryData, queryText, optio
         const entryRound = roundForMessageIndex(options.roundIndex, entry.index);
         const textLower = text.toLowerCase();
         // For a current-state/usage question, a newer source-backed ledger value supersedes older raw wording.
-        if (intent.current && entryRound > 0 && stateMatches.some(([name, character]) => {
-            const aliases = [...characterAliases(name, character)].map(alias => alias.toLowerCase());
-            if (!aliases.some(alias => alias && textLower.includes(alias))) return false;
-            return (intent.location && numOr(character.locationRound, 0) > entryRound)
-                || (intent.addressing && numOr(character.addressingRound, 0) > entryRound);
-        })) continue;
+        if (intent.current && entryRound > 0 && stateMatchChecks.some(check =>
+            check.factRound > entryRound && check.aliases.some(alias => textLower.includes(alias))
+        )) continue;
         let score = 0;
         const reasons = [];
-        const alias = names.find(name => text.toLowerCase().includes(String(name).toLowerCase()));
-        if (alias) { score += 0.25; reasons.push('人物别名：' + alias); }
+        const aliasPair = namePairs.find(([, lower]) => textLower.includes(lower));
+        if (aliasPair) { score += 0.25; reasons.push('人物别名：' + aliasPair[0]); }
         const tokens = chunk.tokens;
         let overlap = 0;
         for (const token of queryBigrams) if (tokens.has(token)) overlap++;
