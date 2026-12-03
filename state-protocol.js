@@ -98,7 +98,7 @@ export function buildStateUpdateInstruction(baseRound = 0, mainResponse = false)
         time: '仅明确变化时填写', characters: { '沿用账本人物名': {
             canonicalName: '仅正文明确揭示或确认姓名时更新，键名沿用旧档', importance: 'supporting', importanceReason: '仅写值得跨轮追踪的具体剧情依据', named: true,
             growth: [{ key: '沿用该方面的稳定名称', dimension: 'cognition', target: '', state: '已成立的当前判断方式', evidence: '本段明确对话或持续行为依据' }],
-            location: '仅变化时填写', locationEvidence: '本段支持新地点的原文短句', addressing: '稳定的自称/说话者对对象称呼关系', addressingEvidence: '本段支持称呼变化的原文对话', statusAndAction: '只写可观察的事实', wear: '仅变化时填写',
+            location: '仅变化时填写', locationEvidence: '本段支持新地点的原文短句', addressing: '稳定的自称/说话者对对象称呼关系', addressingEvidence: '本段支持称呼变化的原文对话', statusAndAction: '只写可观察的事实', wear: '变化时填写身上实际穿着的完整衣着',
             inventoryAdd: ['新增非穿戴类道具，或同一道具的最新描述'], inventoryRemove: ['明确消耗、丢弃或转交的道具名'],
             removedItemsLockAdd: ['本段脱下的衣物或摘下的饰品及最新去向'], removedItemsLockRemove: ['明确重穿、重戴或转交的物品名'],
         } }, todosAdd: ['需要跨轮跟进的约定'], todosComplete: ['已完成约定的原文或 id'],
@@ -113,7 +113,7 @@ export function buildStateUpdateInstruction(baseRound = 0, mainResponse = false)
         '发言署名不代表剧情身份；追踪实际出场人物，也保留虽未出场但有明确持续关系和后续可用事实的场外人物；不创建旁白、系统或占位人物。',
         'characters 使用既有人物键名；仅符合收录条件的新人物可新增。可用标量字段：canonicalName、location、locationEvidence、addressing、addressingEvidence、statusAndAction、wear、viewTarget、viewTargetVisible、present、importance、importanceReason、named；aliases 可用字符串数组；growth 只填写有依据的新状态或变化项。',
         CHARACTER_MEMORY_RULES,
-        '物品增删使用 inventoryAdd、inventoryRemove、removedItemsLockAdd、removedItemsLockRemove；转交时分别更新双方。重新穿戴时移除卸下记录并更新 wear，不能凭旧锁否认之后的重戴。',
+        '物品增删使用 inventoryAdd、inventoryRemove、removedItemsLockAdd、removedItemsLockRemove；转交时分别更新双方。当同角色下存在多个同类物品（如不同编号、颜色的手机或戒指）时，删除或解锁指令必须附带区分信息，禁止只写裸名。重新穿戴时把物品写入 removedItemsLockRemove 并更新 wear；整套换装时 wear 写新衣着即可，上一身脱下的衣物由插件自动清除。',
         '私下所见只写对应角色的 viewTarget，禁止写入其他角色；不推测心理，不写氛围、升华、尚未回应或等待玩家。',
         'todosAdd 只含值得跨轮跟进的明确约定；todosComplete 沿用已有事项原文或 id。没有变化时 changes 返回 {}。',
         'baseRound 必须为 ' + baseRound + '，示例结构中的说明文字不是剧情事实，不得照抄：' + schema,

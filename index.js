@@ -485,18 +485,50 @@ function clearSwipeRepairTimer() {
     }
 }
 
+function buildRoundVisibilityFlags(chat) {
+    const flags = new Uint8Array(chat.length);
+    for (let i = 0; i < chat.length; i++) {
+        const message = chat[i];
+        flags[i] = (message?.is_user ? 1 : 0)
+            | (message?.is_system ? 2 : 0)
+            | (message?.extra?.tiandao_hidden ? 4 : 0);
+    }
+    return flags;
+}
+
+function roundVisibilityFlagsMatch(chat, flags) {
+    if (!flags || flags.length !== chat.length) return false;
+    for (let i = 0; i < chat.length; i++) {
+        const message = chat[i];
+        const flag = (message?.is_user ? 1 : 0)
+            | (message?.is_system ? 2 : 0)
+            | (message?.extra?.tiandao_hidden ? 4 : 0);
+        if (flags[i] !== flag) return false;
+    }
+    return true;
+}
+
 function getCachedRoundIndex(chat, includeNativeHidden = false) {
     if (!Array.isArray(chat)) {
         return buildRoundMessageIndex(chat, includeNativeHidden);
     }
     const cached = roundIndexCache.get(chat);
     const identity = getStateSaveKey(getSTContext());
-    const mask = chat.map(message => [Boolean(message?.is_user), Boolean(message?.is_system), Boolean(message?.extra?.tiandao_hidden)].join(":" )).join("|");
     if (cached?.includeNativeHidden === includeNativeHidden && cached.epoch === chatLoadEpoch
-        && cached.identity === identity && cached.mask === mask && cached.messages.length === chat.length
-        && cached.messages.every((message, index) => message === chat[index])) return cached.index;
+        && cached.identity === identity && cached.messages.length === chat.length
+        && cached.messages.every((message, index) => message === chat[index])
+        && roundVisibilityFlagsMatch(chat, cached.flags)) {
+        return cached.index;
+    }
     const index = buildRoundMessageIndex(chat, includeNativeHidden);
-    roundIndexCache.set(chat, { includeNativeHidden, index, epoch: chatLoadEpoch, identity, mask, messages: chat.slice() });
+    roundIndexCache.set(chat, {
+        includeNativeHidden,
+        index,
+        epoch: chatLoadEpoch,
+        identity,
+        flags: buildRoundVisibilityFlags(chat),
+        messages: chat.slice(),
+    });
     return index;
 }
 
@@ -1558,18 +1590,30 @@ globalThis.tiandaoMemoryInterceptor = async function (chat, _contextSize, abort,
 };
 
 // A loaded snapshot or a confirmed save grants hiding eligibility; in-flight drafts do not.
+function planningMemoryEntryKey(item) {
+    return `${item?.id ?? ""}\0${item?.roundRange ?? ""}\0${item?.startMessageId ?? ""}\0${item?.endMessageId ?? ""}\0${item?.text ?? ""}`;
+}
+
+function sameFarHistory(left, right) {
+    if (left === right) return true;
+    if (!left || !right || typeof left !== "object" || typeof right !== "object") return false;
+    return left.text === right.text
+        && left.earliestRound === right.earliestRound
+        && left.latestRound === right.latestRound
+        && left.updatedAt === right.updatedAt;
+}
+
 function getPlanningMemory(ctx, memory) {
     const saved = confirmedMemories.get(ctx.chatMetadata || window.chat_metadata);
     if (!saved) return memory;
-    const signature = item => JSON.stringify([item.id, item.roundRange, item.startMessageId, item.endMessageId, item.text]);
-    const archive = new Set((saved.archivePool || []).map(signature));
+    const archive = new Set((saved.archivePool || []).map(planningMemoryEntryKey));
     const levels = {};
     for (let level = 0; level <= 3; level++) {
-        const signatures = new Set((saved.levels?.[level] || []).map(signature));
-        levels[level] = (memory.levels?.[level] || []).filter(item => signatures.has(signature(item)));
+        const signatures = new Set((saved.levels?.[level] || []).map(planningMemoryEntryKey));
+        levels[level] = (memory.levels?.[level] || []).filter(item => signatures.has(planningMemoryEntryKey(item)));
     }
-    return { ...memory, archivePool: (memory.archivePool || []).filter(item => archive.has(signature(item))), levels,
-        farHistory: JSON.stringify(saved.farHistory) === JSON.stringify(memory.farHistory) ? memory.farHistory : {} };
+    return { ...memory, archivePool: (memory.archivePool || []).filter(item => archive.has(planningMemoryEntryKey(item))), levels,
+        farHistory: sameFarHistory(saved.farHistory, memory.farHistory) ? memory.farHistory : {} };
 }
 
 function updateVisibilityDom(chat, changes, rollback = false) {
@@ -1582,11 +1626,27 @@ function updateVisibilityDom(chat, changes, rollback = false) {
     try { getSTContext().swipe?.refresh?.(); } catch (_) { /* Optional in older hosts. */ }
 }
 
+function visibilityMatchesExpected(chat, expected) {
+    if (!Array.isArray(chat) || !Array.isArray(expected) || chat.length !== expected.length) return false;
+    for (let i = 0; i < chat.length; i++) {
+        const message = chat[i];
+        const snap = expected[i];
+        if (!message || !snap) return false;
+        if (Boolean(message.is_system) !== snap.is_system
+            || message.extra?.tiandao_hidden !== snap.tiandao_hidden
+            || message.extra?.suwei_auto_hide_opt_out !== snap.suwei_auto_hide_opt_out
+            || message.swipe_id !== snap.swipe_id
+            || buildChatMessageFingerprint([message])[0] !== snap.fingerprint) {
+            return false;
+        }
+    }
+    return true;
+}
+
 function queueVisibilitySave(ctx, changes) {
     const key = getStateSaveKey(ctx), chat = ctx.chat;
     const isActive = captureChatSaveIdentity(ctx, ctx.chatMetadata || window.chat_metadata);
     const expected = chat.map(visibilitySnapshot);
-    const fingerprint = JSON.stringify(expected);
     const prior = pendingVisibilitySaves.get(key);
     if (prior?.isActive()) {
         const merged = new Map(prior.changes.filter(change => chat[change.index] === change.message).map(change => [change.message, change]));
@@ -1596,10 +1656,11 @@ function queueVisibilitySave(ctx, changes) {
         }
         changes = [...merged.values()].sort((left, right) => left.index - right.index);
     }
-    const job = { changes, expected, isActive, fingerprint, status: "pending" };
+    const priorUnchanged = Boolean(prior && visibilityMatchesExpected(chat, prior.expected));
+    const job = { changes, expected, isActive, status: "pending" };
     pendingVisibilitySaves.set(key, job);
     const valid = () => pendingVisibilitySaves.get(key) === job && isActive()
-        && JSON.stringify(chat.map(visibilitySnapshot)) === fingerprint;
+        && visibilityMatchesExpected(chat, expected);
     visibilitySaveQueue = visibilitySaveQueue.then(async () => {
         if (!valid()) return;
         let hideRange = ctx.hideChatMessageRange;
@@ -1618,7 +1679,7 @@ function queueVisibilitySave(ctx, changes) {
             }
         } : typeof ctx.saveChat === "function" ? () => ctx.saveChat() : null;
         // A transient readback failure must be retryable without writing the same chat again.
-        let result = prior?.fingerprint === fingerprint
+        let result = priorUnchanged
             ? await readPersistedMessageVisibility(ctx, expected, globalThis.fetch, null, valid) : null;
         if (!valid()) return;
         if (!result || result.status === CHAT_PERSISTENCE_STATUS.failed) {
@@ -1665,7 +1726,7 @@ function syncHiddenMessagesState({ generationType = "", restoreOnly = false } = 
     } else {
         const pending = pendingVisibilitySaves.get(getStateSaveKey(ctx));
         if (pending && (pending.status === CHAT_PERSISTENCE_STATUS.unknown || !pending.isActive()
-            || pending.fingerprint !== JSON.stringify(chat.map(visibilitySnapshot)))) queueVisibilitySave(ctx, []);
+            || !visibilityMatchesExpected(chat, pending.expected))) queueVisibilitySave(ctx, []);
     }
     return result.restored;
 }
@@ -3739,8 +3800,20 @@ function initFloatingWidget() {
         renderStoryTimeline();
     });
     document.getElementById("tiandao_story_page_timeline")?.addEventListener("click", event => {
-        const button = event.target.closest("[data-pin-memory]");
-        if (button) updateMemoryPin(Number(button.dataset.pinMemory), button);
+        const pinButton = event.target.closest("[data-pin-memory]");
+        if (pinButton) {
+            updateMemoryPin(Number(pinButton.dataset.pinMemory), pinButton);
+            return;
+        }
+        const actionBtn = event.target.closest("[data-story-action]");
+        if (!actionBtn) return;
+        const action = actionBtn.dataset.storyAction;
+        const lvl = Number(actionBtn.dataset.lvl);
+        const idx = Number(actionBtn.dataset.idx);
+        if (action === "edit") window.tiandaoEditStoryEntry?.(lvl, idx);
+        else if (action === "resummarize") window.tiandaoResummarizeStoryEntry?.(lvl, idx);
+        else if (action === "save") window.tiandaoSaveStoryEntry?.(lvl, idx);
+        else if (action === "cancel") window.tiandaoCancelStoryEntry?.();
     });
     const storyRecoverBtn = document.getElementById("tiandao_story_recover_btn");
     if (storyRecoverBtn) storyRecoverBtn.addEventListener("click", recoverPendingSummaries);
@@ -4518,18 +4591,18 @@ function buildTimelineHtml(memoryData) {
                     <span class="tiandao-lvl ${badgeClass}">L${lvl}</span>
                     <span class="tiandao-round">第 ${escapeHTML(item.roundRange)} 轮 · ${kindText}</span>
                     ${pinButton}
-                    <button type="button" class="tiandao-entry-edit-btn" ${idx < 0 ? "hidden" : ""} title="编辑这条剧情总结" onclick="window.tiandaoEditStoryEntry(${lvl}, ${idx})">
+                    <button type="button" class="tiandao-entry-edit-btn" ${idx < 0 ? "hidden" : ""} title="编辑这条剧情总结" data-story-action="edit" data-lvl="${lvl}" data-idx="${idx}">
                         <i class="fa-solid fa-pen"></i>
                     </button>
-                    <button type="button" class="tiandao-entry-resummarize-btn" ${idx < 0 ? "hidden" : ""} title="只重新总结这条对应的轮次" onclick="window.tiandaoResummarizeStoryEntry(${lvl}, ${idx})">
+                    <button type="button" class="tiandao-entry-resummarize-btn" ${idx < 0 ? "hidden" : ""} title="只重新总结这条对应的轮次" data-story-action="resummarize" data-lvl="${lvl}" data-idx="${idx}">
                         <i class="fa-solid fa-arrows-rotate"></i>
                     </button>
                 </div>
-                <div class="tiandao-entry-text">${escapeHTML(sanitizeSummaryFlourish(item.text, 4000))}</div>
+                <div class="tiandao-entry-text">${escapeHTML(sanitizeSummaryFlourish(item.text))}</div>
             </div>`;
     };
 
-    const farHistoryText = sanitizeSummaryFlourish(memoryData.farHistory?.text, 8000);
+    const farHistoryText = sanitizeSummaryFlourish(memoryData.farHistory?.text);
     if (farHistoryText && !storyViewRange && storyMemoryScope === "active" && !storySearchQuery.trim()) {
         entries.push({ kind: "far", item: farHistoryText });
     }
@@ -4639,10 +4712,10 @@ window.tiandaoEditStoryEntry = (lvl, idx) => {
     editor.innerHTML = `
         <textarea class="tiandao-entry-editor-input" spellcheck="false">${escapeHTML(item.text ?? "")}</textarea>
         <div class="tiandao-entry-editor-actions">
-            <button type="button" class="tiandao-btn tiandao-btn-sm tiandao-btn-primary" onclick="window.tiandaoSaveStoryEntry(${lvl}, ${idx})">
+            <button type="button" class="tiandao-btn tiandao-btn-sm tiandao-btn-primary" data-story-action="save" data-lvl="${lvl}" data-idx="${idx}">
                 <i class="fa-solid fa-check"></i> 保存
             </button>
-            <button type="button" class="tiandao-btn tiandao-btn-sm" onclick="window.tiandaoCancelStoryEntry()">
+            <button type="button" class="tiandao-btn tiandao-btn-sm" data-story-action="cancel">
                 <i class="fa-solid fa-xmark"></i> 取消
             </button>
         </div>`;

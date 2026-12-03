@@ -10,6 +10,8 @@ const engineSource = readFileSync(join(root, "memory-engine.js"), "utf8");
 const styleSource = readFileSync(join(root, "style.css"), "utf8");
 const historySource = readFileSync(join(root, "history-builder.js"), "utf8");
 const backupSource = readFileSync(join(root, "memory-backup.js"), "utf8");
+const sanitizerSource = readFileSync(join(root, "summary-sanitizer.js"), "utf8");
+const llmClientSource = readFileSync(join(root, "llm-client.js"), "utf8");
 
 test("dashboard is focused on story state while diagnostics have their own tab", () => {
     const dashboardStart = indexSource.indexOf('id="tiandao_tab_ledger_content"');
@@ -128,10 +130,11 @@ test("API controls expose retry and JSON mode without an output token cap", () =
     assert.match(indexSource, /bindInput\("tiandao_stream_mode", "streamMode"\)/);
     assert.match(engineSource, /requestTimeoutSeconds:\s*""/);
     assert.match(engineSource, /streamMode:\s*"non_stream"/);
-    assert.match(engineSource, /resolveLlmRequestTimeoutMs/);
-    assert.match(engineSource, /readStreamingChatCompletion/);
+    assert.match(llmClientSource, /resolveLlmRequestTimeoutMs/);
+    assert.match(llmClientSource, /readStreamingChatCompletion/);
     assert.doesNotMatch(indexSource, /id="tiandao_max_tokens"/);
     assert.doesNotMatch(engineSource, /max_tokens:\s*numOr/);
+    assert.doesNotMatch(llmClientSource, /max_tokens:\s*numOr/);
 });
 
 test("after_reply path fills older gaps before archiving the new reply", () => {
@@ -155,7 +158,8 @@ test("character private views are escaped and injected as isolated data", () => 
 
 test("parse failure logs no raw story excerpt", () => {
     assert.doesNotMatch(engineSource, /JSON parse failed:.*slice\(0, 300\)/);
-    assert.match(engineSource, /JSON parse failed/);
+    assert.doesNotMatch(sanitizerSource, /JSON parse failed:.*slice\(0, 300\)/);
+    assert.match(sanitizerSource, /JSON parse failed/);
 });
 
 test("widget exposes porcelain and journal themes with porcelain as default", () => {

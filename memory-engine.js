@@ -1,5 +1,50 @@
 import { createPromptTextReader, isStoryMessage } from "./host-prompt.js";
 import { buildStateUpdateInstruction, parseStateUpdateJson, stripStateUpdateBlocks } from "./state-protocol.js";
+import { safeParseJSON, SUMMARY_FACTS_ONLY_RULE, sanitizeSummaryFlourish } from "./summary-sanitizer.js";
+export { safeParseJSON, SUMMARY_FACTS_ONLY_RULE, sanitizeSummaryFlourish } from "./summary-sanitizer.js";
+import {
+    TIMEOUT_COMPLETION_CODES,
+    NON_RETRYABLE_COMPLETION_CODES,
+    diagnostics,
+    getRuntimeDiagnostics,
+    createAbortError,
+    throwIfAborted,
+    resolveLlmRequestTimeoutMs,
+    fetchWithTimeout,
+    readResponseText,
+    maskSensitiveText,
+    callIndependentLLM,
+} from "./llm-client.js";
+export {
+    getRuntimeDiagnostics,
+    resolveLlmRequestTimeoutMs,
+    fetchWithTimeout,
+    readResponseText,
+    maskSensitiveText,
+    callIndependentLLM,
+} from "./llm-client.js";
+import {
+    resolveEmbeddingModelName,
+    extractBigramsAndTokens,
+    getEmbeddingVector,
+    rawVectorMemoryActive,
+    sanitizeRawVectors,
+    getEmbeddingVectors,
+    embedArchivedRawVectors,
+    reconcileRawVectorsAfterDeletion,
+    characterAliases,
+    currentFactQueryIntent,
+    characterMentionedInQuery,
+    retrieveRawExcerpts,
+} from "./raw-vectors.js";
+export {
+    resolveEmbeddingModelName,
+    getEmbeddingVector,
+    rawVectorMemoryActive,
+    getEmbeddingVectors,
+    embedArchivedRawVectors,
+    reconcileRawVectorsAfterDeletion,
+} from "./raw-vectors.js";
 
 import { CHARACTER_MEMORY_RULES, CHARACTER_CONTINUITY_RULES, normalizeCharacterMemory, normalizeGrowth, mergeGrowth, shouldTrackCharacter, formatCharacterGrowth, rebaseGrowthStorage, isGenericCharacterAlias, characterDisplayName } from "./character-memory.js";
 export { formatCharacterGrowth, characterDisplayName } from "./character-memory.js";
@@ -62,17 +107,9 @@ export const DEFAULT_SETTINGS = {
     // Generation always replaces the native chatHistory block; no depth/role settings.
 };
 
-const LLM_REQUEST_TIMEOUT_MS = 600_000;
-const EMBEDDING_REQUEST_TIMEOUT_MS = 15_000;
-const RESPONSE_BODY_TIMEOUT_MS = 600_000;
-const MAX_LLM_REQUEST_TIMEOUT_MS = 24 * 60 * 60 * 1000;
-const MAX_COMPLETION_RESPONSE_CHARS = 1_000_000;
-const MAX_JSON_SCAN_CHARS = 2_000_000;
-const MAX_JSON_CANDIDATES = 20;
-const MAX_RAW_VECTORS = 500; // 原文向量上限：超出后按均匀采样保留，控制聊天元数据体积
-const RAW_VECTOR_BATCH_SIZE = 24; // 单次 /embeddings 请求携带的原文块数
-const RAW_VECTOR_TIMEOUT_PER_ITEM_MS = 2500; // 批量嵌入对每条原文放宽的超时预算（慢渠道/本地推理友好）
 const MAX_MEMORY_LEVEL = 3;
+const MAX_SUMMARY_SAVE_CHARS = 4000;
+const MAX_FAR_HISTORY_SAVE_CHARS = 8000;
 const ACTIVE_LEVEL_MIN_KEEP = { 0: 6, 1: 4, 2: 3 };
 const TOP_LEVEL_ANCHOR_COUNT = 4;
 const TOP_LEVEL_RECENT_COUNT = 12;
@@ -80,34 +117,8 @@ const TOP_LEVEL_ACTIVE_CAP = TOP_LEVEL_ANCHOR_COUNT + TOP_LEVEL_RECENT_COUNT;
 const TODO_LIMIT = 8;
 const STATE_KEYFRAME_INTERVAL = 20;
 const STATE_STORAGE_VERSION = 2;
-const DEFAULT_EMBEDDING_MODEL = "BAAI/bge-m3";
-const embeddingFailures = new Map();
-const queryEmbeddingCache = new Map();
 const pendingBackfillSaves = new WeakMap();
 const QUERY_CACHE_TTL_MS = 10 * 60_000;
-const diagnostics = {
-    requests: 0, completed: 0, failed: 0, aborted: 0, summaryRetries: 0,
-    durationMs: 0, promptTokens: 0, completionTokens: 0, usageKnown: 0, usageUnknown: 0,
-    embeddingRequests: 0, embeddingCacheHits: 0, lastEmbeddingFailure: null,
-};
-
-export function getRuntimeDiagnostics() {
-    return { ...diagnostics, lastEmbeddingFailure: diagnostics.lastEmbeddingFailure ? { ...diagnostics.lastEmbeddingFailure } : null };
-}
-
-function embeddingServiceKey(settings) {
-    return JSON.stringify([String(settings.embeddingApiUrl || "").trim().replace(/\/+$/, ""),
-        resolveEmbeddingModelName(settings), String(settings.embeddingApiKey || "").trim()]);
-}
-const jsonModeUnsupported = new Set();
-const streamUnsupported = new Set();
-const TIMEOUT_COMPLETION_CODES = new Set(["REQUEST_TIMEOUT", "RESPONSE_TIMEOUT"]);
-const NON_RETRYABLE_COMPLETION_CODES = new Set([
-    ...TIMEOUT_COMPLETION_CODES,
-    "EMPTY_STREAM_CONTENT",
-    "STREAM_PARSE_ERROR",
-    "RESPONSE_TOO_LARGE",
-]);
 const memorySearchTokenCache = new WeakMap();
 const itemIdentityCache = new Map();
 const MAX_ITEM_IDENTITY_CACHE = 2048;
@@ -166,32 +177,6 @@ export function buildChatMessageFingerprint(chat, normalizePluginHidden = false)
     });
 }
 
-function createAbortError() {
-    const error = new Error("总结已停止");
-    error.name = "AbortError";
-    return error;
-}
-
-function throwIfAborted(signal) {
-    if (signal?.aborted) throw createAbortError();
-}
-
-/**
- * 独立总结 API 的单阶段等待上限（响应头与响应体各一次）。
- * 留空使用内置默认值；0 或负数表示不设超时，由用户在总结进度框里手动停止。
- */
-export function resolveLlmRequestTimeoutMs(settings = {}) {
-    const raw = String(settings?.requestTimeoutSeconds ?? "").trim();
-    if (raw === "") return LLM_REQUEST_TIMEOUT_MS;
-    const seconds = Number(raw);
-    if (!Number.isFinite(seconds)) return LLM_REQUEST_TIMEOUT_MS;
-    if (seconds <= 0) return 0;
-    return Math.min(
-        MAX_LLM_REQUEST_TIMEOUT_MS,
-        Math.max(1000, Math.round(seconds * 1000)),
-    );
-}
-
 function sleepWithAbort(delayMs, signal) {
     if (delayMs <= 0) return Promise.resolve();
     return new Promise((resolve, reject) => {
@@ -218,202 +203,6 @@ function isSafeObjectKey(name) {
         && name.length <= 100
         && !["__proto__", "prototype", "constructor"].includes(name);
 }
-
-/**
- * 浏览器端带超时的 fetch。SillyTavern 的独立 API 或 Embedding 卡住时，
- * 不能让总结队列永久挂起。
- */
-export async function fetchWithTimeout(
-    url,
-    options = {},
-    timeoutMs = LLM_REQUEST_TIMEOUT_MS,
-    externalSignal = null,
-) {
-    throwIfAborted(externalSignal);
-    const controller = new AbortController();
-    let timedOut = false;
-    let rejectExternalAbort = null;
-    let rejectTimeout = null;
-    const externalAbortPromise = externalSignal
-        ? new Promise((_, reject) => {
-            rejectExternalAbort = reject;
-        })
-        : new Promise(() => {});
-    const timeoutPromise = timeoutMs > 0
-        ? new Promise((_, reject) => {
-            rejectTimeout = reject;
-        })
-        : new Promise(() => {});
-    const onExternalAbort = () => {
-        controller.abort();
-        rejectExternalAbort?.(createAbortError());
-    };
-    externalSignal?.addEventListener?.("abort", onExternalAbort, { once: true });
-    if (externalSignal?.aborted) onExternalAbort();
-    const timer = timeoutMs > 0
-        ? setTimeout(() => {
-            timedOut = true;
-            controller.abort();
-            rejectTimeout?.(new Error(`请求超时（${Math.round(timeoutMs / 1000)} 秒）`));
-        }, timeoutMs)
-        : null;
-    try {
-        return await Promise.race([
-            fetch(url, { ...options, signal: controller.signal }),
-            externalAbortPromise,
-            timeoutPromise,
-        ]);
-    } catch (error) {
-        if (externalSignal?.aborted) {
-            throw createAbortError();
-        }
-        if (timedOut) {
-            const error = new Error(`请求超时（${Math.round(timeoutMs / 1000)} 秒）`);
-            error.code = "REQUEST_TIMEOUT";
-            throw error;
-        }
-        throw error;
-    } finally {
-        if (timer !== null) clearTimeout(timer);
-        externalSignal?.removeEventListener?.("abort", onExternalAbort);
-    }
-}
-
-/**
- * fetch() resolve 只代表响应头已到，部分代理会继续挂住响应体。
- * 这里单独给 text()/json() 的读取过程加超时和外部取消。
- */
-export async function readResponseText(
-    response,
-    timeoutMs = RESPONSE_BODY_TIMEOUT_MS,
-    externalSignal = null,
-) {
-    throwIfAborted(externalSignal);
-    const canReadText = typeof response?.text === "function";
-    const canReadStream = typeof response?.body?.getReader === "function";
-    if (!response || (!canReadText && !canReadStream)) return "";
-    const contentLength = Number(response.headers?.get?.("content-length"));
-    if (Number.isFinite(contentLength)
-        && contentLength > MAX_COMPLETION_RESPONSE_CHARS * 4) {
-        throw createStreamError(
-            "独立 API 响应内容过大，已中止；请检查渠道或改用非流式",
-            "RESPONSE_TOO_LARGE",
-        );
-    }
-    let reader = null;
-    if (canReadStream) {
-        try {
-            reader = response.body.getReader();
-        } catch (_) {
-            reader = null;
-        }
-    }
-    const decoder = reader ? new TextDecoder() : null;
-
-    let timedOut = false;
-    let rejectExternalAbort = null;
-    let rejectTimeout = null;
-    const externalAbortPromise = externalSignal
-        ? new Promise((_, reject) => {
-            rejectExternalAbort = reject;
-        })
-        : new Promise(() => {});
-    const timeoutPromise = new Promise((_, reject) => {
-        rejectTimeout = reject;
-    });
-    const cancelResponseBody = () => {
-        try {
-            const cancellation = reader
-                ? reader.cancel?.()
-                : response.body?.cancel?.();
-            cancellation?.catch?.(() => {});
-        } catch (_) {
-            // 流已被读取端锁定时无法取消，仍拒绝等待并让上层结束任务。
-        }
-    };
-    const onExternalAbort = () => {
-        cancelResponseBody();
-        rejectExternalAbort?.(createAbortError());
-    };
-    externalSignal?.addEventListener?.("abort", onExternalAbort, { once: true });
-    if (externalSignal?.aborted) onExternalAbort();
-    const timer = timeoutMs > 0
-        ? setTimeout(() => {
-            timedOut = true;
-            cancelResponseBody();
-            rejectTimeout?.(new Error(`响应体读取超时（${Math.round(timeoutMs / 1000)} 秒）`));
-        }, timeoutMs)
-        : null;
-
-    try {
-        if (reader) {
-            let text = "";
-            while (true) {
-                const chunk = await Promise.race([
-                    reader.read(),
-                    externalAbortPromise,
-                    timeoutPromise,
-                ]);
-                if (externalSignal?.aborted) throw createAbortError();
-                if (timedOut) {
-                    throw createStreamError(
-                        `响应体读取超时（${Math.round(timeoutMs / 1000)} 秒）`,
-                        "RESPONSE_TIMEOUT",
-                    );
-                }
-                if (chunk?.done) break;
-                if (chunk?.value?.length) {
-                    text += decoder.decode(chunk.value, { stream: true });
-                    if (text.length > MAX_COMPLETION_RESPONSE_CHARS) {
-                        throw createStreamError(
-                            "独立 API 响应内容过大，已中止；请检查渠道或改用非流式",
-                            "RESPONSE_TOO_LARGE",
-                        );
-                    }
-                }
-            }
-            text += decoder.decode();
-            if (text.length > MAX_COMPLETION_RESPONSE_CHARS) {
-                throw createStreamError(
-                    "独立 API 响应内容过大，已中止；请检查渠道或改用非流式",
-                    "RESPONSE_TOO_LARGE",
-                );
-            }
-            return text;
-        }
-        if (!canReadText) return "";
-        const text = await Promise.race([
-            response.text(),
-            externalAbortPromise,
-            timeoutPromise,
-        ]);
-        if (String(text || "").length > MAX_COMPLETION_RESPONSE_CHARS) {
-            throw createStreamError(
-                "独立 API 响应内容过大，已中止；请检查渠道或改用非流式",
-                "RESPONSE_TOO_LARGE",
-            );
-        }
-        return text;
-    } catch (error) {
-        if (externalSignal?.aborted) throw createAbortError();
-        if (timedOut) {
-            const error = new Error(`响应体读取超时（${Math.round(timeoutMs / 1000)} 秒）`);
-            error.code = "RESPONSE_TIMEOUT";
-            throw error;
-        }
-        throw error;
-    } finally {
-        if (timer !== null) clearTimeout(timer);
-        externalSignal?.removeEventListener?.("abort", onExternalAbort);
-        cancelResponseBody();
-        try {
-            reader?.releaseLock?.();
-        } catch (_) {
-            // 某些实现不支持 releaseLock，忽略即可。
-        }
-    }
-}
-
 /**
  * 这些生成类型尚未定稿，不应在生成前结算上一轮。
  */
@@ -749,12 +538,12 @@ export function applyStateChanges(previous, payload, roundNumber = 0) {
             incoming[field] = change[field];
         }
         if (change.aliases !== undefined) incoming.aliases = list(change.aliases, 'aliases');
-        const remove = new Set(list(change.inventoryRemove, 'inventoryRemove').map(ledgerItemIdentity));
+        const removeTargets = list(change.inventoryRemove, 'inventoryRemove');
         const unlock = list(change.removedItemsLockRemove, 'removedItemsLockRemove');
-        incoming.inventory = uniqueLedgerItems([...(old.inventory || []).filter(item => !remove.has(ledgerItemIdentity(item))), ...list(change.inventoryAdd, 'inventoryAdd')]);
+        incoming.inventory = uniqueLedgerItems([...filterRemovedLedgerItems(old.inventory || [], removeTargets), ...list(change.inventoryAdd, 'inventoryAdd')]);
         incoming.removedItemsLock = list(change.removedItemsLockAdd, 'removedItemsLockAdd');
         incoming.unlockedItems = unlock;
-        const merged = mergeCharacterRecord(key, old, incoming, name, roundNumber);
+        const merged = mergeCharacterRecord(key, old, incoming, name, roundNumber, existingKeys.has(key) ? previous.characters[key] : null);
         knownChars[key] = merged;
         if (shouldTrackCharacter(key, merged, { existing: existingKeys.has(key) })) chars[key] = merged;
         else delete chars[key];
@@ -1047,7 +836,7 @@ function sanitizeMemoryEntry(item, expectedLevel = null) {
         const timestamp = Number(item.timestamp);
         item.timestamp = Number.isFinite(timestamp) ? Math.max(0, timestamp) : 0;
     }
-    item.text = clampText(item.text, 4000);
+    item.text = clampText(item.text, MAX_SUMMARY_SAVE_CHARS);
     item.roundRange = clampText(item.roundRange, 100);
     item.pinned = item.level === 0 && item.pinned === true;
     if (item.keywords !== undefined) {
@@ -1182,7 +971,7 @@ export function normalizeMemoryData(memoryData) {
         data.farHistory = { text: "", earliestRound: 0, latestRound: 0, updatedAt: 0 };
     } else {
         data.farHistory = {
-            text: clampText(data.farHistory.text, 8000),
+            text: clampText(data.farHistory.text, MAX_FAR_HISTORY_SAVE_CHARS),
             earliestRound: Math.max(0, numOr(data.farHistory.earliestRound, 0)),
             latestRound: Math.max(0, numOr(data.farHistory.latestRound, 0)),
             updatedAt: Math.max(0, numOr(data.farHistory.updatedAt, 0)),
@@ -1192,7 +981,7 @@ export function normalizeMemoryData(memoryData) {
         .filter(item => item && typeof item === "object" && typeof item.text === "string")
         .map(item => ({
             roundRange: clampText(String(item.roundRange || ""), 100),
-            text: String(item.text || "").slice(0, 4000),
+            text: String(item.text || "").slice(0, MAX_SUMMARY_SAVE_CHARS),
             level: numOr(item.level, MAX_MEMORY_LEVEL),
         }));
 
@@ -1450,7 +1239,7 @@ async function flushFarHistory(settings, memoryData, { signal = null } = {}) {
             batchRange,
         ])) return false;
         const source = batch
-            .map(item => `[第 ${item.roundRange} 轮，仅用于排序] ${String(item.text || "").slice(0, 1000)}`)
+            .map(item => `[第 ${item.roundRange} 轮，仅用于排序] ${String(item.text || "")}`)
             .join("\n");
         const systemPrompt = `你是角色扮演长线故事的编年史整理器。
 请把旧阶段记忆整合为一段按剧情内时间推进的“远史摘要”。
@@ -1460,9 +1249,9 @@ ${SUMMARY_FACTS_ONLY_RULE}
 1. 按剧情中的实际时间顺序叙述，每个阶段以该段具体的剧情内时间锚点开头（原文或账本中明确出现的日期、时刻、季节）。
 2. 锚点之后的叙述内部才可用相对推进；禁止用宽泛词作为阶段开头；整份对话都没有明确时间时，用“第一日/第二日”这类天数表达限定时间，严禁编造精确日期。
 3. 严禁把楼层编号、现实发送时间戳当作剧情时间。
-4. 保留世界背景、重大事件、人物关系变化、长期伏笔和仍未解决的历史约定。
+4. 只留长期仍成立的变化：世界背景、重要转折结果、人物关系定局、长期伏笔和仍未解决的历史约定；省去中间过程。
 5. 只做事实压缩，不做主题升华、抒情、氛围渲染或心理猜测；不得添加比喻、隐喻和空泛评价。
-6. 直接输出 300~700 字纯叙事文本，不要 JSON、标题、列表或格式说明。`;
+6. 直接输出纯叙事文本（建议控制在 700 字以内，不设最低字数，事实少可更短），不要 JSON、标题、列表或格式说明。`;
         const userPrompt = `${previous ? `【已有远史摘要】\n${previous}\n\n` : ""}【需要并入远史的旧阶段】\n${source}\n\n请输出整合后的远史摘要：`;
 
         let merged = "";
@@ -1478,8 +1267,8 @@ ${SUMMARY_FACTS_ONLY_RULE}
         merged = sanitizeSummaryFlourish(String(merged || "")
             .replace(/^```[\s\S]*?\n/, "")
             .replace(/```$/, "")
-            .trim(), 1400);
-        if (!merged) return false;
+            .trim());
+        if (!merged || merged.length > MAX_FAR_HISTORY_SAVE_CHARS) return false;
 
         memoryData.farHistory = {
             text: merged,
@@ -2260,845 +2049,8 @@ export function cleanMessageText(rawText, targetContentTagsStr = "", customStrip
 /**
  * 调用独立配置的 OpenAI 兼容 Chat Completions API
  */
-function parseRetryAfterMs(response) {
-    const rawMs = response?.headers?.get?.("retry-after-ms");
-    if (rawMs && Number.isFinite(Number(rawMs))) return Math.max(0, Number(rawMs));
-    const raw = response?.headers?.get?.("retry-after");
-    if (!raw) return 0;
-    const seconds = Number(raw);
-    if (Number.isFinite(seconds)) return Math.max(0, seconds * 1000);
-    const date = Date.parse(raw);
-    return Number.isFinite(date) ? Math.max(0, date - Date.now()) : 0;
-}
-
-function getErrorProbeText(text) {
-    const raw = String(text || "");
-    try {
-        const data = JSON.parse(raw);
-        const candidate = data?.error?.message
-            || (typeof data?.error === "string" ? data.error : "")
-            || data?.message
-            || data?.detail
-            || "";
-        if (typeof candidate === "string" && candidate.trim()) {
-            return candidate;
-        }
-    } catch (_) {
-        // 非 JSON 错误体直接使用原文。
-    }
-    return raw;
-}
-
-export function maskSensitiveText(text, secret = "") {
-    let masked = String(text || "");
-    const rawSecret = String(secret || "").trim();
-    if (rawSecret.length >= 4) {
-        const replacement = rawSecret.length > 8
-            ? `${rawSecret.slice(0, 3)}...${rawSecret.slice(-2)}`
-            : "***";
-        masked = masked.split(rawSecret).join(replacement);
-    }
-    return masked
-        .replace(/\bsk-[A-Za-z0-9_-]{8,}\b/gi, match =>
-            `${match.slice(0, 3)}...${match.slice(-2)}`
-        )
-        .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]{8,}/gi, "Bearer ***");
-}
-
-function normalizeFinishReason(value) {
-    return String(value || "")
-        .trim()
-        .toLowerCase()
-        .replace(/[\s-]+/g, "_");
-}
-
-const OUTPUT_TRUNCATION_REASONS = new Set([
-    "length",
-    "max_tokens",
-    "max_output_tokens",
-    "max_completion_tokens",
-    "token_limit",
-    "model_length",
-]);
-const OUTPUT_BLOCKED_REASONS = new Set([
-    "content_filter",
-    "safety",
-    "recitation",
-    "blocked",
-    "sensitive",
-]);
-const FEATURE_REJECTION_PATTERN = "(?:unsupported|not\\s+support(?:ed)?|does\\s+not\\s+support|invalid|unknown|unavailable|not\\s+allowed|disabled|not\\s+enabled)";
-const FORMAT_FEATURE_PATTERN = "(?:response[_ -]?format|json[_ -]?object|structured\\s+output|json\\s+(?:mode|format|output))";
-const STREAM_FEATURE_PATTERN = "(?:^|[^a-z])(?:stream(?:ing)?|sse|stream[ _]mode)(?:[^a-z0-9_-]|$)";
-const FORMAT_REJECTION_RE = new RegExp(
-    `${FORMAT_FEATURE_PATTERN}[\\s\\S]{0,80}${FEATURE_REJECTION_PATTERN}`
-    + `|${FEATURE_REJECTION_PATTERN}[\\s\\S]{0,40}${FORMAT_FEATURE_PATTERN}`,
-    "i",
-);
-const STREAM_REJECTION_RE = new RegExp(
-    `${STREAM_FEATURE_PATTERN}[\\s\\S]{0,80}${FEATURE_REJECTION_PATTERN}`
-    + `|${FEATURE_REJECTION_PATTERN}[\\s\\S]{0,40}${STREAM_FEATURE_PATTERN}`,
-    "i",
-);
-
-function getResponseFinishReasons(data, choice) {
-    return [...new Set([
-        choice?.finish_reason,
-        choice?.finishReason,
-        choice?.native_finish_reason,
-        data?.choices?.[0]?.native_finish_reason,
-        data?.finish_reason,
-        data?.finishReason,
-        data?.candidates?.[0]?.finishReason,
-        data?.candidates?.[0]?.finish_reason,
-    ].map(normalizeFinishReason).filter(Boolean))];
-}
-
-function extractCompletionContent(value) {
-    if (typeof value === "string") return value;
-    if (Array.isArray(value)) {
-        return value
-            .map(part => typeof part === "string" ? part : (part?.text || ""))
-            .join("");
-    }
-    if (value && typeof value === "object" && typeof value.text === "string") {
-        return value.text;
-    }
-    return "";
-}
-
-function getCompletionChoiceContent(choice) {
-    if (!choice || typeof choice !== "object") return "";
-    if (choice.delta && typeof choice.delta === "object") {
-        const deltaContent = extractCompletionContent(choice.delta.content || choice.delta.text);
-        if (deltaContent) return deltaContent;
-    }
-    if (choice.message && typeof choice.message === "object") {
-        const messageContent = extractCompletionContent(choice.message.content || choice.text);
-        if (messageContent) return messageContent;
-    }
-    return extractCompletionContent(choice.text);
-}
-
-function pickFinishReason(reasons, fallback = "") {
-    return reasons.find(reason => OUTPUT_TRUNCATION_REASONS.has(reason))
-        || reasons.find(reason => OUTPUT_BLOCKED_REASONS.has(reason))
-        || reasons[0]
-        || fallback;
-}
-
-function getCompletionResult(data) {
-    const choice = data?.choices?.[0];
-    return {
-        content: getCompletionChoiceContent(choice).trim(),
-        finishReason: pickFinishReason(getResponseFinishReasons(data, choice)),
-        usage: data?.usage || null,
-    };
-}
-
-function throwForBadFinishReason(result) {
-    if (OUTPUT_TRUNCATION_REASONS.has(result.finishReason)) {
-        const error = new Error(
-            `模型输出被渠道提前截断（finish_reason=${result.finishReason}）；`
-            + "当前未发送 max_tokens，请检查渠道默认输出上限或上下文窗口",
-        );
-        error.code = "OUTPUT_TRUNCATED";
-        error.finishReason = result.finishReason;
-        error.usage = result.usage || null;
-        throw error;
-    }
-    if (OUTPUT_BLOCKED_REASONS.has(result.finishReason)) {
-        const error = new Error(
-            `模型输出被渠道安全策略中止（finish_reason=${result.finishReason}）`,
-        );
-        error.code = "OUTPUT_BLOCKED";
-        error.finishReason = result.finishReason;
-        error.usage = result.usage || null;
-        throw error;
-    }
-}
-
-function createStreamError(message, code = "STREAM_PARSE_ERROR") {
-    const error = new Error(message);
-    error.code = code;
-    return error;
-}
-
-function assertCompletionResponseSize(text) {
-    if (String(text || "").length > MAX_COMPLETION_RESPONSE_CHARS) {
-        throw createStreamError(
-            "独立 API 响应内容过大，已中止；请检查渠道或改用非流式",
-            "RESPONSE_TOO_LARGE",
-        );
-    }
-}
-
-function discardResponseBody(response) {
-    try {
-        const cancellation = response?.body?.cancel?.();
-        cancellation?.catch?.(() => {});
-    } catch (_) {
-        // 响应体已读完或已锁定时忽略。
-    }
-}
-
-/**
- * 读取 OpenAI 兼容的 SSE / JSON 混合响应。
- * 标准 SSE 会增量拼接 delta；渠道忽略 stream 并直接返回 JSON 时也能兼容。
- */
-async function readStreamingChatCompletion(response, timeoutMs, externalSignal, secret = "") {
-    if (!response?.body || typeof response.body.getReader !== "function") {
-        return null;
-    }
-    const reader = response.body.getReader();
-    const decoder = new TextDecoder();
-    const state = {
-        content: "",
-        reasoningChars: 0,
-        finishReason: "",
-        usage: null,
-        done: false,
-        sawDeltaContent: false,
-    };
-    let rawText = "";
-    let lineBuffer = "";
-    let dataLines = [];
-    let sawSseSyntax = false;
-    let looksLikeJson = false;
-    let timedOut = false;
-    let readerCancelled = false;
-    let rejectExternalAbort = null;
-    let rejectIdleTimeout = null;
-    let idleTimer = null;
-
-    const externalAbortPromise = externalSignal
-        ? new Promise((_, reject) => {
-            rejectExternalAbort = reject;
-        })
-        : new Promise(() => {});
-    const idleTimeoutPromise = timeoutMs > 0
-        ? new Promise((_, reject) => {
-            rejectIdleTimeout = reject;
-        })
-        : new Promise(() => {});
-
-    const cancelReader = () => {
-        if (readerCancelled) return;
-        readerCancelled = true;
-        try {
-            const cancellation = reader.cancel?.();
-            cancellation?.catch?.(() => {});
-        } catch (_) {
-            // 流已结束或已锁定，忽略取消异常。
-        }
-    };
-    const onExternalAbort = () => {
-        cancelReader();
-        rejectExternalAbort?.(createAbortError());
-    };
-    const armIdleTimer = () => {
-        if (timeoutMs <= 0) return;
-        if (idleTimer !== null) clearTimeout(idleTimer);
-        idleTimer = setTimeout(() => {
-            timedOut = true;
-            cancelReader();
-            rejectIdleTimeout?.(new Error(
-                `流式响应空闲超时（${Math.round(timeoutMs / 1000)} 秒）`,
-            ));
-        }, timeoutMs);
-    };
-
-    const consumeEventObject = (data) => {
-        if (Array.isArray(data)) {
-            for (const item of data) consumeEventObject(item);
-            return;
-        }
-        if (!data || typeof data !== "object") return;
-        if (data.error) {
-            const rawError = data.error;
-            let message = typeof rawError === "string" ? rawError : rawError?.message;
-            if (!message) {
-                try {
-                    message = JSON.stringify(rawError);
-                } catch (_) {
-                    message = "未知错误";
-                }
-            }
-            message = maskSensitiveText(message, secret).slice(0, 300);
-            const error = new Error(`独立 API 流式请求失败: ${message}`);
-            const status = Number(rawError.status ?? rawError.code);
-            if (Number.isFinite(status)) error.status = status;
-            throw error;
-        }
-        if (data.usage) state.usage = data.usage;
-        const choice = data.choices?.[0];
-        if (!choice) return;
-        const reasons = getResponseFinishReasons(data, choice);
-        if (reasons.length) {
-            const currentSevere = OUTPUT_TRUNCATION_REASONS.has(state.finishReason)
-                || OUTPUT_BLOCKED_REASONS.has(state.finishReason);
-            const nextSevere = reasons.some(reason =>
-                OUTPUT_TRUNCATION_REASONS.has(reason) || OUTPUT_BLOCKED_REASONS.has(reason)
-            );
-            if (!currentSevere || nextSevere) {
-                state.finishReason = pickFinishReason(reasons, state.finishReason);
-            }
-        }
-        const delta = choice.delta;
-        const deltaPiece = delta && typeof delta === "object"
-            ? extractCompletionContent(delta.content || delta.text)
-            : "";
-        if (deltaPiece) {
-            state.content += deltaPiece;
-            state.sawDeltaContent = true;
-        } else if (!state.sawDeltaContent) {
-            const messagePiece = extractCompletionContent(
-                choice.message?.content || choice.text,
-            );
-            if (messagePiece) state.content += messagePiece;
-        }
-        const reasoning = extractCompletionContent(
-            choice.delta?.reasoning_content
-            || choice.delta?.reasoning
-            || choice.delta?.thinking
-            || choice.message?.reasoning_content
-            || choice.message?.thinking,
-        );
-        if (reasoning) state.reasoningChars += reasoning.length;
-    };
-
-    const consumeEventPayload = (payload) => {
-        const trimmed = String(payload || "").trim();
-        if (!trimmed) return;
-        if (trimmed === "[DONE]") {
-            state.done = true;
-            return;
-        }
-        let data = null;
-        try {
-            data = JSON.parse(trimmed);
-        } catch (_) {
-            throw createStreamError("流式响应返回了无法解析的数据块；请改用非流式，或检查渠道的流式格式");
-        }
-        consumeEventObject(data);
-    };
-
-    const dispatchEvent = () => {
-        if (dataLines.length === 0) return;
-        const payload = dataLines.join("\n");
-        dataLines = [];
-        consumeEventPayload(payload);
-    };
-
-    const handleSseLine = (line) => {
-        if (state.done) return;
-        if (line.charCodeAt(0) === 0xFEFF) line = line.slice(1);
-        if (line.endsWith("\r")) line = line.slice(0, -1);
-        if (line.trim() === "[DONE]") {
-            state.done = true;
-            return;
-        }
-        if (line === "") {
-            dispatchEvent();
-            return;
-        }
-        if (line.startsWith(":")) {
-            sawSseSyntax = true;
-            return;
-        }
-        if (line.startsWith("data:")) {
-            sawSseSyntax = true;
-            let data = line.slice(5);
-            if (data.startsWith(" ")) data = data.slice(1);
-            if (dataLines.length === 0) {
-                const trimmed = data.trim();
-                if (trimmed === "[DONE]") {
-                    state.done = true;
-                    return;
-                }
-                let parsedData = null;
-                try {
-                    parsedData = JSON.parse(trimmed);
-                } catch (_) {
-                    // 可能是跨行 data 事件，继续缓冲。
-                }
-                if (parsedData !== null) {
-                    consumeEventObject(parsedData);
-                    return;
-                }
-            }
-            dataLines.push(data);
-            return;
-        }
-        if (/^(event|id|retry):/i.test(line)) {
-            sawSseSyntax = true;
-            return;
-        }
-        if (!sawSseSyntax) looksLikeJson = true;
-    };
-
-    const processBufferedLines = (flush = false) => {
-        let consumed = 0;
-        let lineEnd = -1;
-        while (!looksLikeJson
-            && !state.done
-            && (lineEnd = lineBuffer.indexOf("\n", consumed)) !== -1) {
-            const line = lineBuffer.slice(consumed, lineEnd);
-            consumed = lineEnd + 1;
-            handleSseLine(line);
-        }
-        if (consumed > 0) lineBuffer = lineBuffer.slice(consumed);
-        if (flush && !looksLikeJson) {
-            if (lineBuffer.length > 0) {
-                handleSseLine(lineBuffer);
-                lineBuffer = "";
-            }
-            dispatchEvent();
-        }
-    };
-
-    const consumeJsonFallback = () => {
-        const trimmed = rawText.trim().replace(/^\uFEFF/, "");
-        if (!trimmed) return false;
-        let data = null;
-        try {
-            data = JSON.parse(trimmed);
-        } catch (_) {
-            data = null;
-        }
-        if (data !== null) {
-            consumeEventObject(data);
-            return true;
-        }
-        const lines = trimmed.split(/\r?\n/).map(line => line.trim()).filter(Boolean);
-        if (lines.length <= 1) return false;
-        let consumed = false;
-        for (const line of lines) {
-            if (line === "[DONE]") break;
-            let item = null;
-            try {
-                item = JSON.parse(line);
-            } catch (_) {
-                return false;
-            }
-            consumeEventObject(item);
-            consumed = true;
-        }
-        return consumed;
-    };
-
-    externalSignal?.addEventListener?.("abort", onExternalAbort, { once: true });
-    if (externalSignal?.aborted) onExternalAbort();
-    armIdleTimer();
-
-    try {
-        while (!state.done) {
-            const chunk = await Promise.race([
-                reader.read(),
-                externalAbortPromise,
-                idleTimeoutPromise,
-            ]);
-            if (externalSignal?.aborted) throw createAbortError();
-            if (timedOut) {
-                throw createStreamError(
-                    `流式响应空闲超时（${Math.round(timeoutMs / 1000)} 秒）`,
-                    "RESPONSE_TIMEOUT",
-                );
-            }
-            if (chunk?.done) break;
-            if (chunk?.value?.length) {
-                armIdleTimer();
-                const text = decoder.decode(chunk.value, { stream: true });
-                rawText += text;
-                assertCompletionResponseSize(rawText);
-                if (!looksLikeJson) {
-                    lineBuffer += text;
-                    processBufferedLines(false);
-                }
-            }
-        }
-        if (!looksLikeJson) {
-            if (!state.done) {
-                lineBuffer += decoder.decode();
-                processBufferedLines(true);
-            } else {
-                rawText += decoder.decode();
-            }
-        } else {
-            rawText += decoder.decode();
-        }
-        if (!state.content.trim() && !sawSseSyntax && rawText.trim()) {
-            if (!consumeJsonFallback()) {
-                throw createStreamError("流式响应不是有效的 SSE 或 JSON 格式；请改用非流式");
-            }
-        }
-        const result = {
-            content: state.content.trim(),
-            finishReason: state.finishReason,
-            usage: state.usage,
-            reasoningChars: state.reasoningChars,
-        };
-        return result;
-    } catch (error) {
-        if (externalSignal?.aborted) throw createAbortError();
-        if (timedOut) {
-            throw createStreamError(
-                `流式响应空闲超时（${Math.round(timeoutMs / 1000)} 秒）`,
-                "RESPONSE_TIMEOUT",
-            );
-        }
-        throw error;
-    } finally {
-        if (idleTimer !== null) clearTimeout(idleTimer);
-        externalSignal?.removeEventListener?.("abort", onExternalAbort);
-        cancelReader();
-        try {
-            reader.releaseLock?.();
-        } catch (_) {
-            // 某些实现不支持 releaseLock，忽略即可。
-        }
-    }
-}
-
-export async function callIndependentLLM(settings, messages, options = {}) {
-    const started = Date.now();
-    try {
-        const result = await performIndependentLLM(settings, messages, { ...options, returnMetadata: true });
-        diagnostics.completed++;
-        const input = Number(result.usage?.prompt_tokens ?? result.usage?.input_tokens);
-        const output = Number(result.usage?.completion_tokens ?? result.usage?.output_tokens);
-        if (Number.isFinite(input) && input >= 0 && Number.isFinite(output) && output >= 0) {
-            diagnostics.promptTokens += input;
-            diagnostics.completionTokens += output;
-            diagnostics.usageKnown++;
-        } else diagnostics.usageUnknown++;
-        return options.returnMetadata ? result : result.content;
-    } catch (error) {
-        if (error?.name === "AbortError") diagnostics.aborted++;
-        else diagnostics.failed++;
-        throw error;
-    } finally {
-        diagnostics.durationMs += Math.max(0, Date.now() - started);
-    }
-}
-
-async function performIndependentLLM(settings, messages, options = {}) {
-    const signal = options.signal || null;
-    throwIfAborted(signal);
-    const baseUrl = (settings.apiUrl || "").trim().replace(/\/+$/, "");
-    if (!baseUrl) {
-        throw new Error("未配置独立总结 API 地址 (API URL)");
-    }
-    if (!settings.apiKey || !settings.apiKey.trim()) {
-        throw new Error("未配置独立总结 API Key");
-    }
-
-    const endpoint = baseUrl.endsWith("/chat/completions")
-        ? baseUrl
-        : `${baseUrl}/chat/completions`;
-
-    const modelName = (settings.model || "").trim();
-    if (!modelName) {
-        throw new Error("请在悬浮窗【溯微设置】中填写或选择总结模型 (Model)");
-    }
-    const requestTimeoutMs = numOr(options.timeoutMs, resolveLlmRequestTimeoutMs(settings));
-
-    const body = {
-        model: modelName,
-        messages: messages,
-        temperature: numOr(settings.temperature, 0.2),
-    };
-    const capabilityKey = `${endpoint}|${modelName}`;
-    const jsonModeRequested = options.jsonMode === undefined
-        ? settings.useJsonMode !== false
-        : Boolean(options.jsonMode);
-    let useJsonMode = jsonModeRequested && !jsonModeUnsupported.has(capabilityKey);
-    let useStreaming = (options.stream === undefined
-        ? String(settings.streamMode || "non_stream") === "stream"
-        : Boolean(options.stream))
-        && !streamUnsupported.has(capabilityKey);
-
-    const buildRequestBody = () => {
-        const payload = { ...body };
-        if (useJsonMode) payload.response_format = { type: "json_object" };
-        if (useStreaming) payload.stream = true;
-        return JSON.stringify(payload);
-    };
-
-    const requestOptions = {
-        method: "POST",
-        headers: {
-            "Content-Type": "application/json",
-            "Authorization": `Bearer ${settings.apiKey.trim()}`,
-        },
-    };
-    const sendRequest = () => {
-        diagnostics.requests++;
-        return fetchWithTimeout(endpoint, {
-            ...requestOptions,
-            body: buildRequestBody(),
-        }, requestTimeoutMs, signal);
-    };
-
-    let response = await sendRequest();
-
-    // 部分 OpenAI 兼容渠道不支持 response_format 或 stream；只有错误正文明确指向
-    // 对应参数时才回退，避免模型名错误、鉴权失败或上下文超限被重复请求并重复计费。
-    // 每个被拒绝的能力最多触发一轮降级，允许先去掉 JSON 模式、再去掉流式。
-    let capabilityRetries = 0;
-    while (!response.ok
-        && [400, 422].includes(response.status)
-        && (useJsonMode || useStreaming)
-        && capabilityRetries < 2) {
-        let probeText = "";
-        try {
-            const probe = typeof response.clone === "function" ? response.clone() : null;
-            if (probe) {
-                probeText = await readResponseText(probe, requestTimeoutMs, signal);
-                assertCompletionResponseSize(probeText);
-            }
-        } catch (error) {
-            if (signal?.aborted || error?.name === "AbortError") throw createAbortError();
-            if (NON_RETRYABLE_COMPLETION_CODES.has(error?.code)) throw error;
-            // 探测失败时保留原错误，交给下面的统一错误处理。
-        }
-        const featureProbeText = getErrorProbeText(probeText);
-        const formatRejected = useJsonMode && FORMAT_REJECTION_RE.test(featureProbeText);
-        const streamRejected = useStreaming && STREAM_REJECTION_RE.test(featureProbeText);
-        if (!formatRejected && !streamRejected) break;
-        if (formatRejected) {
-            jsonModeUnsupported.add(capabilityKey);
-            useJsonMode = false;
-        }
-        if (streamRejected) {
-            streamUnsupported.add(capabilityKey);
-            useStreaming = false;
-        }
-        discardResponseBody(response);
-        response = await sendRequest();
-        capabilityRetries++;
-    }
-
-    if (!response.ok) {
-        let errText = "";
-        try {
-            errText = await readResponseText(response, requestTimeoutMs, signal);
-            assertCompletionResponseSize(errText);
-        } catch (error) {
-            if (signal?.aborted || error?.name === "AbortError") throw createAbortError();
-            if (NON_RETRYABLE_COMPLETION_CODES.has(error?.code)) throw error;
-        }
-        const error = new Error(
-            `独立 API 请求失败 (${response.status}): `
-            + `${maskSensitiveText(errText, settings.apiKey).slice(0, 200)}`,
-        );
-        error.status = response.status;
-        error.retryAfterMs = parseRetryAfterMs(response);
-        throw error;
-    }
-
-    const responseContentType = response.headers?.get?.("content-type") || "";
-    const responseLooksStreaming = /text\/event-stream|application\/(?:x-)?ndjson|application\/jsonl|application\/stream\+json/i
-        .test(responseContentType);
-    let result = null;
-    if (useStreaming || responseLooksStreaming) {
-        result = await readStreamingChatCompletion(
-            response,
-            requestTimeoutMs,
-            signal,
-            settings.apiKey,
-        );
-    }
-    if (!result) {
-        const responseText = await readResponseText(response, requestTimeoutMs, signal);
-        assertCompletionResponseSize(responseText);
-        let data = null;
-        try {
-            data = JSON.parse(responseText);
-        } catch (_) {
-            throw new Error("独立 API 返回了无法解析的响应体");
-        }
-        result = getCompletionResult(data);
-    }
-
-    throwForBadFinishReason(result);
-
-    if ((useStreaming || responseLooksStreaming) && !result.content) {
-        const error = createStreamError(
-            result.reasoningChars > 0
-                ? "流式响应只返回了思维链，没有返回最终摘要；请改用非流式，或检查渠道的流式字段"
-                : "流式响应没有返回有效内容；请改用非流式或检查渠道",
-            "EMPTY_STREAM_CONTENT",
-        );
-        error.reasoningChars = result.reasoningChars || 0;
-        throw error;
-    }
-
-    if (options.returnMetadata) {
-        return {
-            content: result.content,
-            finishReason: result.finishReason,
-            usage: result.usage,
-        };
-    }
-    return result.content;
-}
-
-function tryParseJsonObject(candidate) {
-    const attempts = [candidate];
-    // 兼容模型常见的轻微 JSON 瑕疵：尾逗号、中文引号包裹的键。
-    attempts.push(candidate
-        .replace(/,\s*([}\]])/g, "$1")
-        .replace(/[“”]([^“”\n]+)[“”]\s*:/g, '"$1":'));
-    for (const attempt of attempts) {
-        try {
-            const parsed = JSON.parse(attempt);
-            if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) return parsed;
-        } catch (_) { /* 尝试下一种修复方式 */ }
-    }
-    return null;
-}
-
-/**
- * 从独立 API 返回文本中安全解析 JSON。
- * 兼容 Markdown 代码块、前后说明文字以及少量尾逗号等常见格式漂移。
- */
-export function safeParseJSON(text) {
-    if (!text) return null;
-    const source = String(text).trim();
-    const cleaned = source.replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/i, "").trim();
-
-    const direct = tryParseJsonObject(cleaned);
-    if (direct) return direct;
-
-    let firstBrace = cleaned.indexOf("{");
-    let scanBudget = MAX_JSON_SCAN_CHARS;
-    let candidateCount = 0;
-    while (firstBrace !== -1 && scanBudget > 0 && candidateCount < MAX_JSON_CANDIDATES) {
-        candidateCount++;
-        let depth = 0;
-        let inString = false;
-        let escaped = false;
-        for (let i = firstBrace; i < cleaned.length; i++) {
-            if (--scanBudget < 0) return null;
-            const ch = cleaned[i];
-            if (inString) {
-                if (escaped) {
-                    escaped = false;
-                } else if (ch === "\\") {
-                    escaped = true;
-                } else if (ch === '"') {
-                    inString = false;
-                }
-                continue;
-            }
-            if (ch === '"') {
-                inString = true;
-            } else if (ch === "{") {
-                depth++;
-            } else if (ch === "}") {
-                depth--;
-                if (depth === 0) {
-                    const candidate = cleaned.slice(firstBrace, i + 1);
-                    const parsed = tryParseJsonObject(candidate);
-                    if (parsed) return parsed;
-                    break;
-                }
-            }
-        }
-        firstBrace = cleaned.indexOf("{", firstBrace + 1);
-    }
-
-    console.error(`[Tiandao Memory] JSON parse failed (${String(text).length} chars)`);
-    return null;
-}
-
 function clampText(value, limit = 4000) {
     return typeof value === "string" ? value.slice(0, limit) : "";
-}
-
-export const SUMMARY_FACTS_ONLY_RULE = '只总结已经发生的剧情事实；全程只用中性直述的白描，不评价、不升华、不写氛围、张力、隐喻、意象、心理猜测或任何修辞性形容，不添加原文没有的修饰词。最后一项事实写完立即停止。即使原文结尾包含这些内容也不要照搬：XX（user）尚未回应、等待玩家回应、故事停在/定格于、张力升腾、密会在火光中推向更深一层。已提出的问题和明确约定可以保留，但不要补充未回应、等待答复、下一步会怎样等收尾。';
-
-const SUMMARY_FLOURISH_PATTERNS = [
-    /(?:两人|二人|双方|彼此|他们|她们)[^。！？!?\n]{0,40}(?:情感|情愫|暧昧|张力|火花)[^。！？!?\n]{0,30}(?:升腾|升温|蔓延|流动|发酵|暗涌|弥漫)/,
-    /空气中(?:似乎|仿佛|好像)?(?:弥漫|充斥)[^。！？!?\n]{0,40}(?:暧昧|旖旎|微妙|难言|说不清|氛围)/,
-    /(?:暧昧|情感张力|情愫|旖旎|微妙)的(?:氛围|气息|张力)[^。！？!?\n]{0,30}(?:弥漫|升腾|流动|蔓延|发酵)/,
-    /(?:这一刻|此时|此刻)[^。！？!?\n]{0,20}(?:仿佛|似乎)[^。！？!?\n]{0,40}(?:定格|凝固|静止)/,
-    /(?:张力|暧昧|情愫|氛围|气氛)[^。！？!?\n]{0,24}(?:升腾|升温|蔓延|流动|发酵|暗涌|弥漫|加深|浓烈)/,
-    /(?:密会|会面|关系|故事|剧情|气氛|氛围)[^。！？!?\n]{0,36}(?:推向|走向|迈向|进入)[^。！？!?\n]{0,14}(?:更深|新阶段|高潮|未知)/,
-    /^(?:而|但|此时|此刻|目前|仍然|依然)?[^“”「」『』"\n]{0,35}?(?:尚未|还未|仍未|未曾|暂未|并未|没有)(?:作出|做出|给出|进行)?(?:回应|回答|答复|表态)[。！？!?]*$/,
-    /^(?:而|但)?[^“”「」『』"\n]{0,30}(?:等待|等候|等着)[^“”「」『』"\n]{0,20}(?:回应|回答|答复|表态|下一步行动)[。！？!?]*$/,
-    /^(?:故事|剧情|画面|场景|本轮|这一幕)[^。！？!?\n]{0,12}(?:停在|停留在|停留于|定格|结束于|戛然而止)/,
-    /^(?:接下来|下一步|之后会|究竟会|至于[^。！？!?\n]{0,20}如何)[^。！？!?\n]{0,50}(?:如何|怎样|何去何从|有待|等待|未知|未完|继续)/,
-];
-
-// Keep dialogue/evidence intact and ignore punctuation inside balanced quotes.
-function splitSummaryOutsideQuotes(text, separators) {
-    const closing = { '“': '”', '「': '」', '『': '』', '‘': '’', '"': '"' };
-    const quotes = [];
-    const parts = [];
-    let start = 0, probe = '';
-    for (let index = 0; index < text.length; index++) {
-        const char = text[index];
-        if (char === quotes.at(-1) && text[index - 1] !== '\\') {
-            quotes.pop();
-            // A quoted sentence can end before the next narrator sentence without an extra full stop.
-            if (!quotes.length && separators.includes('。')
-                && /[。！？!?][”」』’"]+$/.test(text.slice(start, index + 1))
-                && !/[，,；;。！？!?：:]/.test(text[index + 1] || '')) {
-                parts.push({ text: text.slice(start, index + 1), separator: '', probe });
-                start = index + 1;
-                probe = '';
-            }
-            continue;
-        }
-        if (closing[char] && text[index - 1] !== '\\') {
-            quotes.push(closing[char]);
-            if (quotes.length === 1) probe += ' ';
-            continue;
-        }
-        if (quotes.length) continue;
-        const numericComma = char === ',' && /\d/.test(text[index - 1] || '') && /\d/.test(text[index + 1] || '');
-        if (separators.includes(char) && !numericComma) {
-            parts.push({ text: text.slice(start, index), separator: char, probe });
-            start = index + 1;
-            probe = '';
-        } else probe += char;
-    }
-    if (start < text.length) parts.push({ text: text.slice(start), separator: '', probe });
-    return parts;
-}
-
-/** Delete narrative filler without rewriting adjacent facts, quotes or numbers. */
-export function sanitizeSummaryFlourish(text, maxLength = 1200) {
-    const raw = String(text ?? "").replace(/\r\n?/g, "\n").trim();
-    if (!raw) return "";
-    const kept = [];
-    for (const sentence of splitSummaryOutsideQuotes(raw, '。！？!?\n')) {
-        const clauses = splitSummaryOutsideQuotes(sentence.text, '，,；;');
-        const factual = clauses.filter(clause => {
-            if (!clause.text.trim()) return false;
-            // Quoted evidence has an attribution outside quotes. Bare quoted filler is still filler.
-            const probe = clause.probe.trim()
-                || clause.text.trim().replace(/^["“「『‘]+|["”」』’]+$/g, '').trim();
-            return !SUMMARY_FLOURISH_PATTERNS.some(pattern => pattern.test(probe));
-        });
-        if (!factual.length) continue;
-        if (factual.length === clauses.length) kept.push(sentence.text + sentence.separator);
-        else kept.push(factual.map((clause, index) => clause.text.trim()
-            + (index < factual.length - 1 ? clause.separator : sentence.separator)).join(''));
-    }
-    return kept.join('').trim().slice(0, maxLength);
-}
-
-function normalizeEmbeddingVector(value) {
-    if (!Array.isArray(value)) return null;
-    // 已合规的向量原样复用，避免在 normalize 高频路径上反复重建临时数组。
-    if (value.length <= 4096 && value.every(item => Number.isFinite(item))) return value;
-    return value
-        .slice(0, 4096)
-        .map(item => Number(item))
-        .filter(item => Number.isFinite(item));
 }
 
 function asString(value, fallback, maxLength = 500) {
@@ -3158,8 +2110,25 @@ function sanitizeStateDelta(delta, depth = 0, path = []) {
 // Physical identity excludes mutable location/wearing annotations; latest state wins.
 // Parenthetical or colon-suffixed placement text ("挂于衣架"/"已脱下放在沙发上") is an
 // annotation, not a new object; colors, numbers and real names still distinguish items.
-const ITEM_STATE_CLAUSE = /(?:(?:已|尚未|未)(?:穿|戴|脱|摘|卸|佩)(?:着|戴|下)?|穿在身上|穿着|戴着|挂(?:在|于|到)|搭(?:在|于)|放(?:在|于|到)|置于|拎在|拿在|捧在|握在|夹在|携带|塞进|叠在|摆在|搁在|洗净|收起|存放|锁在|转移(?:至|到)|交给|归还给)/;
-const ITEM_STATE_PREFIX = /^(?:(?:已|尚未|未|刚|正在)?(?:穿在|穿着|戴在|戴着|脱下|摘下|卸下|挂在|挂于|搭在|搭于|放在|放于|置于|拎在|拿在|捧在|握在|夹在|携带|塞进|叠在|摆在|搁在|收起|存放|锁在|转移至|转移到|交给|归还给)[^，,。；;：:]{0,40}?的(?=[^，,。；;：:]))/;
+const ITEM_STATE_CLAUSE = /(?:(?:已|尚未|未|现|先|仍|刚|正在)?(?:穿|戴|脱|摘|卸|佩|取|拿|捧|挂|搭|放|置|拎|握|夹|塞|叠|摆|搁|收|存|锁|转|交|归|洗|穿戴|佩戴)|当前未|挂进|放回|放在|挂在|挂于|搭在|搭于)/;
+const ITEM_STATE_PREFIX = /^(?:(?:已|尚未|未|刚|正在)?(?:穿在|穿着|戴在|戴着|脱下|摘下|卸下|挂在|挂于|挂进|搭在|搭于|放在|放于|置于|拎在|拿在|捧在|握在|夹在|携带|塞进|叠在|摆在|搁在|收起|存放|锁在|转移至|转移到|交给|归还给|放回)[^，,。；;：:]{0,40}?的(?=[^，,。；;：:]))/;
+const ITEM_INLINE_STATE_SUFFIX = /(?:(?:已|尚未|未|先|现|仍)?(?:穿在|穿着|戴在|戴着|脱下|摘下|卸下|挂(?:在|于|到|进)|搭(?:在|于)|放(?:在|于|到)|置于|拎在|拿在|捧在|握在|夹在|携带|塞进|叠在|摆在|搁在|收起|存放|锁在|转移(?:至|到)|交给|归还给|放回|取下|由.+?(?:取下|拿|捧|持|保管)).*)$/;
+
+function stripItemStateFromClause(clause) {
+    const trimmed = String(clause || '').trim();
+    if (!trimmed) return '';
+    // Keep identity tokens (e.g. "编号1", "红色", "主卧") that precede an inline placement/state phrase.
+    const stripped = trimmed
+        .replace(/^(?:已摘下|已脱下|已卸下|未穿戴|未佩戴|当前未穿戴|当前未佩戴|先|现|仍)[：:\s]*/, '')
+        .replace(ITEM_INLINE_STATE_SUFFIX, '')
+        .replace(/[，,；;、\s]+$/, '')
+        .trim();
+    if (!stripped) return '';
+    if (stripped.length !== trimmed.length) {
+        return ITEM_STATE_CLAUSE.test(stripped) ? '' : stripped;
+    }
+    return ITEM_STATE_CLAUSE.test(trimmed) ? '' : trimmed;
+}
 
 export function ledgerItemIdentity(value) {
     // Cache only this pure string transformation, never mutable ledgers or snapshots.
@@ -3170,11 +2139,13 @@ export function ledgerItemIdentity(value) {
         .replace(/^(?:已摘下|已脱下|已卸下|未穿戴|未佩戴)[：:\s]*/, '')
         .replace(ITEM_STATE_PREFIX, '')
         .replace(/\(([^()]*)\)/g, (match, detail) => {
-            const clauses = detail.split(/[，,；;]/).map(part => part.trim()).filter(Boolean);
-            const identity = clauses.filter(part => !ITEM_STATE_CLAUSE.test(part));
-            return identity.length === clauses.length ? match : (identity.length ? '(' + identity.join(',') + ')' : '');
+            const clauses = detail.split(/[，,；;]/).map(stripItemStateFromClause).filter(Boolean);
+            return clauses.length ? '(' + clauses.join(',') + ')' : '';
         })
-        .replace(/[：:]([^：:]+)$/, (match, tail) => (ITEM_STATE_CLAUSE.test(tail) ? '' : match))
+        .replace(/[：:]([^：:]+)$/, (match, tail) => {
+            const kept = tail.split(/[，,；;]/).map(stripItemStateFromClause).filter(Boolean);
+            return kept.length ? ':' + kept.join(',') : '';
+        })
         .replace(/[\s，,。；;：:]+/g, '').toLowerCase();
     if (text.length <= 1000) {
         if (itemIdentityCache.size >= MAX_ITEM_IDENTITY_CACHE) itemIdentityCache.delete(itemIdentityCache.keys().next().value);
@@ -3183,6 +2154,44 @@ export function ledgerItemIdentity(value) {
     return identity;
 }
 
+function ledgerItemBaseName(value) {
+    return ledgerItemIdentity(value).replace(/\([^()]*\)/g, '');
+}
+
+// Bare-name removal ("手机") only matches when there is exactly one candidate in the list.
+// When multiple distinct items share the same base name ("手机(编号1)", "手机(编号2)"),
+// a bare name is ambiguous and refuses to delete any of them.
+function filterRemovedLedgerItems(existingItems, removeRequests) {
+    const list = Array.isArray(existingItems) ? existingItems : [];
+    const requests = Array.isArray(removeRequests) ? removeRequests : [];
+    if (!list.length || !requests.length) return list.slice();
+    const exactTargets = new Set();
+    const bareCounts = new Map();
+    for (const item of list) {
+        const base = ledgerItemBaseName(item);
+        if (base) bareCounts.set(base, (bareCounts.get(base) || 0) + 1);
+    }
+    const uniqueBareTargets = new Set();
+    for (const req of requests) {
+        const identity = ledgerItemIdentity(req);
+        if (!identity) continue;
+        exactTargets.add(identity);
+        const hasDetails = /\([^()]*\)/.test(identity);
+        if (!hasDetails && bareCounts.get(identity) === 1) {
+            uniqueBareTargets.add(identity);
+        }
+    }
+    return list.filter(item => {
+        const identity = ledgerItemIdentity(item);
+        if (exactTargets.has(identity)) return false;
+        const base = ledgerItemBaseName(item);
+        return !(base && uniqueBareTargets.has(base));
+    });
+}
+
+// Order contract: array order is chronological (later entry = newer state, so later wins).
+// When refreshOrder is true (removedItemsLock / incremental append), re-inserting moves the
+// updated entry to the end; when false, it updates in place while preserving slot order.
 function uniqueLedgerItems(items, refreshOrder = false) {
     const byIdentity = new Map();
     for (const value of Array.isArray(items) ? items : []) {
@@ -3201,6 +2210,102 @@ export function normalizeCharacterItems(info = {}) {
     const inventory = uniqueLedgerItems(info.inventory)
         .filter(item => !removed.has(ledgerItemIdentity(item)));
     return { removedItemsLock, inventory };
+}
+
+// Wear clauses such as "大衣挂在衣帽架" or "手里拿着外套" mention items that are not worn.
+const WEAR_OFF_CLAUSE = /(?:脱|摘|卸|褪下|褪去|解下|取下|未穿|未戴|没穿|没戴|不穿|不戴|不在身|(?:仍|还|依旧|依然)(?:在|留在|放在|挂在)|(?:挂|搭|放|置|搁|摆|叠|堆|晾|留|落|忘|扔|丢|收|塞|锁)(?:在|于|到|进|入|起|好|下)|交给|递给|拿着|拎着|抱着|握着|捧着|提着|攥着|手里|手中|怀里|臂弯)/;
+// Clothing is superseded by a new outfit; glasses, jewellery and similar accessories are not.
+const GARMENT_ITEM = /(?:衣|衫|裤|裙|袍|服|装(?!饰)|外套|手套|夹克|马甲|背心|斗篷|披风|披肩|大氅|胸罩|文胸|肚兜|袜|鞋|靴|履|屐|帽|巾|领带|领结|腰带|皮带|腰封|铠|盔|甲胄|护甲|shirt|coat|jacket|dress|skirt|pants|trousers|jeans|sweater|hoodie|robe|suit|sock|shoe|boot|glove|scarf)/;
+const UNSPECIFIED_WEAR = /^(?:日常衣着|常规穿戴|未记录|未知|无|同上|不变|未变|无变化|照旧|沿用.*|保持.*)$/;
+const WEAR_ON_PREFIX = /^(?:重新|又|再次|再)?(?:外披|披着|披上|穿着|穿上|穿回|戴着|戴上|戴回|佩戴着|佩戴|佩着|系着|系上|套着|套上|裹着|围着|别着)/;
+const WEAR_CHANGE_VERB = /(?:换上|换穿|换回|改穿|换装|脱掉.*换)/;
+
+function wornWearClauses(wear) {
+    // Keep parenthetical notes inside their clause so "大衣（已脱下）" is dropped as a whole.
+    return String(wear ?? "").normalize("NFKC")
+        .replace(/\(([^()]*)\)/g, (match, detail) => "(" + detail.replace(/[，,、；;。]/g, "") + ")")
+        .split(/[，,、；;。\n]+/)
+        .filter(part => part.trim() && !WEAR_OFF_CLAUSE.test(part))
+        .map(part => part.replace(/[\s：:]+/g, "").toLowerCase());
+}
+
+// Re-wearing unlocks an item only when both the item's base name and any distinguishing
+// parenthetical attributes (e.g. "红宝石" vs "蓝宝石") are present in the wear clause.
+function isNamedInWear(identity, clauses) {
+    const name = identity.replace(/\([^()]*\)/g, "");
+    if (name.length < 2) return false;
+    const details = [...identity.matchAll(/\(([^()]*)\)/g)].map(match => match[1]).filter(Boolean);
+    return clauses.some(clause => {
+        const piece = clause.replace(/\([^()]*\)/g, "").replace(WEAR_ON_PREFIX, "");
+        if (!details.every(detail => clause.includes(detail))) return false;
+        if (clause.includes(name)) return true;
+        // Only allow short-name matching (e.g. "羊绒大衣" -> "炭黑色双排扣羊绒大衣") when
+        // the worn piece is a specific multi-character garment/item name, never a generic tail
+        // or when details weren't matched.
+        return !details.length && piece.length >= 4 && name.includes(piece);
+    });
+}
+
+// Normalize common garment synonyms so mere rewording ("白色衬衫、黑色长裤" -> "白衬衣、黑裤")
+// is not mistaken for a full outfit change.
+function normalizeWearForCompare(text) {
+    return String(text || "")
+        .replace(/\([^()]*\)/g, "")
+        .replace(/衬衣|衬衫/g, "衬衫")
+        .replace(/西裤|长裤|裤子/g, "裤")
+        .replace(/外套|外袍|大衣/g, "外套")
+        .replace(/色/g, "")
+        .replace(/[^\p{L}\p{N}]/gu, "");
+}
+
+// Only putting on genuinely different clothing starts a new outfit; rewording, adding or removing
+// a piece keeps sufficient lexical/garment overlap, while a changed outfit shares under half
+// of the shorter description's character bigrams AND doesn't just reword the same garments.
+function isOutfitReplaced(previousClauses, nextClauses, nextWearRaw = "") {
+    if (!nextClauses.some(clause => GARMENT_ITEM.test(clause))) return false;
+    const pairs = clauses => new Set(clauses.flatMap(clause => {
+        const text = normalizeWearForCompare(clause);
+        return Array.from({ length: Math.max(0, text.length - 1) }, (_, i) => text.slice(i, i + 2));
+    }));
+    const before = pairs(previousClauses), after = pairs(nextClauses);
+    const shorter = Math.min(before.size, after.size);
+    if (!shorter) return false;
+    let shared = 0;
+    for (const pair of after) if (before.has(pair)) shared++;
+    if (shared * 2 >= shorter) return false;
+    // Also check single-character overlap on normalized garment words so short rewordings
+    // like "白色衬衫、黑色长裤" -> "白衬衣、黑裤" still count as the same outfit.
+    const beforeChars = new Set(previousClauses.map(normalizeWearForCompare).join(""));
+    const afterText = nextClauses.map(normalizeWearForCompare).join("");
+    if (afterText.length > 0) {
+        let charShared = 0;
+        for (const ch of afterText) if (beforeChars.has(ch)) charShared++;
+        const minChars = Math.min(beforeChars.size, new Set(afterText).size);
+        if (minChars > 0 && charShared * 2 >= minChars && !WEAR_CHANGE_VERB.test(nextWearRaw)) return false;
+    }
+    return true;
+}
+
+// Locks hold the current outfit against card-default rollback. When wear changes, a lock carried
+// over from baseInfo ends once the item reappears in wear, and carried clothing ends with a new
+// outfit; accessories stay locked until worn again. Locks first written in this update survive.
+function mergeRemovedItems(oldInfo, incoming, baseInfo, wear) {
+    const unlocked = filterRemovedLedgerItems(
+        uniqueLedgerItems([...(Array.isArray(oldInfo?.removedItemsLock) ? oldInfo.removedItemsLock : []), ...(Array.isArray(incoming?.removedItemsLock) ? incoming.removedItemsLock : [])], true),
+        incoming?.unlockedItems,
+    );
+    const previousWear = asString(baseInfo?.wear, "");
+    const carried = new Set(uniqueLedgerItems(baseInfo?.removedItemsLock).map(ledgerItemIdentity));
+    if (!incoming || !carried.size || wear === previousWear
+        || UNSPECIFIED_WEAR.test(previousWear || "未知") || UNSPECIFIED_WEAR.test(wear)) return unlocked;
+    const previousWorn = wornWearClauses(previousWear), nextWorn = wornWearClauses(wear);
+    const replaced = isOutfitReplaced(previousWorn, nextWorn, wear);
+    return unlocked.filter(item => {
+        const identity = ledgerItemIdentity(item);
+        if (!carried.has(identity)) return true;
+        if (replaced && GARMENT_ITEM.test(identity)) return false;
+        return !(isNamedInWear(identity, nextWorn) && !isNamedInWear(identity, previousWorn));
+    });
 }
 
 function normalizeStateLedger(value) {
@@ -3385,14 +2490,6 @@ export function mergeTodoList(previousValue, incomingValue, roundNumber = 0) {
     return merged;
 }
 
-function characterAliases(name, info) {
-    return new Set([
-        name,
-        info?.canonicalName,
-        ...(Array.isArray(info?.aliases) ? info.aliases : []),
-    ].map(x => String(x || "").trim()).filter(Boolean));
-}
-
 function findCharacterKey(previousChars, incomingName, incomingInfo) {
     if (isSafeObjectKey(incomingName) && Object.prototype.hasOwnProperty.call(previousChars, incomingName)
         && isPlainObject(previousChars[incomingName])) return incomingName;
@@ -3422,11 +2519,10 @@ function findCharacterKey(previousChars, incomingName, incomingInfo) {
     return matches.length === 1 ? matches[0] : null;
 }
 
-function mergeCharacterRecord(previousName, oldInfo, incoming, incomingName, roundNumber) {
-    const unlocked = uniqueLedgerItems(incoming?.unlockedItems).map(ledgerItemIdentity);
+function mergeCharacterRecord(previousName, oldInfo, incoming, incomingName, roundNumber, baseInfo = oldInfo) {
+    const wear = asString(incoming?.wear, asString(oldInfo?.wear, "日常衣着"));
     const items = normalizeCharacterItems({
-        removedItemsLock: uniqueLedgerItems([...(Array.isArray(oldInfo?.removedItemsLock) ? oldInfo.removedItemsLock : []), ...(Array.isArray(incoming?.removedItemsLock) ? incoming.removedItemsLock : [])], true)
-            .filter(item => !unlocked.includes(ledgerItemIdentity(item))),
+        removedItemsLock: mergeRemovedItems(oldInfo, incoming, baseInfo, wear),
         inventory: Array.isArray(incoming?.inventory) ? incoming.inventory : oldInfo?.inventory,
     });
     const oldCanonicalName = asString(oldInfo?.canonicalName, previousName) || incomingName;
@@ -3508,7 +2604,7 @@ function mergeCharacterRecord(previousName, oldInfo, incoming, incomingName, rou
         addressingEvidence,
         addressingRound,
         statusAndAction: asString(incoming?.statusAndAction, asString(oldInfo?.statusAndAction, "平静")),
-        wear: asString(incoming?.wear, asString(oldInfo?.wear, "日常衣着")),
+        wear,
         viewTarget,
         viewTargetVisible,
         viewSeenRound,
@@ -3519,8 +2615,8 @@ function mergeCharacterRecord(previousName, oldInfo, incoming, incomingName, rou
 }
 
 /**
- * 将模型输出的状态账本与旧账本合并。已摘除饰品锁采用并集策略，
- * 只有模型明确返回 unlockedItems 时才允许解锁。角色通过 canonicalName/aliases
+ * 将模型输出的状态账本与旧账本合并。已摘除饰品锁采用并集策略：模型返回 unlockedItems、
+ * wear 重新写出该物品或整套换装（仅限衣物）时解除，见 mergeRemovedItems。角色通过 canonicalName/aliases
  * 做稳定匹配，避免同一人物换称号或昵称后生成重复卡片。
  */
 export function mergeStateLedger(oldLedger, parsedLedger, roundNumber = 0) {
@@ -3567,6 +2663,7 @@ export function mergeStateLedger(oldLedger, parsedLedger, roundNumber = 0) {
             incoming,
             incomingName,
             roundNumber,
+            matchedKey && Object.prototype.hasOwnProperty.call(previousChars, matchedKey) ? previousChars[matchedKey] : null,
         );
         knownChars[previousName] = mergedChars[previousName];
     }
@@ -3585,74 +2682,6 @@ export function mergeStateLedger(oldLedger, parsedLedger, roundNumber = 0) {
     });
 }
 
-/**
- * 调用 Embedding API 获取向量
- */
-export function resolveEmbeddingModelName(settings = {}) {
-    return String(settings?.embeddingModel || "").trim() || DEFAULT_EMBEDDING_MODEL;
-}
-
-export async function getEmbeddingVector(
-    settings,
-    inputText,
-    timeoutMs = EMBEDDING_REQUEST_TIMEOUT_MS,
-    signal = null,
-) {
-    throwIfAborted(signal);
-    if (!settings.useEmbeddingApi || !settings.embeddingApiUrl || !settings.embeddingApiKey) {
-        return null;
-    }
-    const serviceKey = embeddingServiceKey(settings);
-    if (Date.now() < (embeddingFailures.get(serviceKey)?.until || 0)) return null;
-    const recordFailure = (status = 0) => {
-        const failure = { status, at: Date.now() };
-        embeddingFailures.set(serviceKey, { ...failure, until: failure.at + 60_000 });
-        while (embeddingFailures.size > 20) embeddingFailures.delete(embeddingFailures.keys().next().value);
-        diagnostics.lastEmbeddingFailure = failure;
-    };
-    try {
-        const baseUrl = settings.embeddingApiUrl.trim().replace(/\/+$/, "");
-        const endpoint = baseUrl.endsWith("/embeddings") ? baseUrl : `${baseUrl}/embeddings`;
-        diagnostics.embeddingRequests++;
-        const res = await fetchWithTimeout(endpoint, {
-            method: "POST",
-            headers: {
-                "Content-Type": "application/json",
-                "Authorization": `Bearer ${settings.embeddingApiKey.trim()}`,
-            },
-            body: JSON.stringify({
-                model: resolveEmbeddingModelName(settings),
-                input: inputText.slice(0, 1000),
-            }),
-        }, timeoutMs, signal);
-        if (!res.ok) {
-            recordFailure(res.status);
-            console.warn("[Tiandao Memory] Embedding API fallback to lexical search, HTTP", res.status);
-            return null;
-        }
-        const responseText = await readResponseText(res, timeoutMs, signal);
-        const data = JSON.parse(responseText);
-        const vector = normalizeEmbeddingVector(data?.data?.[0]?.embedding);
-        if (!vector?.length) { recordFailure(); return null; }
-        embeddingFailures.delete(serviceKey);
-        diagnostics.lastEmbeddingFailure = null;
-        return vector;
-    } catch (e) {
-        if (signal?.aborted || e?.name === "AbortError") throw createAbortError();
-        console.warn(
-            "[Tiandao Memory] Embedding API fallback to local lexical search:",
-            e?.name || "request failed",
-        );
-        recordFailure();
-        return null;
-    }
-}
-
-/**
- * 单轮处理（一问一答算一轮）：
- * 1. 提取时间线纯叙事微摘要（格式：某年某月某日...发生在...）
- * 2. 按人物分别追踪：地点、状态与行动、衣着穿戴、已摘除饰品锁、随身道具
- */
 export async function summarizeSingleTurn(settings, memoryData, turnInfo) {
     const { roundNumber, startMessageId, endMessageId, userName, charName, dialogueText } = turnInfo;
     const signal = turnInfo.signal || null;
@@ -3667,10 +2696,19 @@ export async function summarizeSingleTurn(settings, memoryData, turnInfo) {
     const roundRange = startRound === currentRound
         ? String(currentRound)
         : `${startRound}-${currentRound}`;
-    const summaryWordLimit = roundCount === 1
-        ? "80~140字"
-        : `${Math.min(1200, roundCount * 80)}~${Math.min(1600, roundCount * 120)}字`;
-    const summaryMaxChars = roundCount === 1 ? 1200 : Math.min(4000, roundCount * 120);
+    // Soft target: 180~320 chars for 5 rounds; nonlinear scaling for 1~50 rounds without padding.
+    const l0SoftTargetRange = (rounds) => {
+        if (rounds === 1) return { min: 60, max: 140 };
+        if (rounds === 5) return { min: 180, max: 320 };
+        const min = Math.round(60 + Math.pow(rounds - 1, 0.72) * 44);
+        const max = Math.round(140 + Math.pow(rounds - 1, 0.72) * 66);
+        return { min, max };
+    };
+    const softTarget = l0SoftTargetRange(roundCount);
+    const summaryWordLimit = `${softTarget.min}~${softTarget.max}字`;
+    // Compress threshold: only trigger explicit compression retry when severely exceeding soft target.
+    const summaryCompressThreshold = Math.min(MAX_SUMMARY_SAVE_CHARS, Math.max(softTarget.max * 2, 700));
+    const summaryMaxChars = MAX_SUMMARY_SAVE_CHARS;
     if (typeof turnInfo.shouldCommit !== "function") {
         throw new TypeError("summarizeSingleTurn requires shouldCommit");
     }
@@ -3698,6 +2736,9 @@ export async function summarizeSingleTurn(settings, memoryData, turnInfo) {
 
     const currentStateJson = JSON.stringify(stateInputLedger, null, 2);
 
+    const l0SelectionAndLengthRule = `   - **以后为什么还要记（L0 取舍标准）**：保留关键事件、**末轮结果与最终决定**，以及少量以后能用上的具体细节（如文件名、期限、约定地点、物品/状态关键变化）；普通寒暄或无后续影响的过场动作（如“甲递水，乙喝了”）可略过；若过场中夹带关键事件（如“甲递水时将密信交给乙，乙答应周五前送达”），保留传信方式与期限等关键细节。
+   - **篇幅软目标（${summaryWordLimit}，原文信息少就写少，严禁为凑字数注水或逐轮复述）**：完整保留末轮结果；总结不是续写或文学润色，不得升华主题、渲染气氛、揣测心理、添加比喻/隐喻或结尾套话。`;
+
     let systemPrompt = `你是一个高精度的长线角色扮演状态追踪器与纯叙事记忆引擎。
 请阅读【上一段实体状态账本】与【本次待归档的连续 ${roundCount} 轮剧情原文】，输出严格的 JSON 格式结果。
 
@@ -3718,11 +2759,10 @@ ${CHARACTER_MEMORY_RULES}
 
 1. **纯叙事时间线微摘要 (l0_summary)**：
    - 必须采用清楚的事实型时间线口吻（拒绝任何代码感或“第X楼”等机械字眼）。
-   - 范例：“上午，在客厅里，甲脱下外套放在沙发上，和乙约定明天去码头。”
+   - 范例：“十月十四日上午，在客厅里，甲将密信交给乙，乙答应周五前送达并当场收好火漆封条。”
    - 用剧情中的实际人物称呼叙述，不要套用“Char/User”占位名。
    - **每条摘要必须以具体的剧情内时间锚点开头**：使用原文或账本中明确出现的日期、时刻、季节等具体表达。严禁用“当夜/次日/数日后/那天”等宽泛词开头。时间锚点之后的叙述内部才可以用相对推进。整份对话都没有明确时间时，用“第一日/第二日”这类从剧情开头数起的天数表达，并以上一段账本的时间为基准继续推进。严禁把楼层显示时间戳当作剧情时间，严禁编造原文和账本都没有依据的精确日期。
-   - 只记录原文已经发生的时间推进、地点、关键动作、明确对话结果和已表态的决定（${summaryWordLimit}）。原文信息少就写少，不要扩写。
-   - 总结不是续写或文学润色：不得升华主题、渲染气氛、揣测心理、添加比喻/隐喻/环境抒情，或写“情感张力升腾”“空气中弥漫着暧昧氛围”等原文没有的套话。不要为了收尾另加抒情段。
+${l0SelectionAndLengthRule}
    - 提取 3~5 个关键词 (keywords)。
    - 尚未公开的私密视角只写入对应角色的 viewTarget，不要写进 l0_summary、公共时间线或其他角色条目。
 2. **按重要人物追踪物理状态与长期成长 (characters)**：
@@ -3734,11 +2774,11 @@ ${CHARACTER_MEMORY_RULES}
      * **addressing**：稳定的自称及说话者对对象的称呼关系，明确对象，例如“甲自称「本少爷」；手下乙称甲「少爷」”。不要把它当作身份别名。
      * **addressingEvidence**：支持本段新增/改变称呼习惯的原文对话；单次措辞或文风变化不算改变。
      * **statusAndAction**：当前可观察的动作或正在进行的行动，不推测心理，不写“尚未回应/等待玩家”等收尾。
-     * **wear**：当前身上的衣着与穿戴（根据剧情穿脱实时更新）。
+     * **wear**：当前身上实际穿着的完整衣着与佩戴（根据剧情穿脱实时更新）；已脱下的物品不写进 wear。
      * **removedItemsLock（卸下状态防回滚）**：
-       - 记录剧情中已脱下/摘下且尚未重新穿戴的衣物或饰品，注明最新状态；这不是随身道具清单。
-       - **继承铁律**：本段未明确重新穿戴的物品必须保留未穿戴状态。每件实物只保留一条，物品名称保持稳定，括号只更新为最新位置/持有人；同一件外套从衣架移到别人手中时更新原条目，禁止另加一条。不得同时放进 inventory 和 removedItemsLock；不要合并确为不同的两件实物。
-       - 只有剧情明确描写重新戴上某件物品时，才把该物品写入同一个个体的 unlockedItems 数组；不确定时不要写。
+       - 记录当前这身穿着中已脱下/摘下、尚未重新穿戴的衣物或饰品，注明最新状态；这不是随身道具清单。
+       - 每件实物只保留一条，物品名称保持稳定，括号只更新为最新位置/持有人；同一件外套从衣架移到别人手中时更新原条目，禁止另加一条。不得同时放进 inventory 和 removedItemsLock；不要合并确为不同的两件实物。
+       - 剧情明确描写重新戴上某件物品时，把该物品写入同一个体的 unlockedItems 数组，并在 wear 中写明。换上整套新衣后，上一身脱下的衣物由插件自动清除；眼镜、首饰等配饰在明确重新戴上前保持锁定。
      * **inventory**：只记录非穿戴类道具，如信物、钥匙、手机；衣物、鞋袜和佩戴饰品只写入 wear 或 removedItemsLock，不得作为随身道具。不要按固定条数裁剪；本段未明确消耗、丢弃或转交的旧道具应保留，仅合并同一实物的重复记录，不同实物保持区分。
      * **viewTarget**：本段剧情中该角色私下看到、听到、读到或感知到、且尚未公开的关键信息（如密信内容、偷听到的对话、私下观察到的动作）。只写该角色有权知道的内容；公共事件或旁白已知信息不要重复；没有则留空字符串。该字段只给对应角色看，严禁把 A 的私密视角写进 B 的 viewTarget。
 3. **todosAndPromises（只记真正需要跨轮跟进的事项）**：
@@ -3766,10 +2806,10 @@ ${CHARACTER_MEMORY_RULES}
         "location": "当前具体地点或有明确依据的常住地",
         "locationEvidence": "本段支持地点的原文短句；未变化时沿用旧账本",
         "addressing": "稳定自称及说话者—对象称呼关系；未变化时沿用旧账本",
-        "addressingEvidence": "支持本段称呼变化的原文对话；未变化时留空"
+        "addressingEvidence": "支持本段称呼变化的原文对话；未变化时留空",
         "statusAndAction": "神态动作与当前正在做的事",
         "wear": "当前衣着与佩戴",
-        "removedItemsLock": ["已摘下/脱下未重新穿戴的饰品或衣物（未重戴绝不清除）"],
+        "removedItemsLock": ["当前穿着中已摘下/脱下、尚未重新穿戴的饰品或衣物"],
         "unlockedItems": ["本段明确重新戴上的物品；没有则留空数组"],
         "inventory": ["非穿戴类随身道具/信物"],
         "viewTarget": "本段该角色私下所见/所闻、且其他角色尚不知情的关键信息；没有则留空字符串",
@@ -3787,9 +2827,9 @@ ${CHARACTER_MEMORY_RULES}
   }
 }`;
 
-    if (summaryOnly) systemPrompt = "你是剧情事实归档器。仅总结提供的连续剧情，返回 JSON {\"l0_summary\":\"剧情事实\",\"keywords\":[\"关键词\"]}。不要返回或更新人物状态账本。署名只用于区分发言，不能据此虚构剧情身份。尚未公开的私密视角、密信或偷听内容不写入公共剧情时间线。l0_summary 必须以具体的剧情内时间锚点开头（原文或账本中明确出现的日期/时刻/季节），严禁用“当夜/次日/数日后”等宽泛词开头；覆盖多轮时开头给出起止锚点，锚点之后的内部推进才可用相对表达；整份对话都没有明确时间时，用“第一日/第二日”这类天数表达。严禁编造没有依据的精确日期，严禁把楼层时间戳当剧情时间。正文按实际时间顺序用白描压缩关键事件、人物关系和物品变动，不写氛围、心理、比喻或任何修辞。关键词不超过 5 个。\n" + SUMMARY_FACTS_ONLY_RULE;
+    if (summaryOnly) systemPrompt = "你是剧情事实归档器。仅总结提供的连续剧情，返回 JSON {\"l0_summary\":\"剧情事实\",\"keywords\":[\"关键词\"]}。不要返回或更新人物状态账本。署名只用于区分发言，不能据此虚构剧情身份。尚未公开的私密视角、密信或偷听内容不写入公共剧情时间线。l0_summary 必须以具体的剧情内时间锚点开头（原文或与归档区间对应的账本锚点中明确出现的日期/时刻/季节），严禁用“当夜/次日/数日后”等宽泛词开头；覆盖多轮时开头给出起止锚点，锚点之后的内部推进才可用相对表达；整份对话都没有明确时间时，用“第一日/第二日”这类天数表达。严禁编造没有依据的精确日期，严禁把楼层时间戳当剧情时间。\n" + l0SelectionAndLengthRule + "\n关键词不超过 5 个。\n" + SUMMARY_FACTS_ONLY_RULE;
 
-    if (incrementalState) systemPrompt = "同时完成两项任务：l0_summary 以具体的剧情内时间锚点开头（原文或账本中明确出现的日期/时刻/季节；严禁“当夜/次日/数日后”等宽泛词开头，锚点之后的内部推进才可用相对表达；整份对话都没有明确时间时用“第一日/第二日”这类天数表达），总结本次归档范围的全部剧情，keywords 返回不超过 5 个关键词；stateUpdate 仅返回状态基准第 " + stateBaseRound + " 轮之后的新变化。禁止重新执行基准之前的转交、消耗或穿脱。不要返回完整 stateLedger 或完整物品清单。尚未公开的私密视角不写入公共总结。根对象格式：" + JSON.stringify({ l0_summary: "剧情事实", keywords: [], stateUpdate: { version: 1, baseRound: stateBaseRound, changes: {} } }) + "\n以下状态协议的完整 JSON 应放在 stateUpdate 字段内：\n" + buildStateUpdateInstruction(stateBaseRound) + "\n" + SUMMARY_FACTS_ONLY_RULE;
+    if (incrementalState) systemPrompt = "同时完成两项任务：l0_summary 以具体的剧情内时间锚点开头（原文或账本中明确出现的日期/时刻/季节；严禁“当夜/次日/数日后”等宽泛词开头，锚点之后的内部推进才可用相对表达；整份对话都没有明确时间时用“第一日/第二日”这类天数表达），总结本次归档范围的全部剧情，keywords 返回不超过 5 个关键词；stateUpdate 仅返回状态基准第 " + stateBaseRound + " 轮之后的新变化。禁止重新执行基准之前的转交、消耗或穿脱。不要返回完整 stateLedger 或完整物品清单。尚未公开的私密视角不写入公共总结。\n" + l0SelectionAndLengthRule + "\n根对象格式：" + JSON.stringify({ l0_summary: "剧情事实", keywords: [], stateUpdate: { version: 1, baseRound: stateBaseRound, changes: {} } }) + "\n以下状态协议的完整 JSON 应放在 stateUpdate 字段内：\n" + buildStateUpdateInstruction(stateBaseRound) + "\n" + SUMMARY_FACTS_ONLY_RULE;
 
     const safeUserName = String(userName || "").slice(0, 200);
     const safeCharName = String(charName || "").slice(0, 200);
@@ -3805,7 +2845,13 @@ ${currentStateJson}
 ${dialogueText}
 
 请先根据剧情本身判断实际出场个体，输出覆盖这段连续剧情的 L0 摘要，并更新到第 ${currentRound} 轮结束后的状态：`;
-    if (summaryOnly) userPrompt = "【本次归档范围】第 " + roundRange + " 轮\n【玩家署名】" + safeUserName + "\n【回复署名】" + safeCharName + "\n【剧情原文】\n" + stripStateUpdateBlocks(dialogueText);
+    if (summaryOnly) {
+        // Only pass a time anchor that corresponds to the archived span (never later live ledger time).
+        const intervalState = getStateLedgerAtMessage(working, startMessageId - 1);
+        const intervalTime = intervalState?.endMessageId >= 0 ? asString(intervalState?.ledger?.time, "") : "";
+        const timeAnchorHint = intervalTime && intervalTime !== "未知时间" ? `\n【归档前对应剧情时间参考】${intervalTime}` : "";
+        userPrompt = "【本次归档范围】第 " + roundRange + " 轮（连续 " + roundCount + " 轮）" + timeAnchorHint + "\n【玩家署名】" + safeUserName + "\n【回复署名】" + safeCharName + "\n【剧情原文】\n" + stripStateUpdateBlocks(dialogueText);
+    }
 
     if (incrementalState) userPrompt += "\n【状态基准】第 " + stateBaseRound + " 轮结束；状态只提取该基准之后的新变化，剧情总结仍覆盖第 " + roundRange + " 轮全部事实。";
     const messages = [
@@ -3816,6 +2862,7 @@ ${dialogueText}
     let parsed = null;
     let parsedStateUpdate = null;
     let lastError = null;
+    let compressRetryRequested = false;
 
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
         try {
@@ -3830,18 +2877,36 @@ ${dialogueText}
                 await sleepWithAbort(delayMs, signal);
             }
 
+            const retryInstruction = compressRetryRequested
+                ? `${userPrompt}\n\n【长度压缩要求】上一次返回的 l0_summary 严重偏长（已超过 ${summaryCompressThreshold} 字），请精简过程细节、保留关键事件与末轮结果，尽量控制在 ${summaryWordLimit}（绝不超过 ${summaryMaxChars} 字），只输出一个合法 JSON 对象，不要 Markdown 代码块或额外解释，并确保包含 ${incrementalState ? "l0_summary、keywords、stateUpdate" : (summaryOnly ? "l0_summary、keywords" : "l0_summary、keywords、stateLedger")}。`
+                : `${userPrompt}\n\n【格式纠正】上一次返回无法解析为有效摘要 JSON 或没有有效剧情事实。请重新阅读原文，只输出一个合法 JSON 对象，不要 Markdown 代码块、不要额外解释，并确保包含 ${incrementalState ? "l0_summary、keywords、stateUpdate" : (summaryOnly ? "l0_summary、keywords" : "l0_summary、keywords、stateLedger")}。上一次错误：${String(lastError?.message || "格式无法解析").slice(0, 300)}`;
             const retryMessages = attempt === 1
                 ? messages
                 : [
                     { role: "system", content: systemPrompt },
                     {
                         role: "user",
-                        content: `${userPrompt}\n\n【格式纠正】上一次返回无法解析为有效摘要 JSON 或没有有效剧情事实。请重新阅读原文，只输出一个合法 JSON 对象，不要 Markdown 代码块、不要额外解释，并确保包含 ${incrementalState ? "l0_summary、keywords、stateUpdate" : (summaryOnly ? "l0_summary、keywords" : "l0_summary、keywords、stateLedger")}。上一次错误：${String(lastError?.message || "格式无法解析").slice(0, 300)}`,
+                        content: retryInstruction,
                     },
                 ];
             const rawOutput = await callIndependentLLM(settings, retryMessages, { signal });
             parsed = safeParseJSON(rawOutput);
-            if (parsed && typeof parsed.l0_summary === "string" && sanitizeSummaryFlourish(parsed.l0_summary, summaryMaxChars)) {
+            const cleanedSummary = parsed && typeof parsed.l0_summary === "string"
+                ? sanitizeSummaryFlourish(parsed.l0_summary)
+                : "";
+            if (cleanedSummary) {
+                if (cleanedSummary.length > summaryMaxChars) {
+                    compressRetryRequested = true;
+                    parsed = null;
+                    lastError = new Error(`摘要长度（${cleanedSummary.length} 字）超过可保存上限（${summaryMaxChars} 字），拒绝静默截断`);
+                    continue;
+                }
+                if (cleanedSummary.length > summaryCompressThreshold && attempt < maxAttempts) {
+                    compressRetryRequested = true;
+                    parsed = null;
+                    lastError = new Error(`摘要长度（${cleanedSummary.length} 字）严重超出软目标（${summaryWordLimit}），触发重试压缩`);
+                    continue;
+                }
                 if (incrementalState) {
                     parsedStateUpdate = parseStateUpdateJson(JSON.stringify(parsed.stateUpdate));
                     if (parsedStateUpdate.baseRound !== stateBaseRound) throw Error("合并请求的状态基准不匹配");
@@ -3849,9 +2914,11 @@ ${dialogueText}
                 }
                 break;
             }
+            compressRetryRequested = false;
             parsed = null;
             lastError = new Error(`模型返回格式无法解析为有效摘要 JSON 或摘要仅含无效收尾（响应长度 ${String(rawOutput).length}）`);
         } catch (error) {
+            compressRetryRequested = false;
             parsed = null;
             parsedStateUpdate = null;
             if (signal?.aborted || error?.name === "AbortError") throw createAbortError();
@@ -3884,7 +2951,10 @@ ${dialogueText}
 
     // Avoid paid embedding/merge work when the chat or epoch is already stale.
     if (!turnInfo.shouldCommit()) return null;
-    const summaryText = sanitizeSummaryFlourish(parsed.l0_summary, summaryMaxChars);
+    const summaryText = sanitizeSummaryFlourish(parsed.l0_summary);
+    if (!summaryText || summaryText.length > summaryMaxChars) {
+        throw new Error(`摘要长度（${summaryText.length} 字）超过可保存上限（${summaryMaxChars} 字），拒绝静默截断`);
+    }
     const keywords = normalizeStringList(parsed.keywords, 8);
     const previousStateLedger = deepClone(working.stateLedger);
     const stateSource = getStateLedgerAtMessage(working, endMessageId);
@@ -4029,14 +3099,22 @@ export async function rebuildMemoryHierarchy(settings, memoryData, shouldCommit 
  */
 async function mergeSummariesAtLevel(settings, currentLevel, items, mergedRoundRange, signal = null) {
     const targetLevel = currentLevel + 1;
-    const wordLimit = targetLevel === 1 ? "150~250字" : "250~400字";
+    const levelPromptSpec = targetLevel === 1
+        ? {
+            focus: "1. 合并因果相连的事件，只留阶段结果、关系变化、仍有效的承诺和线索（例如前序把密信交给乙、乙答应周五前送达，L1 保留“乙接下密信，答应周五前送达”，省去普通递水等过场）。",
+            lengthHint: "建议控制在 250 字以内，不设最低字数，事实少可更短，严禁按条逐轮复述",
+        }
+        : {
+            focus: "1. 再省去中间过程，只留长期仍成立的变化（主线转折结果、稳定关系定局、未决长期承诺与关键伏笔）。",
+            lengthHint: "建议控制在 350 字以内，不设最低字数，事实少可更短，严禁随层级强行拉长",
+        };
 
     const systemPrompt = `你是一个叙事剧情时间线提炼引擎。
-请将连续的 ${items.length} 轮【第 ${mergedRoundRange} 轮剧情微摘要】合并为一条连贯、高信息密度的【L${targetLevel} 故事脉络时间线】（篇幅 ${wordLimit}）。
+请将连续的 ${items.length} 轮【第 ${mergedRoundRange} 轮剧情微摘要】合并为一条连贯、高信息密度的【L${targetLevel} 故事脉络时间线】（${levelPromptSpec.lengthHint}）。
 
 合并要求：
 ${SUMMARY_FACTS_ONLY_RULE}
-1. 按剧情内先后顺序压缩事实，保留重要事件、人物关系变化、关键承诺和随身道具变动。
+${levelPromptSpec.focus}
 2. 只做去重和压缩，不续写、不推测心理、不渲染气氛，也不添加原文没有的比喻、隐喻或结尾抒情段。
 3. 禁止使用“两人之间热烈的情感张力缓慢升腾”“空气中弥漫着暧昧的氛围”等空泛套话；段首以本段起止的具体剧情内时间锚点开头，禁止用“那一周里/数日间/近日”等宽泛词开头；段内保留各事件自带的时间标记，锚点之后才可用相对推进；整段都没有明确时间锚点时，用“第一日/第二日”这类天数表达限定时间。严禁把楼层编号或现实时间戳当作剧情时间，也不得为了“起承转合”编造过渡。
 4. **直接输出合并后的纯叙事文本**，严禁包含任何代码或格式说明。`;
@@ -4050,27 +3128,18 @@ ${SUMMARY_FACTS_ONLY_RULE}
         { role: "user", content: `请将以下时间线的各轮剧情摘要合并为一段连贯故事脉络：\n\n${listText}` },
     ], { jsonMode: false, signal });
 
-    return sanitizeSummaryFlourish(
+    const cleaned = sanitizeSummaryFlourish(
         merged.replace(/^```[\s\S]*?\n/, "").replace(/```$/, "").trim(),
-        4000,
     );
+    if (cleaned.length > MAX_SUMMARY_SAVE_CHARS) {
+        throw new Error(`L${targetLevel} 合并结果长度（${cleaned.length} 字）超过可保存上限（${MAX_SUMMARY_SAVE_CHARS} 字），已保留源层条目`);
+    }
+    return cleaned;
 }
 
 /**
  * 混合检索回溯池
  */
-function extractBigramsAndTokens(text) {
-    if (!text) return new Set();
-    const cleaned = text.replace(/[^\u4e00-\u9fa5a-zA-Z0-9]/g, "");
-    const set = new Set();
-    for (let i = 0; i < cleaned.length - 1; i++) {
-        set.add(cleaned.slice(i, i + 2));
-    }
-    const words = text.toLowerCase().match(/[a-z0-9]{2,}/g) || [];
-    words.forEach(w => set.add(w));
-    return set;
-}
-
 function getMemorySearchTokens(item) {
     if (!item || typeof item !== "object") return new Set();
     const text = String(item.text || "");
@@ -4081,435 +3150,6 @@ function getMemorySearchTokens(item) {
     const tokens = extractBigramsAndTokens(`${text} ${keywords}`);
     memorySearchTokenCache.set(item, { signature, tokens });
     return tokens;
-}
-
-function cosineSimilarity(vecA, vecB) {
-    if (!Array.isArray(vecA) || !Array.isArray(vecB) || vecA.length !== vecB.length) return 0;
-    let dot = 0, normA = 0, normB = 0;
-    for (let i = 0; i < vecA.length; i++) {
-        dot += vecA[i] * vecB[i];
-        normA += vecA[i] * vecA[i];
-        normB += vecB[i] * vecB[i];
-    }
-    return normA && normB ? dot / (Math.sqrt(normA) * Math.sqrt(normB)) : 0;
-}
-
-
-async function getQueryEmbedding(settings, queryText, allowNetwork = true) {
-    if (!settings.useEmbeddingApi || !settings.embeddingApiUrl || !settings.embeddingApiKey) return null;
-    // Config/credentials scope the cache; result selection is recomputed against live memory.
-    const key = JSON.stringify([embeddingServiceKey(settings), queryText.slice(0, 1000)]);
-    const cached = queryEmbeddingCache.get(key);
-    if (cached && cached.expiresAt > Date.now()) {
-        queryEmbeddingCache.delete(key);
-        queryEmbeddingCache.set(key, cached);
-        diagnostics.embeddingCacheHits++;
-        return cached.promise;
-    }
-    if (!allowNetwork) return null;
-    const entry = { expiresAt: Date.now() + QUERY_CACHE_TTL_MS, promise: null };
-    entry.promise = getEmbeddingVector(settings, queryText, 2500).then(vector => {
-        if (!vector && queryEmbeddingCache.get(key) === entry) queryEmbeddingCache.delete(key);
-        return vector;
-    }, error => {
-        if (queryEmbeddingCache.get(key) === entry) queryEmbeddingCache.delete(key);
-        throw error;
-    });
-    queryEmbeddingCache.delete(key);
-    queryEmbeddingCache.set(key, entry);
-    while (queryEmbeddingCache.size > 20) queryEmbeddingCache.delete(queryEmbeddingCache.keys().next().value);
-    return entry.promise;
-}
-
-/**
- * 向量记忆（原文细节召回）：已归档楼层的原文按消息切块建向量。
- * 只存向量与内容签名，不复制原文；查询时用当前聊天核对签名，编辑过的块自动失效。
- */
-export function rawVectorMemoryActive(settings = {}) {
-    return Boolean(settings.vectorRawMemory && settings.useEmbeddingApi
-        && String(settings.embeddingApiUrl || "").trim() && String(settings.embeddingApiKey || "").trim());
-}
-
-function buildRawChunkText(msg) {
-    return stripStateUpdateBlocks(String(msg?.mes || ""));
-}
-
-// 原文块数据（签名、文本、分词）按消息对象缓存：字符串不可变，mes 引用相同即内容未变。
-// 召回与同步每轮都会扫描全部已归档楼层，避免对同一楼层反复做状态块剥离和全量分词。
-const rawChunkDataCache = new WeakMap();
-function rawChunkData(msg) {
-    if (!msg || typeof msg !== "object") return null;
-    const cached = rawChunkDataCache.get(msg);
-    if (cached && cached.mes === msg.mes) return cached;
-    const text = buildRawChunkText(msg);
-    const data = { mes: msg.mes, text, sig: `${text.length}:${hashTodoText(text)}`,
-        tokens: extractBigramsAndTokens(text) };
-    rawChunkDataCache.set(msg, data);
-    return data;
-}
-
-// 已通过完整校验的条目按对象身份记录：normalizeMemoryData 在每次 UI 刷新都会执行，
-// 逐条重建 500×上千米级向量数组的开销不可接受；会话内只有本引擎原地改动这些条目
-// （删除重映射平移 index、采样删 embedding）， Reload 后 JSON 解析出的新对象会重新校验。
-const validatedRawVectorEntries = new WeakSet();
-
-function normalizeRawVectorEntry(entry) {
-    const index = Number(entry.index);
-    if (!Number.isInteger(index) || index < 0 || index > 10_000_000) return null;
-    const normalized = { index, sig: asString(entry.sig, "", 200) };
-    const embedding = normalizeEmbeddingVector(entry.embedding);
-    if (embedding) {
-        normalized.embedding = embedding;
-        normalized.model = asString(entry.model, "", 200);
-        normalized.dim = embedding.length;
-    }
-    return normalized;
-}
-
-function sanitizeRawVectors(value) {
-    if (!Array.isArray(value)) return [];
-    const seen = new Set();
-    const list = [];
-    let unchanged = true;
-    for (const entry of value) {
-        let normalized = null;
-        if (validatedRawVectorEntries.has(entry)
-            && Number.isInteger(entry.index) && entry.index >= 0 && entry.index <= 10_000_000
-            && typeof entry.sig === "string") {
-            normalized = entry;
-        } else {
-            normalized = entry && typeof entry === "object" && !Array.isArray(entry)
-                ? normalizeRawVectorEntry(entry) : null;
-            if (normalized) {
-                validatedRawVectorEntries.add(normalized);
-                if (normalized !== entry) unchanged = false;
-            }
-        }
-        if (!normalized || seen.has(normalized.index)) { unchanged = false; continue; }
-        seen.add(normalized.index);
-        if (list.length && list[list.length - 1].index > normalized.index) unchanged = false;
-        list.push(normalized);
-    }
-    // 全部条目原样保留且有序时返回原数组，保持引用稳定（同步任务持有 byIndex 映射）。
-    if (unchanged) return value;
-    list.sort((a, b) => a.index - b.index);
-    return list;
-}
-
-// 超出上限时按均匀采样保留向量，未采样的条目保留签名占位，避免每次同步反复重嵌入。
-function sampleRawVectorEmbeddings(memoryData) {
-    const list = memoryData?.rawVectors;
-    if (!Array.isArray(list)) return;
-    const embedded = list.filter(entry => Array.isArray(entry.embedding));
-    if (embedded.length <= MAX_RAW_VECTORS) return;
-    const keep = new Set(Array.from({ length: MAX_RAW_VECTORS }, (_, i) =>
-        embedded[Math.floor((i * (embedded.length - 1)) / Math.max(1, MAX_RAW_VECTORS - 1))]));
-    for (const entry of embedded) {
-        if (!keep.has(entry)) {
-            delete entry.embedding;
-            delete entry.model;
-            delete entry.dim;
-        }
-    }
-}
-
-// 批量嵌入的熔断键按服务配置隔离：修正地址或 Key 后不必等旧配置的 60 秒冷却。
-function rawBatchFailureKey(settings) {
-    return `raw-batch:${embeddingServiceKey(settings)}`;
-}
-
-function recordEmbeddingFailure(settings, status = 0) {
-    const failure = { status, at: Date.now() };
-    embeddingFailures.set(rawBatchFailureKey(settings), { ...failure, until: failure.at + 60_000 });
-    diagnostics.lastEmbeddingFailure = failure;
-}
-
-/**
- * 批量嵌入：一次 /embeddings 请求携带多段原文，按返回的 index 对齐。
- * 需要渠道支持 OpenAI /embeddings 批量格式（data 数组带 index）；仅支持单个文本的端点不适用。
- */
-export async function getEmbeddingVectors(settings, texts, timeoutMs = EMBEDDING_REQUEST_TIMEOUT_MS, signal = null) {
-    throwIfAborted(signal);
-    if (!rawVectorMemoryActive(settings) || !Array.isArray(texts) || texts.length === 0) return null;
-    const failureKey = rawBatchFailureKey(settings);
-    if (Date.now() < (embeddingFailures.get(failureKey)?.until || 0)) return null;
-    try {
-        const baseUrl = String(settings.embeddingApiUrl).trim().replace(/\/+$/, "");
-        const endpoint = baseUrl.endsWith("/embeddings") ? baseUrl : `${baseUrl}/embeddings`;
-        diagnostics.embeddingRequests++;
-        const res = await fetchWithTimeout(endpoint, {
-            method: "POST",
-            headers: {
-                "Content-Type": "application/json",
-                "Authorization": `Bearer ${String(settings.embeddingApiKey).trim()}`,
-            },
-            body: JSON.stringify({
-                model: resolveEmbeddingModelName(settings),
-                input: texts.map(text => String(text ?? "").slice(0, 1000)),
-            }),
-        }, timeoutMs, signal);
-        if (!res.ok) {
-            recordEmbeddingFailure(settings, res.status);
-            return null;
-        }
-        const data = JSON.parse(await readResponseText(res, timeoutMs, signal));
-        const rows = Array.isArray(data?.data) ? data.data.slice()
-            .sort((a, b) => numOr(a?.index, 0) - numOr(b?.index, 0)) : [];
-        const vectors = rows.map(row => normalizeEmbeddingVector(row?.embedding));
-        if (vectors.length !== texts.length || vectors.some(vector => !vector?.length)) {
-            recordEmbeddingFailure(settings);
-            return null;
-        }
-        embeddingFailures.delete(failureKey);
-        diagnostics.lastEmbeddingFailure = null;
-        return vectors;
-    } catch (e) {
-        if (signal?.aborted || e?.name === "AbortError") throw createAbortError();
-        recordEmbeddingFailure(settings);
-        return null;
-    }
-}
-
-/**
- * 为已归档楼层补齐原文向量。每次调用最多处理 maxMessages 条，
- * 返回本次新嵌入的数量；失败静默返回 0，由下次归档或手动回填补齐。
- */
-export async function embedArchivedRawVectors(settings, memoryData, chat, { signal = null, maxMessages = 48 } = {}) {
-    if (!rawVectorMemoryActive(settings) || !Array.isArray(chat) || !memoryData) return 0;
-    if (!Array.isArray(memoryData.rawVectors)) memoryData.rawVectors = [];
-    const byIndex = new Map(memoryData.rawVectors.map(entry => [entry.index, entry]));
-    const upper = Math.min(numOr(memoryData.lastProcessedMessageId, -1), chat.length - 1);
-    if (upper < 0) return 0;
-    const jobs = [];
-    const replaced = new Set();
-    const currentModel = resolveEmbeddingModelName(settings);
-    for (let index = 0; index <= upper && jobs.length < maxMessages; index++) {
-        const msg = chat[index];
-        if (!msg || !isStoryMessage(msg, settings.includeNativeHidden)) continue;
-        const chunk = rawChunkData(msg);
-        // 空文本（纯状态块、空楼层）不建向量：空 input 会被多数端点拒绝并卡住整批。
-        if (!chunk || !chunk.text) continue;
-        const existing = byIndex.get(index);
-        // 签名未变化则跳过：采样占位（无向量）保持等待回填，不反复重嵌入；
-        // 已有向量但模型更换的条目重新嵌入，否则检索会因模型不符永久忽略旧向量。
-        if (existing && existing.sig === chunk.sig
-            && (!Array.isArray(existing.embedding) || existing.model === currentModel)) continue;
-        if (existing) replaced.add(index);
-        jobs.push({ index, sig: chunk.sig, text: chunk.text });
-    }
-    if (!jobs.length) return 0;
-    let embedded = 0;
-    for (let offset = 0; offset < jobs.length; offset += RAW_VECTOR_BATCH_SIZE) {
-        throwIfAborted(signal);
-        const batch = jobs.slice(offset, offset + RAW_VECTOR_BATCH_SIZE);
-        // 批量请求携带多条原文，耗时接近单条的批大小倍数；按批大小放宽超时，慢渠道不至于每批都熔断。
-        const batchTimeout = Math.max(EMBEDDING_REQUEST_TIMEOUT_MS, batch.length * RAW_VECTOR_TIMEOUT_PER_ITEM_MS);
-        const vectors = await getEmbeddingVectors(settings, batch.map(job => job.text), batchTimeout, signal);
-        if (!vectors) break;
-        if (replaced.size) {
-            memoryData.rawVectors = memoryData.rawVectors.filter(entry => !replaced.has(entry.index));
-            replaced.clear();
-        }
-        for (let i = 0; i < batch.length; i++) {
-            const entry = {
-                index: batch[i].index,
-                sig: batch[i].sig,
-                model: resolveEmbeddingModelName(settings),
-                dim: vectors[i].length,
-                embedding: vectors[i].map(value => Number(value.toFixed(4))),
-            };
-            memoryData.rawVectors.push(entry);
-            validatedRawVectorEntries.add(entry);
-            embedded++;
-        }
-    }
-    if (embedded > 0) {
-        memoryData.rawVectors.sort((a, b) => a.index - b.index);
-        sampleRawVectorEmbeddings(memoryData);
-    }
-    return embedded;
-}
-
-/**
- * 楼层删除后重映射原文向量：删除区间内的块丢弃，其余平移并核对指纹。
- */
-export function reconcileRawVectorsAfterDeletion(memoryData, previousFingerprint, currentFingerprint, cutoff, removedCount) {
-    const list = memoryData?.rawVectors;
-    if (!Array.isArray(list) || !list.length || !Array.isArray(previousFingerprint) || !Array.isArray(currentFingerprint)) return false;
-    const kept = [];
-    let changed = false;
-    for (const entry of list) {
-        const index = Number(entry?.index);
-        if (!Number.isInteger(index) || index < 0) { changed = true; continue; }
-        if (index < cutoff) { kept.push(entry); continue; }
-        if (index < cutoff + removedCount) { changed = true; continue; }
-        const newIndex = index - removedCount;
-        if (newIndex < 0 || newIndex >= currentFingerprint.length || previousFingerprint[index] !== currentFingerprint[newIndex]) {
-            changed = true;
-            continue;
-        }
-        if (newIndex !== index) {
-            entry.index = newIndex;
-            changed = true;
-        }
-        kept.push(entry);
-    }
-    memoryData.rawVectors = kept;
-    return changed;
-}
-
-function roundForMessageIndex(roundIndex, index) {
-    const turns = roundIndex?.aiTurns || [];
-    for (const turn of turns) {
-        if (turn.idx >= index) return turn.round;
-    }
-    return turns.length ? turns.at(-1).round : 0;
-}
-
-function currentFactQueryIntent(query) {
-    const text = String(query || '').toLowerCase();
-    if (/(以前|从前|当初|当时|最初|曾经|过去|历史上|先后|变化过程|后来怎么)/.test(text)) {
-        return { location: false, addressing: false, current: false };
-    }
-    const location = /(哪里|哪儿|何处|在哪|住址|居住地|现居|住所|所在地|当前位置|当前地点|去向|目前.*(?:住|地点|位置)|现在.*(?:住|地点|位置)|当前.*(?:住|地点|位置)|如今.*(?:住|地点|位置))/.test(text);
-    const addressing = /(自称|称呼|称谓|叫法|怎么叫|如何称呼|怎么称呼|惯用语)/.test(text);
-    return { location, addressing, current: location || addressing };
-}
-
-function quotedAddressTerms(value) {
-    return [...String(value || '').matchAll(/[「『“\"]([^」』”\"]+)[」』”\"]/g)]
-        .map(match => match[1].trim()).filter(Boolean);
-}
-
-function characterMentionedInQuery(name, info, focus, addressingQuery) {
-    const aliases = [...characterAliases(name, info)];
-    if (aliases.some(alias => alias && focus.includes(alias.toLowerCase()))) return true;
-    return addressingQuery && quotedAddressTerms(info?.addressing)
-        .some(term => focus.includes(term.toLowerCase()));
-}
-
-// 按句末标点切分；不用 lookbehind，避免 Safari 16.4 之前解析整个模块失败。
-function splitStorySentences(source) {
-    const parts = [];
-    let start = 0;
-    for (let i = 0; i < source.length; i++) {
-        if ("。！？!?\n".includes(source[i])) {
-            parts.push(source.slice(start, i + 1));
-            start = i + 1;
-        }
-    }
-    if (start < source.length) parts.push(source.slice(start));
-    return parts.map(part => part.trim()).filter(Boolean);
-}
-
-// 命中的原文块可能很长；围绕与问题重合度最高的一句裁出短片段。
-function buildRawExcerpt(text, queryBigrams, limit = 320) {
-    const source = String(text || "").trim();
-    if (source.length <= limit) return source;
-    const sentences = splitStorySentences(source);
-    if (!sentences.length) return source.slice(0, limit) + "……";
-    let best = 0, bestOverlap = -1;
-    for (let i = 0; i < sentences.length; i++) {
-        const tokens = extractBigramsAndTokens(sentences[i]);
-        let overlap = 0;
-        for (const token of tokens) if (queryBigrams.has(token)) overlap++;
-        if (overlap > bestOverlap) { bestOverlap = overlap; best = i; }
-    }
-    let start = best, end = best, length = sentences[best].length;
-    while (length < limit) {
-        const prev = start > 0 ? sentences[start - 1].length : Infinity;
-        const next = end < sentences.length - 1 ? sentences[end + 1].length : Infinity;
-        if (prev === Infinity && next === Infinity) break;
-        if (prev <= next) { start--; length += prev; } else { end++; length += next; }
-    }
-    let excerpt = sentences.slice(start, end + 1).join("");
-    // 省略号计入总长，最终片段严格不超过 limit。
-    const head = start > 0 ? "……" : "";
-    const tail = end < sentences.length - 1 ? "……" : "";
-    const budget = limit - head.length - tail.length;
-    if (excerpt.length > budget) excerpt = excerpt.slice(0, Math.max(0, budget));
-    return head + excerpt + tail;
-}
-
-async function retrieveRawExcerpts(settings, memoryData, queryText, options) {
-    const chat = options.chat;
-    if (!Array.isArray(chat)) return [];
-    const focus = String(options.focusQuery || queryText).toLowerCase();
-    const intent = currentFactQueryIntent(focus);
-    const names = [];
-    const stateMatches = [];
-    for (const [name, character] of Object.entries(memoryData.stateLedger?.characters || {})) {
-        const aliases = [...characterAliases(name, character)];
-        if (characterMentionedInQuery(name, character, focus, intent.addressing)) {
-            names.push(...aliases);
-            stateMatches.push([name, character]);
-        }
-    }
-    const expanded = [focus, ...new Set(names)].join(' ');
-    const queryEmbedding = await getQueryEmbedding(settings, expanded, options.allowNetwork !== false);
-    const embeddingModel = resolveEmbeddingModelName(settings);
-    const queryBigrams = extractBigramsAndTokens(expanded);
-    const upper = Math.min(numOr(memoryData.lastProcessedMessageId, -1), chat.length - 1);
-    const scored = [];
-    for (const entry of memoryData.rawVectors || []) {
-        if (!Array.isArray(entry.embedding) || !Number.isInteger(entry.index)) continue;
-        if (entry.index > upper) continue;
-        const msg = chat[entry.index];
-        const chunk = rawChunkData(msg);
-        if (!chunk || entry.sig !== chunk.sig) continue;
-        // 查询向量不可用（超时/熔断/断网）时退化为纯词法召回，而不是零召回；
-        // 词法打分不依赖向量维度与模型，此时对全部条目放行。
-        if (queryEmbedding && (entry.dim !== queryEmbedding.length || entry.model !== embeddingModel)) continue;
-        const text = chunk.text;
-        if (!text) continue;
-        const entryRound = roundForMessageIndex(options.roundIndex, entry.index);
-        const textLower = text.toLowerCase();
-        // For a current-state/usage question, a newer source-backed ledger value supersedes older raw wording.
-        if (intent.current && entryRound > 0 && stateMatches.some(([name, character]) => {
-            const aliases = [...characterAliases(name, character)].map(alias => alias.toLowerCase());
-            if (!aliases.some(alias => alias && textLower.includes(alias))) return false;
-            return (intent.location && numOr(character.locationRound, 0) > entryRound)
-                || (intent.addressing && numOr(character.addressingRound, 0) > entryRound);
-        })) continue;
-        let score = 0;
-        const reasons = [];
-        const alias = names.find(name => text.toLowerCase().includes(String(name).toLowerCase()));
-        if (alias) { score += 0.25; reasons.push('人物别名：' + alias); }
-        const tokens = chunk.tokens;
-        let overlap = 0;
-        for (const token of queryBigrams) if (tokens.has(token)) overlap++;
-        const lexical = queryBigrams.size && tokens.size ? overlap / Math.sqrt(queryBigrams.size * tokens.size) : 0;
-        score += lexical * 0.6;
-        if (lexical >= 0.2) reasons.push('原文词语相近');
-        const similarity = queryEmbedding ? Math.max(0, cosineSimilarity(queryEmbedding, entry.embedding)) : 0;
-        score += similarity * 1.2;
-        if (intent.current && upper > 0) score += (entry.index / upper) * 0.2;
-        if (similarity >= 0.2) reasons.push('向量语义相关');
-        if (score < 0.12) continue;
-        scored.push({ entry, text, score, reason: reasons.join('；') || '话题词语相关' });
-    }
-    scored.sort((a, b) => b.score - a.score || (intent.current ? b.entry.index - a.entry.index : a.entry.index - b.entry.index));
-    const topK = Math.min(20, Math.max(1, numOr(settings.retrievalTopK, 3)));
-    const selected = [];
-    const seenTexts = new Set();
-    for (const result of scored) {
-        if (selected.length >= topK) break;
-        const round = roundForMessageIndex(options.roundIndex, result.entry.index);
-        const excerpt = buildRawExcerpt(result.text, queryBigrams);
-        const dedupeKey = excerpt.replace(/\s+/g, '').toLowerCase();
-        if (seenTexts.has(dedupeKey)) continue;
-        seenTexts.add(dedupeKey);
-        const item = {
-            id: `raw-${result.entry.index}`,
-            roundRange: String(Math.max(1, round)),
-            text: excerpt,
-            isRaw: true,
-            messageId: result.entry.index,
-        };
-        selected.push(item);
-        if (Array.isArray(options.details)) options.details.push({ id: item.id, roundRange: item.roundRange, score: result.score, reason: result.reason });
-    }
-    return selected;
 }
 
 export async function retrieveRelevantArchivedMemories(settings, memoryData, queryText, options = {}) {

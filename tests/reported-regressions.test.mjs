@@ -39,6 +39,86 @@ test('item identity preserves distinguishing descriptions and separate coloured 
     assert.equal(normalizeCharacterItems({ removedItemsLock: ['外套（黑色，已脱下）', '外套（白色，已脱下）'] }).removedItemsLock.length, 2);
 });
 
+test('inline state inside item parentheses preserves distinguishing identifiers and blocks ambiguous bare-name removal', () => {
+    const phone1 = '手机（编号1放在长裤口袋）';
+    const phone2 = '手机（编号2放在长裤口袋）';
+    const phone1Desk = '手机（编号1放在客厅桌面）';
+    assert.notEqual(ledgerItemIdentity(phone1), ledgerItemIdentity(phone2));
+    assert.equal(ledgerItemIdentity(phone1), ledgerItemIdentity(phone1Desk));
+
+    let ledger = { time: '十月十四日上午', todosAndPromises: [], characters: {
+        甲: { named: true, location: '客厅', wear: '白衬衫', inventory: [phone1, phone2, '批文'], removedItemsLock: [] },
+    } };
+    // Two phones with different IDs must stay distinct even when both are in the trouser pocket.
+    ledger = applyStateChanges(ledger, { version: 1, baseRound: 1, changes: { characters: {
+        甲: { inventoryAdd: [phone1Desk] },
+    } } }, 2);
+    assert.deepEqual(ledger.characters.甲.inventory, [phone1Desk, phone2, '批文']);
+
+    // Bare name "手机" is ambiguous when two phones exist, so neither is deleted.
+    ledger = applyStateChanges(ledger, { version: 1, baseRound: 2, changes: { characters: {
+        甲: { inventoryRemove: ['手机'] },
+    } } }, 3);
+    assert.deepEqual(ledger.characters.甲.inventory, [phone1Desk, phone2, '批文']);
+
+    // Specifying the distinguishing identifier removes only phone1; when only phone2 remains, bare name matches uniquely.
+    ledger = applyStateChanges(ledger, { version: 1, baseRound: 3, changes: { characters: {
+        甲: { inventoryRemove: ['手机（编号1）'] },
+    } } }, 4);
+    assert.deepEqual(ledger.characters.甲.inventory, [phone2, '批文']);
+
+    ledger = applyStateChanges(ledger, { version: 1, baseRound: 4, changes: { characters: {
+        甲: { inventoryRemove: ['手机'] },
+    } } }, 5);
+    assert.deepEqual(ledger.characters.甲.inventory, ['批文']);
+});
+
+test('re-wearing an accessory keeps identity attributes and reworded outfits do not wipe locks', () => {
+    let ledger = { time: '十月十四日夜', todosAndPromises: [], characters: {
+        乙: {
+            named: true,
+            location: '书房',
+            wear: '白色衬衫、黑色长裤，戴着翡翠胸针',
+            inventory: [],
+            removedItemsLock: ['戒指（红宝石，已摘下放在盒中）', '戒指（蓝宝石，已摘下放在盒中）', '外套（已脱下挂在衣架）'],
+        },
+    } };
+    // Counterexample 1: wearing back only the ruby ring (or vague "戒指") must NOT unlock the sapphire ring.
+    ledger = applyStateChanges(ledger, { version: 1, baseRound: 1, changes: { characters: {
+        乙: { wear: '白色衬衫、黑色长裤，戴着戒指（红宝石）' },
+    } } }, 2);
+    assert.deepEqual(ledger.characters.乙.removedItemsLock, ['戒指（蓝宝石，已摘下放在盒中）', '外套（已脱下挂在衣架）']);
+
+    ledger = applyStateChanges(ledger, { version: 1, baseRound: 2, changes: { characters: {
+        乙: { wear: '白色衬衫、黑色长裤，戴着戒指' },
+    } } }, 3);
+    assert.deepEqual(ledger.characters.乙.removedItemsLock, ['戒指（蓝宝石，已摘下放在盒中）', '外套（已脱下挂在衣架）']);
+
+    // Counterexample 2: merely rewording "白色衬衫、黑色长裤" to "白衬衣、黑裤" must NOT retire clothing locks.
+    ledger = applyStateChanges(ledger, { version: 1, baseRound: 3, changes: { characters: {
+        乙: { wear: '白衬衣、黑裤' },
+    } } }, 4);
+    assert.deepEqual(ledger.characters.乙.removedItemsLock, ['戒指（蓝宝石，已摘下放在盒中）', '外套（已脱下挂在衣架）']);
+});
+
+test('chronological item order keeps latest state even across JSON round-trip and import normalization', async () => {
+    const { parseMemoryBackup } = await import('../memory-backup.js');
+    const memory = createEmptyMemoryData();
+    memory.stateLedger.characters = {
+        甲: {
+            named: true,
+            inventory: ['手机（放在玄关桌）', '批文', '手机（放回长裤口袋）'],
+            removedItemsLock: [],
+        },
+    };
+    const { memory: imported } = parseMemoryBackup(JSON.stringify(memory), 'sig');
+    assert.deepEqual(imported.stateLedger.characters.甲.inventory, ['手机（放回长裤口袋）', '批文']);
+    // If an older state accidentally appears before a newer one in chronological order, later wins;
+    // conversely, out-of-order legacy arrays do not silently duplicate.
+    const reversed = normalizeCharacterItems({ inventory: ['手机（放回长裤口袋）', '批文', '手机（放在玄关桌）'] });
+    assert.equal(reversed.inventory.length, 2);
+});
+
 test('per-reply item changes keep one row per physical object, not one row per wording', () => {
     let ledger = { time: '未知时间', todosAndPromises: [], characters: {
         旅人: { named: true, location: '营地', wear: '西装', inventory: [], removedItemsLock: [] },
@@ -55,6 +135,43 @@ test('per-reply item changes keep one row per physical object, not one row per w
     step(6, { removedItemsLockAdd: ['深灰色定制西装（已脱下搭在二层包厢沙发上）'] });
     assert.deepEqual(ledger.characters.旅人.inventory, ['手机（放在床头柜上）']);
     assert.deepEqual(ledger.characters.旅人.removedItemsLock, ['深灰色定制西装（已脱下搭在二层包厢沙发上）']);
+});
+
+test('removed clothing ends with the outfit, while accessories stay locked until worn again', () => {
+    const coat = '炭黑色双排扣羊绒大衣（挂于门侧衣帽架）';
+    let ledger = { time: '夜', todosAndPromises: [], characters: {
+        尼古拉: { named: true, location: '议事室', wear: '高领黑衬衣、黑色长裤，佩戴狼首袖扣', inventory: ['钢印'], removedItemsLock: [coat, '银框眼镜（已摘下放在桌上）'] },
+    } };
+    const step = (round, change) => {
+        ledger = applyStateChanges(ledger, { version: 1, baseRound: round - 1, changes: { characters: { 尼古拉: change } } }, round);
+        return ledger.characters.尼古拉.removedItemsLock;
+    };
+    // Rewording or removing one piece is the same outfit; the coat on the rack stays locked.
+    assert.deepEqual(step(1, { wear: '黑色高领衬衣，黑色长裤，狼首袖扣' }), [coat, '银框眼镜（已摘下放在桌上）']);
+    assert.deepEqual(step(2, { wear: '黑色高领衬衣、黑色长裤（大衣仍挂在门侧）' }), [coat, '银框眼镜（已摘下放在桌上）']);
+    // Changing into another outfit retires old clothing but not glasses; a lock written this turn survives.
+    assert.deepEqual(step(3, { wear: '深灰色丝绸睡袍', removedItemsLockAdd: ['黑色高领衬衣（已脱下扔在床尾）'] }),
+        ['银框眼镜（已摘下放在桌上）', '黑色高领衬衣（已脱下扔在床尾）']);
+    assert.deepEqual(step(4, { wear: '白色浴袍' }), ['银框眼镜（已摘下放在桌上）']);
+    // Wear naming the item again unlocks it even when the model omits removedItemsLockRemove.
+    assert.deepEqual(step(5, { wear: '白色浴袍，戴着银框眼镜' }), []);
+    assert.deepEqual(ledger.characters.尼古拉.inventory, ['钢印']);
+});
+
+test('full-ledger summaries echoing old locks still retire them after a change of clothes', () => {
+    const previous = { time: '上午', todosAndPromises: [], characters: {
+        甲: { named: true, location: '客厅', wear: '深灰色定制西装、白衬衫、黑色领带', inventory: [], removedItemsLock: ['西装外套（已脱下搭在沙发上）', '腕表（已摘下放在床头）'] },
+    } };
+    const kept = mergeStateLedger(previous, { characters: { 甲: {
+        wear: '白衬衫（领口解开两颗扣）、深灰色西裤', removedItemsLock: previous.characters.甲.removedItemsLock,
+    } } }, 2);
+    assert.deepEqual(kept.characters.甲.removedItemsLock, previous.characters.甲.removedItemsLock);
+    const changed = mergeStateLedger(kept, { characters: { 甲: {
+        wear: '藏青色毛衣、卡其色休闲裤', removedItemsLock: ['西装外套（已脱下挂进衣柜）', '腕表（已摘下放在床头）'],
+    } } }, 3);
+    assert.deepEqual(changed.characters.甲.removedItemsLock, ['腕表（已摘下放在床头）']);
+    const unchangedWear = mergeStateLedger(previous, { characters: { 甲: { statusAndAction: '看文件' } } }, 2);
+    assert.deepEqual(unchangedWear.characters.甲.removedItemsLock, previous.characters.甲.removedItemsLock);
 });
 
 test('reported unanswered-player and atmosphere endings are stripped without losing actions', () => {
@@ -211,4 +328,175 @@ test('summary generation preserves large inventories without asking the model to
     assert.equal(memory.stateLedger.characters.甲.removedItemsLock.length, 180);
     normalizeMemoryData(memory);
     assert.deepEqual(resolveStateLedgerAfterEntry(memory, memory.archivePool[0]).characters.甲.inventory, inventory);
+});
+
+test('all three L0 modes inherit facts selection and length goals without tail truncation', async t => {
+    const prompts = [];
+    const fiveRoundSummary = '十月十四日上午，在码头仓库里，' + '甲核对货物清单并记录船期变化。'.repeat(42) + '末轮甲与乙最终拍板周五前必须发货。';
+    assert.ok(fiveRoundSummary.length > 600 && fiveRoundSummary.length < 1000);
+    t.mock.method(globalThis, 'fetch', async (_url, options) => {
+        const body = JSON.parse(options.body);
+        prompts.push(body.messages[0].content);
+        const isIncremental = /stateUpdate/.test(body.messages[0].content);
+        const payload = isIncremental
+            ? { l0_summary: fiveRoundSummary, keywords: ['码头', '发货'], stateUpdate: { version: 1, baseRound: 0, changes: {} } }
+            : { l0_summary: fiveRoundSummary, keywords: ['码头', '发货'], stateLedger: { time: '十月十四日上午', characters: {}, todosAndPromises: [] } };
+        return new Response(JSON.stringify({ choices: [{ message: { content: JSON.stringify(payload) } }] }), {
+            headers: { 'Content-Type': 'application/json' },
+        });
+    });
+
+    for (const mode of ['with_summary', 'main_response', 'independent']) {
+        const memory = createEmptyMemoryData();
+        await summarizeSingleTurn({ ...SETTINGS, stateUpdateMode: mode }, memory, {
+            roundNumber: 5, startRound: 1, endRound: 5, startMessageId: 0, endMessageId: 9,
+            dialogueText: '十月十四日上午，甲递水，乙喝了。随后甲在递水时将密信交给乙，乙答应周五前送达，末轮决定周五前发货。',
+            shouldCommit: () => true,
+        });
+        assert.equal(memory.archivePool[0].text, fiveRoundSummary);
+        assert.ok(memory.archivePool[0].text.endsWith('末轮甲与乙最终拍板周五前必须发货。'));
+        normalizeMemoryData(memory);
+        assert.equal(memory.archivePool[0].text, fiveRoundSummary);
+    }
+    assert.equal(prompts.length, 3);
+    for (const prompt of prompts) {
+        assert.match(prompt, /180~320字/);
+        assert.match(prompt, /末轮结果与最终决定/);
+        assert.match(prompt, /甲递水/);
+    }
+});
+
+test('non-5-round groups scale nonlinearly, trigger compression only on severe bloat, and reject above hard cap', async t => {
+    const prompts = [];
+    const overThreshold = '十月十四日上午，' + '甲整理账目并核对港口清单。'.repeat(65) + '末轮确认签约。';
+    assert.ok(overThreshold.length > 700 && overThreshold.length <= 4000);
+    let callCount = 0;
+    t.mock.method(globalThis, 'fetch', async (_url, options) => {
+        callCount++;
+        const body = JSON.parse(options.body);
+        prompts.push(body.messages.map(m => m.content).join('\n'));
+        const text = callCount === 1 ? overThreshold : '十月十四日上午，甲核对清单后，末轮确认签约。';
+        return response(text);
+    });
+
+    const memory = createEmptyMemoryData();
+    await summarizeSingleTurn({ ...SETTINGS, summaryRetryCount: 1 }, memory, {
+        roundNumber: 3, startRound: 1, endRound: 3, startMessageId: 0, endMessageId: 5,
+        dialogueText: '十月十四日上午，甲核对清单并决定签约。', shouldCommit: () => true,
+    });
+    assert.equal(callCount, 2);
+    assert.match(prompts[0], /132~249字/);
+    assert.match(prompts[1], /长度压缩要求/);
+    assert.equal(memory.archivePool[0].text, '十月十四日上午，甲核对清单后，末轮确认签约。');
+
+    // Above hard cap (4000 chars): fail instead of silently slicing and saving.
+    const memoryFail = createEmptyMemoryData();
+    const tooLong = '十月十四日上午，' + '甲'.repeat(4005);
+    callCount = 0;
+    t.mock.method(globalThis, 'fetch', async () => response(tooLong));
+    await assert.rejects(
+        summarizeSingleTurn({ ...SETTINGS, summaryRetryCount: 0 }, memoryFail, {
+            roundNumber: 1, startMessageId: 0, endMessageId: 1, dialogueText: '测试超限。', shouldCommit: () => true,
+        }),
+        /拒绝静默截断/,
+    );
+    assert.equal(memoryFail.archivePool.length, 0);
+});
+
+test('streaming premature EOF and read error abort without saving truncated JSON, while finish_reason stop without [DONE] succeeds', async t => {
+    const { callIndependentLLM } = await import('../memory-engine.js');
+    const encoder = new TextEncoder();
+    const sse = chunks => new Response(new ReadableStream({
+        start(controller) {
+            for (const c of chunks) controller.enqueue(encoder.encode(c));
+            controller.close();
+        },
+    }), { status: 200, headers: { 'Content-Type': 'text/event-stream' } });
+
+    // Premature EOF without [DONE] and without finish_reason even if accumulated content is valid JSON.
+    let calls = 0;
+    t.mock.method(globalThis, 'fetch', async () => {
+        calls++;
+        return sse(['data: {"choices":[{"delta":{"content":"{\\"l0_summary\\":\\"半截\\"}"}}]}\n\n']);
+    });
+    const memory = createEmptyMemoryData();
+    await assert.rejects(
+        summarizeSingleTurn({ ...SETTINGS, streamMode: 'stream', summaryRetryCount: 2 }, memory, {
+            roundNumber: 1, startMessageId: 0, endMessageId: 1, dialogueText: '测试提前EOF。', shouldCommit: () => true,
+        }),
+        error => error.code === 'STREAM_INCOMPLETE',
+    );
+    // Must not auto-retry incomplete stream to avoid double billing, and must keep memory clean.
+    assert.equal(calls, 1);
+    assert.equal(memory.archivePool.length, 0);
+
+    // Mid-stream read error is normalized to STREAM_INCOMPLETE instead of raw TypeError retry.
+    calls = 0;
+    t.mock.method(globalThis, 'fetch', async () => {
+        calls++;
+        return new Response(new ReadableStream({
+            start(controller) {
+                controller.enqueue(encoder.encode('data: {"choices":[{"delta":{"content":"部分"}}]}\n\n'));
+                controller.error(new TypeError('network dropped'));
+            },
+        }), { status: 200, headers: { 'Content-Type': 'text/event-stream' } });
+    });
+    await assert.rejects(
+        summarizeSingleTurn({ ...SETTINGS, streamMode: 'stream', summaryRetryCount: 2 }, memory, {
+            roundNumber: 1, startMessageId: 0, endMessageId: 1, dialogueText: '测试读流抛错。', shouldCommit: () => true,
+        }),
+        error => error.code === 'STREAM_INCOMPLETE',
+    );
+    assert.equal(calls, 1);
+
+    // Channel sending finish_reason="stop" without [DONE] remains valid.
+    t.mock.method(globalThis, 'fetch', async () => sse([
+        'data: {"choices":[{"delta":{"content":"完整文本"},"finish_reason":"stop"}]}\n\n',
+    ]));
+    const out = await callIndependentLLM({ ...SETTINGS, streamMode: 'stream', useJsonMode: false }, [{ role: 'user', content: 'hi' }]);
+    assert.equal(out, '完整文本');
+});
+
+test('end-to-end generate -> save -> reload preserves long summaries across L0, L1 and farHistory without slicing', async t => {
+    const { checkAndCascadeMerge } = await import('../memory-engine.js');
+    const { parseMemoryBackup } = await import('../memory-backup.js');
+    const longL0 = '十月十四日上午，' + '甲在码头清点货物与账册。'.repeat(70) + '末轮甲决定次日启航。';
+    const longL1 = '十月十四日至十八日，' + '甲乙完成港口交接并确认船期。'.repeat(65) + '最终双方按约启航。';
+    const longFar = '十月上旬，' + '各方完成前期筹备并签署契约。'.repeat(120) + '远期约定继续有效。';
+    assert.ok(longL0.length > 600 && longL0.length < 4000);
+    assert.ok(longL1.length > 600 && longL1.length < 4000);
+    assert.ok(longFar.length > 1400 && longFar.length < 8000);
+
+    const memory = createEmptyMemoryData();
+    let mode = 'l0';
+    t.mock.method(globalThis, 'fetch', async (_url, options) => {
+        const body = JSON.parse(options.body);
+        const sys = body.messages[0].content;
+        if (/编年史整理器/.test(sys)) {
+            return new Response(JSON.stringify({ choices: [{ message: { content: longFar } }] }), { headers: { 'Content-Type': 'application/json' } });
+        }
+        if (/故事脉络时间线/.test(sys)) {
+            return new Response(JSON.stringify({ choices: [{ message: { content: longL1 } }] }), { headers: { 'Content-Type': 'application/json' } });
+        }
+        return response(longL0);
+    });
+
+    await summarizeSingleTurn(SETTINGS, memory, {
+        roundNumber: 1, startMessageId: 0, endMessageId: 1, dialogueText: '甲清点货物并决定启航。', shouldCommit: () => true,
+    });
+    memory.levels[0].push({ id: 'l0_2', level: 0, roundRange: '2', startMessageId: 2, endMessageId: 3, text: '十月十五日，乙送来回执。' });
+    memory.levels[0].push({ id: 'l0_3', level: 0, roundRange: '3', startMessageId: 4, endMessageId: 5, text: '十月十六日，货物装船。' });
+    memory.levels[0].push({ id: 'l0_4', level: 0, roundRange: '4', startMessageId: 6, endMessageId: 7, text: '十月十七日，检查封条。' });
+    memory.levels[0].push({ id: 'l0_5', level: 0, roundRange: '5', startMessageId: 8, endMessageId: 9, text: '十月十八日，确认启航。' });
+    memory.levels[0].push({ id: 'l0_6', level: 0, roundRange: '6', startMessageId: 10, endMessageId: 11, text: '十月十九日，船队离港。' });
+    memory.levels[0].push({ id: 'l0_7', level: 0, roundRange: '7', startMessageId: 12, endMessageId: 13, text: '十月二十日，抵达中转站。' });
+    memory.levels[0].push({ id: 'l0_8', level: 0, roundRange: '8', startMessageId: 14, endMessageId: 15, text: '十月二十一日，完成报关。' });
+    memory.archivePool.push(...memory.levels[0].slice(1));
+    memory.pendingFarHistory = [{ level: 3, roundRange: '1-2', text: longL0 }];
+
+    await checkAndCascadeMerge({ ...SETTINGS, mergeChunkSize: 2 }, memory);
+    const { memory: reloaded } = parseMemoryBackup(JSON.stringify(memory), 'sig');
+    assert.equal(reloaded.archivePool[0].text, longL0);
+    assert.equal(reloaded.levels[1][0].text, longL1);
+    assert.equal(reloaded.farHistory.text, longFar);
 });
