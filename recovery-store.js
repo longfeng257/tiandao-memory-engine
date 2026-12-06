@@ -1,4 +1,5 @@
 import { buildChatMessageFingerprint, normalizeMemoryData } from "./memory-engine.js";
+import { normalizeLongTermFacts, normalizeFactVectors } from "./long-term-memory.js";
 
 const MAX_POINTS = 3;
 const MAX_CHARS = 4_000_000;
@@ -10,6 +11,8 @@ export function recoveryChatSignature(chat) {
 }
 
 export function createRecoveryPoint(memory, chat, label, now = Date.now()) {
+    normalizeLongTermFacts(memory?.longTermFacts);
+    normalizeFactVectors(memory?.factVectors);
     const point = {
         id: "recovery-" + now + "-" + Math.random().toString(36).slice(2, 8),
         at: now,

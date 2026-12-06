@@ -1,3 +1,5 @@
+import { normalizeLongTermFacts, normalizeFactVectors, getActiveFacts, applyFactChanges, validateFactChanges, revokeFactSource, reconcileFactSourcesAfterDeletion, buildFactExtractionInstruction, buildFactSource } from "./long-term-memory.js";
+export { getActiveFacts, applyFactChanges, validateFactChanges, factSignature, buildFactSource, editFact, deleteFact, mergeFactSources, revokeFactSource } from "./long-term-memory.js";
 import { createPromptTextReader, isStoryMessage } from "./host-prompt.js";
 import { buildStateUpdateInstruction, parseStateUpdateJson, stripStateUpdateBlocks } from "./state-protocol.js";
 import { safeParseJSON, SUMMARY_FACTS_ONLY_RULE, sanitizeSummaryFlourish } from "./summary-sanitizer.js";
@@ -96,6 +98,7 @@ export const DEFAULT_SETTINGS = {
 
     // 向量与关键词混合检索设置 (召回陈年小事)
     enableRetrieval: true,
+    longTermMemory: false,
     retrievalTopK: "", // 留空默认每轮召回 3 条
     useEmbeddingApi: false,
     vectorRawMemory: false, // 向量记忆：对已归档原文切块建向量，命中注入原文短片段；关闭时只按关键词/词法召回 L0 摘要
@@ -278,7 +281,7 @@ export function buildMemorySaveBaseline(memoryData) {
 
 // Summary work never replaces raw vectors, which may finish embedding in parallel.
 export function buildMemoryUpdateBaseline(memoryData) {
-    return buildMemorySaveBaseline({ ...memoryData, rawVectors: [] });
+    return buildMemorySaveBaseline({ ...memoryData, rawVectors: [], factVectors: [] });
 }
 
 function createEmptyStateLedger() {
@@ -310,6 +313,8 @@ export function createEmptyMemoryData() {
         archivePool: [],
         // 向量记忆（原文细节召回）：仅存向量与内容签名，不复制原文
         rawVectors: [],
+        longTermFacts: { version: 1, revisions: [], scannedSources: [] },
+        factVectors: [],
         fadedHistory: {
             earliestRound: 0,
             latestRound: 0,
@@ -820,6 +825,8 @@ const MEMORY_DATA_FIELDS = new Set([
     "levels",
     "archivePool",
     "rawVectors",
+    "longTermFacts",
+    "factVectors",
     "fadedHistory",
     "farHistory",
     "pendingFarHistory",
@@ -975,7 +982,12 @@ export function normalizeMemoryData(memoryData) {
         return createEmptyMemoryData();
     }
 
+    // Validate durable facts before mutating normalization input: facts are never silently truncated.
+    const facts = normalizeLongTermFacts(memoryData.longTermFacts);
+    const factVectors = normalizeFactVectors(memoryData.factVectors);
     const data = memoryData;
+    data.longTermFacts = facts;
+    data.factVectors = factVectors;
     for (const key of Object.keys(data)) {
         if (!MEMORY_DATA_FIELDS.has(key)) delete data[key];
     }
@@ -1225,6 +1237,8 @@ function cloneMemoryForUpdate(memoryData, skipNormalize = false) {
         fadedHistory: { ...source.fadedHistory },
         farHistory: { ...source.farHistory },
         pendingFarHistory: source.pendingFarHistory.map(item => ({ ...item })),
+        longTermFacts: deepClone(source.longTermFacts || { version: 1, revisions: [], scannedSources: [] }),
+        factVectors: deepClone(source.factVectors || []),
         lastMergeError: source.lastMergeError ? { ...source.lastMergeError } : null,
         lastSummaryError: source.lastSummaryError ? { ...source.lastSummaryError } : null,
     };
@@ -1234,6 +1248,7 @@ function commitMemoryUpdate(target, working) {
     target.version = working.version;
     target.stateLedger = working.stateLedger;
     target.stateSync = working.stateSync;
+    target.longTermFacts = working.longTermFacts;
     target.levels = working.levels;
     target.archivePool = working.archivePool;
     target.fadedHistory = working.fadedHistory;
@@ -1298,7 +1313,81 @@ function capTopLevelEntries(memoryData) {
     ];
 }
 
-async function flushFarHistory(settings, memoryData, { signal = null, shouldCommit = () => true } = {}) {
+function getLevelMergeCandidate(settings, memoryData, level, coverage) {
+    const chunkSize = Math.min(20, Math.max(2, numOr(settings.mergeChunkSize, 5)));
+    const items = memoryData.levels?.[level] || [];
+    const keepRecent = ACTIVE_LEVEL_MIN_KEEP[level] ?? chunkSize - 1;
+    if (items.length < keepRecent + chunkSize) return null;
+    const batch = items.slice(0, chunkSize);
+    const range = getContinuousRoundRange(batch);
+    return {
+        eligible: Boolean(range && !(level > 0 && coverage.length > 0 && !isRoundRangeCovered(range, coverage))),
+        level: level + 1,
+        roundRange: range ? `${range.start}-${range.end}` : null,
+        items: batch,
+    };
+}
+
+function getFarHistoryMergeCandidate(memoryData, coverage) {
+    const pending = (memoryData.pendingFarHistory || []).slice()
+        .sort((a, b) => parseRoundRange(a.roundRange).start - parseRoundRange(b.roundRange).start);
+    if (pending.length === 0) return null;
+    const batch = [];
+    for (const item of pending.slice(0, 8)) {
+        if (!getContinuousRoundRange([...batch, item])) break;
+        batch.push(item);
+    }
+    const range = getContinuousRoundRange(batch);
+    const previous = sanitizeSummaryFlourish(memoryData.farHistory?.text, Infinity);
+    const existing = memoryData.farHistory || {};
+    const combinedRange = range && previous ? {
+        start: Math.min(numOr(existing.earliestRound, 1), range.start),
+        end: Math.max(numOr(existing.latestRound, 0), range.end),
+    } : range;
+    return {
+        eligible: Boolean(range
+            && !(coverage.length > 0 && !isRoundRangeCovered(combinedRange, coverage))
+            && !(previous && !isRoundRangeCovered(combinedRange, [
+                { start: numOr(existing.earliestRound, 1), end: numOr(existing.latestRound, 0) }, range,
+            ]))),
+        level: 4,
+        roundRange: range ? (range.start === range.end ? String(range.start) : `${range.start}-${range.end}`) : null,
+        items: batch,
+        previous,
+        combinedRange,
+        baseline: previous ? {
+            text: previous,
+            earliestRound: numOr(existing.earliestRound, 0),
+            latestRound: numOr(existing.latestRound, 0),
+        } : null,
+    };
+}
+
+/** Read-only readiness check; level is the merge target (1–3, or 4 for far history).
+ * blocked may coexist with eligible when another level can still make progress.
+ */
+export function getHierarchyMergeStatus(settings, memoryData) {
+    const working = normalizeMemoryData(deepClone(memoryData));
+    const coverage = getL0CoverageRanges(working.archivePool.filter(hasSummaryFacts));
+    const candidates = [];
+    for (let level = 0; level < MAX_MEMORY_LEVEL; level++) {
+        const candidate = getLevelMergeCandidate(settings, working, level, coverage);
+        if (candidate) candidates.push(candidate);
+    }
+    const far = getFarHistoryMergeCandidate(working, coverage);
+    if (far) candidates.push(far);
+    const ready = candidates.find(candidate => candidate.eligible);
+    const blocked = candidates.find(candidate => !candidate.eligible);
+    const next = ready || blocked;
+    return {
+        eligible: Boolean(ready),
+        blocked: Boolean(blocked),
+        level: next?.level ?? null,
+        roundRange: next?.roundRange ?? null,
+    };
+}
+
+async function flushFarHistory(settings, memoryData, { signal = null, shouldCommit = () => true, onProgress = null, onMerged = null } = {}) {
     if (!Array.isArray(memoryData.pendingFarHistory) || memoryData.pendingFarHistory.length === 0) {
         return { status: "complete" };
     }
@@ -1306,35 +1395,13 @@ async function flushFarHistory(settings, memoryData, { signal = null, shouldComm
     while (memoryData.pendingFarHistory.length > 0) {
         throwIfAborted(signal);
         if (!shouldCommit()) return { status: "blocked" };
-        memoryData.pendingFarHistory.sort((a, b) => parseRoundRange(a.roundRange).start - parseRoundRange(b.roundRange).start);
-        const batch = [];
-        for (const item of memoryData.pendingFarHistory.slice(0, 8)) {
-            if (!getContinuousRoundRange([...batch, item])) break;
-            batch.push(item);
-        }
-        if (batch.length === 0) return { status: "blocked" };
-        const batchRange = getContinuousRoundRange(batch);
         // 与注入/缺失检测保持同一有效性口径：清理后全为空的 L0 不算覆盖。
         const coverage = getL0CoverageRanges(memoryData.archivePool.filter(hasSummaryFacts));
-        const previous = sanitizeSummaryFlourish(memoryData.farHistory?.text, Infinity);
-        const existing = memoryData.farHistory || {};
-        const combinedRange = previous ? {
-            start: Math.min(numOr(existing.earliestRound, 1), batchRange.start),
-            end: Math.max(numOr(existing.latestRound, 0), batchRange.end),
-        } : batchRange;
-        if (coverage.length > 0 && !isRoundRangeCovered(combinedRange, coverage)) return { status: "blocked" };
-        if (previous && !isRoundRangeCovered(combinedRange, [
-            { start: numOr(existing.earliestRound, 1), end: numOr(existing.latestRound, 0) },
-            batchRange,
-        ])) return { status: "blocked" };
-        const baseline = previous ? {
-            text: previous,
-            earliestRound: numOr(existing.earliestRound, 0),
-            latestRound: numOr(existing.latestRound, 0),
-        } : null;
-        const mergeContext = { level: 4,
-            roundRange: batchRange.start === batchRange.end ? String(batchRange.start) : `${batchRange.start}-${batchRange.end}`,
-            items: batch, baseline };
+        const candidate = getFarHistoryMergeCandidate(memoryData, coverage);
+        if (!candidate?.eligible) return { status: "blocked" };
+        memoryData.pendingFarHistory.sort((a, b) => parseRoundRange(a.roundRange).start - parseRoundRange(b.roundRange).start);
+        const { items: batch, previous, combinedRange, baseline, level, roundRange } = candidate;
+        const mergeContext = { level, roundRange, items: batch, baseline };
         const source = batch
             .map(item => `[第 ${item.roundRange} 轮，仅用于排序] ${String(item.text || "")}`)
             .join("\n");
@@ -1350,6 +1417,9 @@ ${SUMMARY_FACTS_ONLY_RULE}
         const userPrompt = `${previous ? `【已有远史摘要】\n${previous}\n\n` : ""}【需要并入远史的旧阶段】\n${source}\n\n请输出整合后的远史摘要：`;
 
         let merged = "";
+        onProgress?.({ level, roundRange, count: batch.length });
+        throwIfAborted(signal);
+        if (!shouldCommit()) return { status: "blocked" };
         try {
             merged = await callIndependentLLM(settings, [
                 { role: "system", content: systemPrompt },
@@ -1385,6 +1455,7 @@ ${SUMMARY_FACTS_ONLY_RULE}
             updatedAt: Date.now(),
         };
         memoryData.pendingFarHistory.splice(0, batch.length);
+        onMerged?.();
     }
     return { status: "complete" };
 }
@@ -1769,7 +1840,8 @@ export function rollbackMemoryFromMessageIndex(memoryData, cutoffMessageId, opti
     if (!memoryData || typeof cutoffMessageId !== "number" || cutoffMessageId < 0) return false;
     if (!options.skipNormalize) normalizeMemoryData(memoryData);
 
-    const liveChanged = rollbackLiveState(memoryData, cutoffMessageId);
+    const factsChanged = revokeFactSource(memoryData, source => source.endMessageId >= cutoffMessageId) > 0;
+    const liveChanged = rollbackLiveState(memoryData, cutoffMessageId) || factsChanged;
     const archiveList = memoryData.archivePool || [];
     if (archiveList.length === 0) {
         const hasHigherLevels = Object.entries(memoryData.levels || {})
@@ -1905,6 +1977,8 @@ export function reconcileMemoryAfterMessageDeletion(
     if (!options.skipNormalize) normalizeMemoryData(memoryData);
     const safeStateBeforeDeletion = getStateLedgerAtMessage(memoryData, cutoff - 1);
     const liveChanged = rollbackLiveState(memoryData, cutoff);
+    const factsChanged = reconcileFactSourcesAfterDeletion(memoryData, cutoff, removedCount, currentChat, previous, current,
+        index => calculateRoundForMessageIndex(currentChat, index, includeNativeHidden));
     const previousState = deepClone(memoryData.stateLedger);
     const oldL0 = (memoryData.archivePool || [])
         .filter(item => item && item.level === 0)
@@ -1917,7 +1991,7 @@ export function reconcileMemoryAfterMessageDeletion(
     const retainedSet = new Set();
     const verifiedSet = new Set();
     const roundMap = new Map();
-    let changed = liveChanged || cursorBeforeMessageId !== memoryData.lastProcessedMessageId
+    let changed = liveChanged || factsChanged || cursorBeforeMessageId !== memoryData.lastProcessedMessageId
         || cursorBeforeRound !== memoryData.lastProcessedRound;
     const currentRoundIndex = buildRoundMessageIndex(currentChat, includeNativeHidden);
 
@@ -2835,6 +2909,52 @@ export function mergeStateLedger(oldLedger, parsedLedger, roundNumber = 0) {
     });
 }
 
+function retainExtractedFactIds(changes, previousStore) {
+    const validated = validateFactChanges(changes);
+    const key = fact => JSON.stringify([fact.text.trim().replace(/\s+/g, ' '), [...new Set(fact.subjects || [])].sort(),
+        fact.storyTime || '', fact.visibility || 'public']);
+    const priorByContent = new Map((previousStore?.revisions || []).filter(item => item.op !== 'delete')
+        .map(item => [key(item), item.id]));
+    return validated.map(change => {
+        if (change.op !== 'add' || change.id) return change;
+        const id = priorByContent.get(key(change));
+        return id ? { ...change, id } : change;
+    });
+}
+
+function revokeReplacedFactSources(memory, startMessageId, endMessageId) {
+    // A partial input cannot replace evidence extracted from a wider story range.
+    revokeFactSource(memory, source => source.kind !== 'manual'
+        && source.startMessageId >= startMessageId && source.endMessageId <= endMessageId);
+}
+
+export async function extractLongTermFacts(settings, memoryData, turn, options = {}) {
+    const signal = options.signal || turn.signal || null;
+    const guard = options.shouldCommit || turn.shouldCommit || (() => true);
+    throwIfAborted(signal);
+    if (settings.longTermMemory !== true || !guard()) return null;
+    const baseline = buildMemoryUpdateBaseline(memoryData);
+    const canCommit = () => settings.longTermMemory === true && !signal?.aborted && guard()
+        && buildMemoryUpdateBaseline(memoryData) === baseline;
+    const source = buildFactSource(turn, 'history');
+    const working = { longTermFacts: normalizeLongTermFacts(memoryData.longTermFacts) };
+    revokeReplacedFactSources(working, source.startMessageId, source.endMessageId);
+    const known = getActiveFacts(working, { generationEnd: source.endMessageId }).filter(fact => fact.visibility !== 'private');
+    const output = await callIndependentLLM(settings, [
+        { role: 'system', content: '从提供的剧情中提取长期事实，仅返回 JSON {"factChanges":[]}。' + buildFactExtractionInstruction() },
+        { role: 'user', content: '【已知事实，仅用于去重和更正】\n' + JSON.stringify(known)
+            + '\n【本次剧情原文】\n' + stripStateUpdateBlocks(turn.dialogueText) },
+    ], { signal });
+    throwIfAborted(signal);
+    if (!canCommit()) return null;
+    const parsed = safeParseJSON(output);
+    if (!parsed || parsed.factChanges === undefined) throw new Error('长期事实提取缺少 factChanges');
+    const result = applyFactChanges(working, retainExtractedFactIds(parsed.factChanges, memoryData.longTermFacts), source);
+    if (!canCommit()) return null;
+    memoryData.longTermFacts = working.longTermFacts;
+    return result;
+}
+
 export async function summarizeSingleTurn(settings, memoryData, turnInfo) {
     const { roundNumber, startMessageId, endMessageId, userName, charName, dialogueText } = turnInfo;
     const signal = turnInfo.signal || null;
@@ -2873,12 +2993,19 @@ export async function summarizeSingleTurn(settings, memoryData, turnInfo) {
     const working = cloneMemoryForUpdate(memoryData, true);
     reconcileMergeError(working);
 
+    const factsBeforeResummary = deepClone(working.longTermFacts);
     if (working.lastProcessedMessageId >= startMessageId) {
         const live = working.stateSync ? { ledger: deepClone(working.stateLedger), sync: deepClone(working.stateSync) } : null;
         rollbackMemoryFromMessageIndex(working, startMessageId, { skipNormalize: true });
+        // The caller may replace just this historical range and merge later L0 back in.
+        // Retain later fact revisions; story-order replay prevents an old correction winning.
+        working.longTermFacts = factsBeforeResummary;
         // Re-summarizing unchanged story must not rewind a newer, independently saved state.
         if (live) { working.stateLedger = live.ledger; working.stateSync = live.sync; }
     }
+    // Fact replacement commits separately: omitted/invalid optional facts leave the old store intact.
+    const factWorking = { longTermFacts: factsBeforeResummary };
+    if (settings.longTermMemory === true) revokeReplacedFactSources(factWorking, startMessageId, endMessageId);
     const splitState = resolveStateUpdateMode(settings) !== "with_summary" || Boolean(working.stateSync);
     const summaryOnly = turnInfo.summaryOnly === true || resolveStateUpdateMode(settings) === "main_response"
         || (splitState && getStateLedgerCursor(working).endMessageId >= endMessageId);
@@ -3014,6 +3141,9 @@ ${dialogueText}
     }
 
     if (incrementalState) userPrompt += "\n【状态基准】第 " + stateBaseRound + " 轮结束；状态只提取该基准之后的新变化，剧情总结仍覆盖第 " + roundRange + " 轮全部事实。";
+    if (settings.longTermMemory === true) systemPrompt += '\n' + buildFactExtractionInstruction();
+    if (settings.longTermMemory === true) userPrompt += '\n【归档时点已知长期事实（仅作去重和更正依据，不能照抄为新证据）】\n'
+        + JSON.stringify(getActiveFacts(factWorking, { generationEnd: endMessageId }).filter(fact => fact.visibility !== 'private').map(({ id, text, subjects, storyTime, visibility }) => ({ id, text, subjects, storyTime, visibility })));
     const messages = [
         { role: "system", content: systemPrompt },
         { role: "user", content: userPrompt },
@@ -3119,6 +3249,18 @@ ${dialogueText}
     if (!summaryText || summaryText.length > summaryMaxChars) {
         throw new Error(`摘要长度（${summaryText.length} 字）超过可保存上限（${summaryMaxChars} 字），拒绝静默截断`);
     }
+    let factStatus = settings.longTermMemory === true ? 'unchanged' : 'disabled';
+    let factError = null;
+    if (settings.longTermMemory === true && parsed.factChanges !== undefined) {
+        try {
+            applyFactChanges(factWorking, retainExtractedFactIds(parsed.factChanges, factsBeforeResummary), buildFactSource({ ...turnInfo, roundRange }));
+            working.longTermFacts = factWorking.longTermFacts;
+            factStatus = 'applied';
+        } catch (error) {
+            // Optional facts must never discard an otherwise usable, paid L0 response.
+            factStatus = 'failed'; factError = String(error?.message || error).slice(0, 300);
+        }
+    }
     const keywords = normalizeStringList(parsed.keywords, 8);
     const previousStateLedger = deepClone(working.stateLedger);
     const stateSource = getStateLedgerAtMessage(working, endMessageId);
@@ -3164,12 +3306,14 @@ ${dialogueText}
     const recoverMergeErrors = turnInfo.recoverMergeErrors !== false;
     const mergeResult = recoverMergeErrors && working.lastMergeError
         ? { status: "deferred" }
-        : await checkAndCascadeMerge(settings, working, { signal, shouldCommit: canCommit, recoverMergeErrors });
+        : await checkAndCascadeMerge(settings, working, {
+            signal, shouldCommit: canCommit, recoverMergeErrors, onProgress: turnInfo.onMergeProgress,
+        });
 
     throwIfAborted(signal);
     if (!canCommit()) return null;
     commitMemoryUpdate(memoryData, working);
-    return { ...l0Entry, mergeStatus: mergeResult.status };
+    return { ...l0Entry, mergeStatus: mergeResult.status, factStatus, ...(factError ? { factError } : {}) };
 }
 
 /**
@@ -3187,33 +3331,34 @@ export async function checkAndCascadeMerge(settings, memoryData, options = {}) {
     const working = normalizeMemoryData(deepClone(memoryData));
     const recover = options.recoverMergeErrors === true;
     reconcileMergeError(working);
-    const chunkSize = Math.min(20, Math.max(2, numOr(settings.mergeChunkSize, 5)));
     const coverage = getL0CoverageRanges(working.archivePool.filter(hasSummaryFacts));
     let status = "complete";
     let activeContext = null;
+    let completed = 0;
+    const onProgress = progress => options.onProgress?.({ ...progress, completed });
 
     try {
         for (let lvl = 0; lvl < MAX_MEMORY_LEVEL; lvl++) {
             if (!Array.isArray(working.levels[lvl])) working.levels[lvl] = [];
-            const keepRecent = ACTIVE_LEVEL_MIN_KEEP[lvl] ?? chunkSize - 1;
-            const mergeThreshold = keepRecent + chunkSize;
-            while (working.levels[lvl].length >= mergeThreshold) {
+            let candidate;
+            while ((candidate = getLevelMergeCandidate(settings, working, lvl, coverage))) {
                 throwIfAborted(signal);
                 if (!canCommit()) return { status: "blocked" };
-                const itemsToMerge = working.levels[lvl].slice(0, chunkSize);
-                const range = getContinuousRoundRange(itemsToMerge);
-                if (!range || (lvl > 0 && coverage.length > 0 && !isRoundRangeCovered(range, coverage))) {
+                if (!candidate.eligible) {
                     status = "blocked";
                     break;
                 }
-                const mergedRoundRange = `${range.start}-${range.end}`;
+                const { items: itemsToMerge, roundRange: mergedRoundRange } = candidate;
                 activeContext = { level: lvl + 1, roundRange: mergedRoundRange, items: itemsToMerge, baseline: null };
+                onProgress({ level: lvl + 1, roundRange: mergedRoundRange, count: itemsToMerge.length });
+                throwIfAborted(signal);
+                if (!canCommit()) return { status: "blocked" };
                 const mergedText = await mergeSummariesAtLevel(settings, lvl, itemsToMerge, mergedRoundRange, signal);
                 throwIfAborted(signal);
                 if (!canCommit()) return { status: "blocked" };
                 if (!mergedText) throw new Error(`L${lvl + 1} 合并返回为空，已保留原 L${lvl} 条目`);
 
-                working.levels[lvl].splice(0, chunkSize);
+                working.levels[lvl].splice(0, itemsToMerge.length);
                 if (!Array.isArray(working.levels[lvl + 1])) working.levels[lvl + 1] = [];
                 working.levels[lvl + 1].push({
                     id: `L${lvl + 1}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
@@ -3222,6 +3367,7 @@ export async function checkAndCascadeMerge(settings, memoryData, options = {}) {
                     text: mergedText,
                     timestamp: Date.now(),
                 });
+                completed++;
                 activeContext = null;
                 if (lvl + 1 === MAX_MEMORY_LEVEL) capTopLevelEntries(working);
             }
@@ -3230,7 +3376,9 @@ export async function checkAndCascadeMerge(settings, memoryData, options = {}) {
         if (!Array.isArray(working.levels[MAX_MEMORY_LEVEL])) working.levels[MAX_MEMORY_LEVEL] = [];
         capTopLevelEntries(working);
         if (canCommit()) {
-            const farStatus = await flushFarHistory(settings, working, { signal, shouldCommit: canCommit });
+            const farStatus = await flushFarHistory(settings, working, {
+                signal, shouldCommit: canCommit, onProgress, onMerged: () => { completed++; },
+            });
             if (farStatus.status === "blocked" && status === "complete") status = "blocked";
         }
     } catch (error) {
@@ -3885,9 +4033,9 @@ export async function backfillExistingChatHistory(
     normalizeMemoryData(memoryData);
     const sourceSignature = end => buildChatMessageFingerprint(chatMessages.slice(0, end + 1), true).join("\n");
     const restore = snapshot => {
-        const rawVectors = memoryData.rawVectors;
+        const rawVectors = memoryData.rawVectors, factVectors = memoryData.factVectors;
         for (const key of Object.keys(memoryData)) delete memoryData[key];
-        Object.assign(memoryData, deepClone(snapshot), { rawVectors });
+        Object.assign(memoryData, deepClone(snapshot), { rawVectors, factVectors });
     };
     let processedCount = 0;
     // A standalone caller can retry on the same memory object. The widget takes ownership

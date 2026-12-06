@@ -11,6 +11,8 @@ import * as hostPersistence from "../host-persistence.js";
 import * as visibility from "../native-visibility.js";
 import * as bridge from "../prompt-bridge.js";
 import * as memoryBackup from "../memory-backup.js";
+import * as longTermMemory from "../long-term-memory.js";
+import * as factVectors from "../fact-vectors.js";
 import { createSummaryTaskGate } from "../task-gate.js";
 
 const source = (await readFile(new URL("../index.js", import.meta.url), "utf8"))
@@ -77,7 +79,7 @@ function harness({ renderTimeline = false, nativeSync = false, events = false } 
     };
     installStorage(current);
     const scope = vm.createContext({
-        ...engine, ...recovery, ...history, ...hostPrompt, ...stateProtocol, ...hostPersistence, ...visibility, ...bridge, ...memoryBackup, createSummaryTaskGate,
+        ...engine, ...recovery, ...history, ...hostPrompt, ...stateProtocol, ...hostPersistence, ...visibility, ...bridge, ...memoryBackup, ...longTermMemory, ...factVectors, createSummaryTaskGate,
         window: {}, SillyTavern: { getContext: () => current },
         document: { getElementById: id => nodes.get(id) || null },
         FileReader: Reader, confirm: () => true, console,
@@ -96,7 +98,7 @@ function harness({ renderTimeline = false, nativeSync = false, events = false } 
     scope.messages = messages;
     scope.renderTimeline = renderTimeline;
     scope.nativeSync = nativeSync; scope.registerEvents = events;
-    vm.runInContext(source + '\nconst nativeSyncHidden = syncHiddenMessagesState; updateFloatingWidgetUI = () => { if (renderTimeline) renderStoryTimeline(); }; renderRecoveryPoints = () => {}; if (!renderTimeline) renderStoryTimeline = () => {}; if (!nativeSync) syncHiddenMessagesState = () => {}; updateStatusBar = text => messages.push(text); globalThis.api = { scanChatHistory, runStoryResummarize, resummarizeStoryRange, getPendingBacklog, buildResummarizePlan, resummarizeRoundInPlace, refreshLedgerFromLatestL0, enqueueLiveStateUpdates, enqueuePendingAiTurns, processSingleAiTurn, refreshPromptInjection, retryPendingSummarySave, retryHierarchyMerges, getPendingSummarySave, recoverPendingSummaries, renderStoryRecoveryState, invalidateActiveSummaryWork, syncLegacyHidden: nativeSyncHidden, saveChatMemory, registerMemoryEvents, flushVisibility: () => visibilitySaveQueue, getCachedRoundIndex, interceptor: globalThis.tiandaoMemoryInterceptor, requestSummaryTaskStop, checkpointBeforeChange, importMemoryJsonFile, restoreSelectedRecovery, buildTimelineHtml, buildLedgerHtml, getLedgerFreshness, invalidateRoundIndexCache, updateTodoCompletion, deleteLedgerItem, memoryOperationBusy, clearCurrentChatMemory, saveStoryEntry: window.tiandaoSaveStoryEntry, preview: () => lastInjectionPreview, setScope: value => {storyMemoryScope=value}, setSearch: value => {storySearchQuery=value} }; if (registerEvents) registerMemoryEvents();', scope);
+    vm.runInContext(source + '\nconst nativeSyncHidden = syncHiddenMessagesState; updateFloatingWidgetUI = () => { if (renderTimeline) renderStoryTimeline(); }; renderRecoveryPoints = () => {}; if (!renderTimeline) renderStoryTimeline = () => {}; if (!nativeSync) syncHiddenMessagesState = () => {}; updateStatusBar = text => messages.push(text); globalThis.api = { scanChatHistory, organizeStoryMemory, runStoryResummarize, resummarizeStoryRange, getPendingBacklog, buildResummarizePlan, resummarizeRoundInPlace, refreshLedgerFromLatestL0, enqueueLiveStateUpdates, enqueuePendingAiTurns, processSingleAiTurn, refreshPromptInjection, retryPendingSummarySave, retryHierarchyMerges, getPendingSummarySave, recoverPendingSummaries, renderStoryRecoveryState, invalidateActiveSummaryWork, syncLegacyHidden: nativeSyncHidden, saveChatMemory, registerMemoryEvents, flushVisibility: () => visibilitySaveQueue, getCachedRoundIndex, interceptor: globalThis.tiandaoMemoryInterceptor, requestSummaryTaskStop, checkpointBeforeChange, importMemoryJsonFile, restoreSelectedRecovery, buildTimelineHtml, buildLedgerHtml, getLedgerFreshness, invalidateRoundIndexCache, updateTodoCompletion, deleteLedgerItem, memoryOperationBusy, clearCurrentChatMemory, saveStoryEntry: window.tiandaoSaveStoryEntry, preview: () => lastInjectionPreview, setScope: value => {storyMemoryScope=value}, setSearch: value => {storySearchQuery=value} }; if (registerEvents) registerMemoryEvents();', scope);
     return { api: scope.api, nodes, readers, messages, current: () => current, switchTo: value => { installStorage(value); current = value; },
         persist: value => persisted.set(contextKey(current), structuredClone(value || current.chatMetadata)),
         emit: (name, ...args) => eventSource.emit(name, ...args), nativeSaves: () => nativeSaves, swipeRefreshes: () => swipeRefreshes,
@@ -373,6 +375,409 @@ function hierarchyRetryFixture(h, count = 8) {
     engine.normalizeMemoryData(memory);
     h.api.invalidateRoundIndexCache(ctx.chat);
     return { ctx, memory, settings: ctx.extensionSettings['tiandao-memory-engine'] };
+}
+
+function mockStoryOrganization(t) {
+    const requests = [];
+    t.mock.method(globalThis, 'fetch', async (_url, options = {}) => {
+        const body = JSON.parse(options.body || '{}');
+        const kind = body.messages?.[0]?.content?.includes('l0_summary') ? 'summary' : 'merge';
+        requests.push({ kind, body });
+        return mergeJsonResponse(kind === 'summary'
+            ? JSON.stringify({ l0_summary: '守卫补记收到铜钥匙。', keywords: [], stateLedger: {} })
+            : '春日，守卫收到铜钥匙并答应保管。');
+    });
+    return requests;
+}
+
+for (const entryPoint of ['organizeStoryMemory', 'recoverPendingSummaries', 'scanChatHistory']) {
+    for (const flag of ['generating', 'isGenerating boolean', 'isGenerating function']) {
+        test(entryPoint + ' refuses unfinished replies while the host reports ' + flag, async t => {
+            const h = harness(), { ctx, memory, settings } = hierarchyRetryFixture(h, 7);
+            Object.assign(settings, { autoSummarizePerTurn: false, summarizeTiming: 'on_next_send' });
+            ctx.chat.push({ is_user: true, mes: '请保管钥匙' }, { is_user: false, mes: '守卫接过铜钥匙。' });
+            h.api.invalidateRoundIndexCache(ctx.chat);
+            if (flag === 'generating') ctx.generating = true;
+            else ctx.isGenerating = flag === 'isGenerating function' ? () => true : true;
+            const before = JSON.stringify(memory);
+            let saves = 0;
+            ctx.saveMetadata = async () => { saves++; };
+            const requests = mockStoryOrganization(t);
+            h.nodes.set('tiandao_story_organize_btn', { disabled: false, textContent: '', title: '' });
+            h.api.renderStoryRecoveryState(memory);
+            assert.equal(h.nodes.get('tiandao_story_organize_btn').disabled, true);
+            await h.api[entryPoint]({ innerHTML: '' });
+            assert.equal(requests.length, 0, 'streaming replies must never reach the summary API');
+            assert.equal(saves, 0);
+            assert.equal(JSON.stringify(memory), before, 'refusing organization must not advance the archive cursor');
+            assert.equal(h.api.memoryOperationBusy(), false);
+            assert.ok(h.messages.some(message => /生成结束/.test(message)));
+            if (flag === 'generating') ctx.generating = false;
+            else ctx.isGenerating = flag === 'isGenerating function' ? () => false : false;
+            h.api.renderStoryRecoveryState(memory);
+            assert.equal(h.nodes.get('tiandao_story_organize_btn').disabled, false);
+            await h.api[entryPoint]({ innerHTML: '' });
+            assert.equal(requests.filter(request => request.kind === 'summary').length, 1,
+                'false host status must allow the same entry point to resume');
+            assert.ok(saves > 0);
+            assert.equal(memory.lastProcessedRound, 8);
+            assert.equal(engine.collectMissingAiTurns(ctx.chat, memory).length, 0);
+        });
+    }
+}
+
+for (const endEvent of ['GENERATION_ENDED', 'GENERATION_STOPPED']) {
+    test('manual organization archives the complete reply only after ' + endEvent, async t => {
+        const h = harness({ events: true }), { ctx, memory, settings } = hierarchyRetryFixture(h, 7);
+        Object.assign(settings, { autoSummarizePerTurn: false, summarizeTiming: 'on_next_send' });
+        const requests = [];
+        const finalReply = '守卫接过铜钥匙，但随即归还钥匙并拒绝保管。';
+        t.mock.method(globalThis, 'fetch', async (_url, options = {}) => {
+            const body = JSON.parse(options.body || '{}');
+            const summary = body.messages?.[0]?.content?.includes('l0_summary');
+            requests.push({ summary, body });
+            return mergeJsonResponse(summary
+                ? JSON.stringify({ l0_summary: finalReply, keywords: [], stateLedger: {} })
+                : '春日，守卫归还铜钥匙并拒绝保管。');
+        });
+        await h.emit('GENERATION_STARTED', 'normal', {}, false);
+        ctx.chat.push({ is_user: true, mes: '请保管钥匙' }, { is_user: false, mes: '守卫接过铜钥匙。' });
+        h.api.invalidateRoundIndexCache(ctx.chat);
+        // The prompt-preparation event clears generationSetup before streaming finishes.
+        await h.emit('GENERATE_AFTER_DATA', {}, false);
+        const before = JSON.stringify(memory);
+        h.nodes.set('tiandao_story_organize_btn', { disabled: false, textContent: '', title: '' });
+        h.api.renderStoryRecoveryState(memory);
+        assert.equal(h.nodes.get('tiandao_story_organize_btn').disabled, true);
+        for (const entryPoint of ['organizeStoryMemory', 'recoverPendingSummaries', 'scanChatHistory']) {
+            await h.api[entryPoint]({ innerHTML: '' });
+        }
+        assert.equal(requests.length, 0);
+        assert.equal(JSON.stringify(memory), before);
+        ctx.chat.at(-1).mes = finalReply;
+        await h.emit('CHARACTER_MESSAGE_RENDERED', ctx.chat.length - 1);
+        assert.equal(requests.length, 0, 'disabled automatic summaries must not obscure manual recovery');
+        await h.emit(endEvent);
+        h.api.renderStoryRecoveryState(memory);
+        assert.equal(h.nodes.get('tiandao_story_organize_btn').disabled, false);
+        await h.api.organizeStoryMemory();
+        const summaries = requests.filter(request => request.summary);
+        assert.equal(summaries.length, 1);
+        assert.ok(summaries[0].body.messages.some(message => message.content.includes(finalReply)),
+            'the summary input must include the final streamed suffix');
+        assert.equal(memory.archivePool.find(item => item.roundRange === '8').text, finalReply);
+        assert.equal(memory.lastProcessedRound, 8);
+        assert.equal(memory.lastProcessedMessageId, ctx.chat.length - 1);
+        assert.equal(engine.collectMissingAiTurns(ctx.chat, memory).length, 0);
+        const calls = requests.length;
+        await h.api.organizeStoryMemory();
+        assert.equal(requests.length, calls, 'a completed archive must not be summarized twice');
+        assert.equal(h.api.memoryOperationBusy(), false);
+    });
+}
+
+test('a dry-run generation does not block manual organization', async t => {
+    const h = harness({ events: true }), { ctx, memory, settings } = hierarchyRetryFixture(h, 7);
+    Object.assign(settings, { autoSummarizePerTurn: false, summarizeTiming: 'on_next_send' });
+    ctx.chat.push({ is_user: true, mes: '问题8' }, { is_user: false, mes: '已完成的剧情8' });
+    h.api.invalidateRoundIndexCache(ctx.chat);
+    const requests = mockStoryOrganization(t);
+    await h.emit('GENERATION_STARTED', 'normal', {}, true);
+    await h.emit('GENERATE_AFTER_DATA', {}, true);
+    await h.api.organizeStoryMemory();
+    assert.equal(requests.filter(request => request.kind === 'summary').length, 1);
+    assert.equal(memory.lastProcessedRound, 8);
+    assert.equal(engine.collectMissingAiTurns(ctx.chat, memory).length, 0);
+});
+
+test('organizeStoryMemory reports L1 through L3 progress after filling the latest round of seventy-nine L0 archives',
+    { timeout: 5000 }, async t => {
+        const h = harness(), { ctx, memory } = hierarchyRetryFixture(h, 80);
+        memory.archivePool = memory.archivePool.slice(0, 79);
+        memory.levels[0] = memory.archivePool.slice();
+        memory.lastProcessedRound = 79;
+        memory.lastProcessedMessageId = 157;
+        engine.normalizeMemoryData(memory);
+        const archive = JSON.stringify(memory.archivePool);
+        for (const id of ['tiandao_summary_progress', 'tiandao_summary_progress_title',
+            'tiandao_summary_progress_detail', 'tiandao_summary_progress_counter',
+            'tiandao_summary_progress_bar', 'tiandao_summary_progress_stop']) {
+            h.nodes.set(id, { style: {}, textContent: '', disabled: false });
+        }
+        const progress = [], requests = [];
+        t.mock.method(globalThis, 'fetch', async (_url, options = {}) => {
+            const body = JSON.parse(options.body || '{}');
+            const summary = body.messages?.[0]?.content?.includes('l0_summary');
+            requests.push({ summary, body });
+            if (!summary) progress.push({
+                detail: h.nodes.get('tiandao_summary_progress_detail').textContent,
+                percent: Number.parseFloat(h.nodes.get('tiandao_summary_progress_bar').style.width),
+            });
+            return mergeJsonResponse(summary
+                ? JSON.stringify({ l0_summary: '第八十轮，守卫完成交接。', keywords: [], stateLedger: {} })
+                : '春日，守卫收到铜钥匙并答应保管。');
+        });
+        await h.api.organizeStoryMemory();
+        assert.equal(requests.filter(request => request.summary).length, 1);
+        assert.equal(progress.length, 59, 'the same operation must drain every eligible hierarchy batch');
+        for (const level of [1, 2, 3]) {
+            assert.ok(progress.some(item => item.detail.includes('L' + level)), 'missing L' + level + ' merge progress');
+        }
+        assert.ok(progress.every(item => item.percent < 100), 'in-flight merges must not show a completed progress bar');
+        assert.equal(JSON.stringify(memory.archivePool.slice(0, 79)), archive, 'existing L0 archives must remain unchanged');
+        assert.equal(memory.archivePool.length, 80);
+        assert.equal(engine.collectMissingAiTurns(ctx.chat, memory).length, 0);
+        assert.equal(memory.levels[0].length, 6);
+        assert.ok(memory.levels[3].length > 0);
+        assert.match(h.messages.at(-1), /59\s*批/);
+        assert.match(h.messages.at(-1), /L1/);
+        assert.match(h.messages.at(-1), /L2/);
+        assert.match(h.messages.at(-1), /L3/);
+        assert.equal(h.api.memoryOperationBusy(), false);
+    });
+
+for (const entryPoint of ['organizeStoryMemory', 'retryHierarchyMerges']) {
+    test(entryPoint + ' drains a healthy L0 backlog without missing archives or an earlier merge error',
+        { timeout: 5000 }, async t => {
+            const h = harness(), { ctx, memory } = hierarchyRetryFixture(h, 32);
+            const archive = JSON.stringify(memory.archivePool);
+            assert.equal(memory.lastMergeError, null);
+            assert.equal(engine.collectMissingAiTurns(ctx.chat, memory).length, 0);
+            const requests = mockStoryOrganization(t);
+            await h.api[entryPoint]();
+            assert.ok(requests.length > 1, 'all ready batches must drain during this invocation');
+            assert.ok(requests.every(request => request.kind === 'merge'), 'existing L0 must never be regenerated');
+            assert.equal(memory.levels[0].length, 6);
+            assert.ok(memory.levels[1].length < 6);
+            assert.ok(memory.levels[2].length < 5);
+            assert.equal(JSON.stringify(memory.archivePool), archive);
+            assert.equal(memory.lastMergeError, null);
+            assert.equal(h.api.getPendingSummarySave(), null);
+            assert.equal(h.api.memoryOperationBusy(), false);
+        });
+}
+
+test('organizeStoryMemory cascades eighty healthy L0 archives through L3 in one invocation',
+    { timeout: 5000 }, async t => {
+        const h = harness(), { memory } = hierarchyRetryFixture(h, 80);
+        const archive = JSON.stringify(memory.archivePool);
+        const requests = mockStoryOrganization(t);
+        await h.api.organizeStoryMemory();
+        assert.ok(requests.length > 1);
+        assert.ok(requests.every(request => request.kind === 'merge'));
+        assert.equal(memory.levels[0].length, 6);
+        assert.ok(memory.levels[1].length < 6);
+        assert.ok(memory.levels[2].length < 5);
+        assert.ok(memory.levels[3].length > 0, 'the same operation must reach L3');
+        const ranges = Object.values(memory.levels).flat().map(item => engine.parseRoundRange(item.roundRange))
+            .sort((left, right) => left.start - right.start);
+        let nextRound = 1;
+        for (const range of ranges) {
+            assert.equal(range.start, nextRound, 'active hierarchy must cover every archived round exactly once');
+            nextRound = range.end + 1;
+        }
+        assert.equal(nextRound, 81);
+        assert.equal(JSON.stringify(memory.archivePool), archive);
+        assert.equal(memory.lastMergeError, null);
+    });
+
+for (const level of [1, 2]) {
+    test('organizeStoryMemory drains an L' + level + '-only backlog when L0 is below threshold', async t => {
+        const span = level === 1 ? 2 : 4;
+        const h = harness(), { ctx, memory } = hierarchyRetryFixture(h, 8 * span + 6);
+        memory.levels[0] = memory.archivePool.slice(-6);
+        memory.levels[level] = Array.from({ length: 8 }, (_, index) => ({
+            id: 'backlog-' + level + '-' + index, level,
+            roundRange: (index * span + 1) + '-' + ((index + 1) * span), text: '阶段事实' + index,
+        }));
+        engine.normalizeMemoryData(memory);
+        const l0 = JSON.stringify(memory.levels[0]), archive = JSON.stringify(memory.archivePool);
+        assert.equal(engine.collectMissingAiTurns(ctx.chat, memory).length, 0);
+        const requests = mockStoryOrganization(t);
+        await h.api.organizeStoryMemory();
+        assert.ok(requests.length > 0);
+        assert.ok(requests.every(request => request.kind === 'merge'));
+        assert.equal(memory.levels[level].length, 4);
+        assert.equal(memory.levels[level + 1].length, 2);
+        assert.equal(JSON.stringify(memory.levels[0]), l0);
+        assert.equal(JSON.stringify(memory.archivePool), archive);
+    });
+}
+
+test('organizeStoryMemory merges existing hierarchy in manual L0 mode without altering archive, state, facts or cursors', async t => {
+    const h = harness(), { memory, settings } = hierarchyRetryFixture(h, 32);
+    Object.assign(settings, { l0MergeMode: 'manual', autoSummarizePerTurn: false,
+        stateUpdateMode: 'independent', longTermMemory: true });
+    memory.stateSync = { version: 1, base: { endMessageId: 63, round: 32,
+        ledger: structuredClone(memory.stateLedger) }, entries: [], lastError: null };
+    longTermMemory.applyFactChanges(memory, [{ op: 'add', text: '守卫承诺长期保管铜钥匙。',
+        subjects: ['守卫'], storyTime: '春日', visibility: 'public' }],
+    { kind: 'summary', roundRange: '1', startMessageId: 0, endMessageId: 1, signature: 'fixture-source' });
+    engine.normalizeMemoryData(memory);
+    const protectedFields = ['archivePool', 'stateLedger', 'stateSync', 'longTermFacts',
+        'lastProcessedMessageId', 'lastProcessedRound'];
+    const before = new Map(protectedFields.map(key => [key, JSON.stringify(memory[key])]));
+    const requests = mockStoryOrganization(t);
+    await h.api.organizeStoryMemory();
+    assert.ok(requests.length > 0);
+    assert.ok(requests.every(request => request.kind === 'merge'));
+    assert.equal(memory.levels[0].length, 6);
+    assert.ok(memory.levels[1].length > 0);
+    for (const key of protectedFields) assert.equal(JSON.stringify(memory[key]), before.get(key), key + ' must be preserved');
+});
+
+test('scanChatHistory cascades existing archives even when no rounds are missing', async t => {
+    const h = harness(), { ctx, memory } = hierarchyRetryFixture(h, 32);
+    const archive = JSON.stringify(memory.archivePool);
+    assert.equal(engine.collectMissingAiTurns(ctx.chat, memory).length, 0);
+    const requests = mockStoryOrganization(t);
+    await h.api.scanChatHistory({ innerHTML: '' });
+    assert.ok(requests.length > 0);
+    assert.ok(requests.every(request => request.kind === 'merge'));
+    assert.equal(memory.levels[0].length, 6);
+    assert.ok(memory.levels[1].length < 6);
+    assert.ok(memory.levels[2].length < 5);
+    assert.equal(JSON.stringify(memory.archivePool), archive);
+});
+
+test('repeated organizeStoryMemory after draining the hierarchy is a no-op without API calls', async t => {
+    const h = harness(), { ctx, memory } = hierarchyRetryFixture(h);
+    const requests = mockStoryOrganization(t);
+    await h.api.organizeStoryMemory();
+    assert.ok(requests.length > 0);
+    const calls = requests.length, before = JSON.stringify(memory);
+    let saves = 0;
+    ctx.saveMetadata = async () => { saves++; };
+    await h.api.organizeStoryMemory();
+    await h.api.organizeStoryMemory();
+    assert.equal(requests.length, calls);
+    assert.equal(saves, 0);
+    assert.equal(JSON.stringify(memory), before);
+    assert.equal(h.api.getPendingSummarySave(), null);
+    assert.equal(h.api.memoryOperationBusy(), false);
+});
+
+test('healthy hierarchy save failure retains a merge draft without requiring an earlier lastMergeError', async t => {
+    const h = harness(), { ctx, memory } = hierarchyRetryFixture(h);
+    const before = JSON.stringify(memory);
+    assert.equal(memory.lastMergeError, null);
+    const requests = mockStoryOrganization(t);
+    ctx.saveMetadata = async () => { throw Error('disk full'); };
+    await h.api.organizeStoryMemory();
+    const pending = h.api.getPendingSummarySave();
+    assert.ok(pending);
+    assert.equal(pending.kind, 'merge');
+    assert.equal(pending.draft.levels[1].length, 1);
+    assert.equal(JSON.stringify(memory), before);
+    assert.equal(memory.lastSummaryError, null);
+    const calls = requests.length;
+    assert.ok(calls > 0);
+    assert.equal(await h.api.retryPendingSummarySave(), false);
+    assert.equal(h.api.getPendingSummarySave(), pending);
+    assert.equal(requests.length, calls);
+    ctx.saveMetadata = async () => {};
+    assert.equal(await h.api.retryPendingSummarySave(), true);
+    assert.equal(requests.length, calls, 'a generated hierarchy draft must retry only persistence');
+    assert.equal(memory.levels[1].length, 1);
+    assert.equal(memory.lastSummaryError, null);
+    assert.equal(memory.lastMergeError, null);
+    assert.equal(h.api.getPendingSummarySave(), null);
+    assert.equal(h.api.memoryOperationBusy(), false);
+});
+
+for (const entryPoint of ['organizeStoryMemory', 'retryHierarchyMerges']) {
+    for (const change of ['stop', 'chat switch', 'source edit']) {
+        test(entryPoint + ' discards a late merge after ' + change,
+            { timeout: 3000 }, async t => {
+                const h = harness(), { ctx, memory } = hierarchyRetryFixture(h, 10);
+                const before = JSON.stringify(memory);
+                let release, started, calls = 0, saves = 0;
+                const ready = new Promise(resolve => { started = resolve; });
+                ctx.saveMetadata = async () => { saves++; };
+                t.mock.method(globalThis, 'fetch', async () => {
+                    calls++;
+                    if (calls === 1) return mergeJsonResponse('第一批阶段事实。');
+                    assert.equal(calls, 2);
+                    return new Promise(resolve => { release = resolve; started(); });
+                });
+                t.after(() => release?.(mergeJsonResponse('清理晚到结果。')));
+                const work = h.api[entryPoint]();
+                await ready;
+                assert.equal(JSON.stringify(memory), before, 'intermediate batches must remain detached');
+                let next;
+                if (change === 'stop') h.api.requestSummaryTaskStop();
+                if (change === 'chat switch') { next = makeContext('other-owner'); h.switchTo(next); }
+                if (change === 'source edit') ctx.chat[1].mes = '源回复已经改写';
+                release(mergeJsonResponse('应丢弃的晚到结果。'));
+                await work;
+                assert.equal(calls, 2);
+                assert.equal(saves, 0);
+                assert.equal(JSON.stringify(memory), before);
+                assert.equal(ctx.chatMetadata.suwei_memory_recovery_v1, undefined);
+                assert.equal(h.api.getPendingSummarySave(), null);
+                assert.equal(h.api.memoryOperationBusy(), false);
+                if (next) {
+                    assert.equal(next.chatMetadata.tiandao_memory.archivePool.length, 0);
+                    assert.equal(next.chatMetadata.suwei_memory_recovery_v1, undefined);
+                    h.switchTo(ctx);
+                    assert.equal(h.api.getPendingSummarySave(), null);
+                }
+            });
+    }
+}
+
+for (const timing of ['after_reply', 'on_next_send']) {
+    test('manual organization archives the latest round with automatic summaries disabled at ' + timing, async t => {
+        const h = harness(), { ctx, memory, settings } = hierarchyRetryFixture(h, 8);
+        Object.assign(settings, { autoSummarizePerTurn: false, summarizeTiming: timing });
+        memory.archivePool = memory.archivePool.slice(0, 7);
+        memory.levels[0] = memory.archivePool.slice();
+        memory.lastProcessedRound = 7;
+        memory.lastProcessedMessageId = 13;
+        engine.normalizeMemoryData(memory);
+        const requests = mockStoryOrganization(t);
+        await h.api.organizeStoryMemory();
+        assert.equal(requests.filter(request => request.kind === 'summary').length, 1);
+        assert.ok(requests.some(request => request.kind === 'merge'));
+        assert.equal(engine.collectMissingAiTurns(ctx.chat, memory).length, 0);
+        assert.equal(memory.archivePool.length, 8);
+        assert.equal(memory.lastProcessedRound, 8);
+        assert.equal(memory.levels[0].length, 6);
+        assert.equal(memory.levels[1].length, 1);
+    });
+}
+
+for (const mode of ['auto', 'manual']) {
+    test('organizeStoryMemory repairs a historical gap before draining backlog in ' + mode + ' L0 mode',
+        { timeout: 5000 }, async t => {
+            const h = harness(), { ctx, memory, settings } = hierarchyRetryFixture(h, 12);
+            Object.assign(settings, { l0MergeMode: mode, l0RoundsPerSummary: 3 });
+            memory.archivePool = memory.archivePool.filter(item => item.roundRange !== '2');
+            memory.levels[0] = memory.archivePool.slice();
+            memory.stateLedger.time = '最新独立状态';
+            memory.stateSync = { version: 1, base: { endMessageId: 23, round: 12,
+                ledger: structuredClone(memory.stateLedger) }, entries: [], lastError: null };
+            engine.normalizeMemoryData(memory);
+            const newer = memory.archivePool.filter(item => Number(item.roundRange) > 2).map(item => structuredClone(item));
+            const state = JSON.stringify(memory.stateSync), ledger = JSON.stringify(memory.stateLedger);
+            const requests = mockStoryOrganization(t);
+            await h.api.organizeStoryMemory();
+            assert.equal(requests.filter(request => request.kind === 'summary').length, 1,
+                'only the missing round should be summarized');
+            assert.ok(requests.some(request => request.kind === 'merge'));
+            assert.equal(engine.collectMissingAiTurns(ctx.chat, memory).length, 0);
+            assert.equal(memory.archivePool.length, 12);
+            assert.equal(memory.levels[0].length, 6);
+            for (const entry of newer) {
+                assert.equal(JSON.stringify(memory.archivePool.find(item => item.id === entry.id)), JSON.stringify(entry));
+            }
+            assert.equal(JSON.stringify(memory.stateSync), state);
+            assert.equal(JSON.stringify(memory.stateLedger), ledger);
+            assert.equal(memory.lastProcessedMessageId, 23);
+            assert.equal(memory.lastProcessedRound, 12);
+            assert.equal(h.api.getPendingSummarySave(), null);
+            assert.equal(h.api.memoryOperationBusy(), false, 'gap repair must release its queue before hierarchy work');
+        });
 }
 
 test('retryHierarchyMerges retries only the failed hierarchy and keeps the existing L0 set', async t => {

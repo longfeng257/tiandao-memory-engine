@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createEmptyMemoryData, DEFAULT_SETTINGS, buildChatMessageFingerprint, retrieveRelevantArchivedMemories } from '../memory-engine.js';
 import { bindCoreHistory, buildChatHistoryReplacement } from '../history-builder.js';
+import { applyFactChanges, getActiveFacts, editFact, deleteFact } from '../long-term-memory.js';
 
 function fixture(count = 8) {
     const memory = createEmptyMemoryData(), fullChat = [];
@@ -376,6 +377,59 @@ test('empty and entirely foreign core histories cannot inject discarded future f
         assert.doesNotMatch(plan.text, /未来不可用阶段|2026\.1\.08/);
     }
 });
+
+test('long-term facts inject independently of summaries, raw retrieval and auto-hide', () => {
+    const f = fixture(2); f.memory = createEmptyMemoryData();
+    applyFactChanges(f.memory, [{ op: 'add', text: '守卫把铜钥匙交给旅人。', subjects: ['守卫'], storyTime: '第一日' }],
+        { kind: 'history', roundRange: '1', startMessageId: 0, endMessageId: 1, signature: 'source-1' });
+    const facts = getActiveFacts(f.memory);
+    for (const autoHideOldMessages of [false, true]) {
+        const before = JSON.stringify(f.memory);
+        const plan = build(f, { settings: { longTermMemory: true, enableRetrieval: false, vectorRawMemory: false, autoHideOldMessages }, options: { facts: [...facts, ...facts] } });
+        assert.equal(plan.coveredRounds, 0);
+        assert.equal(plan.rawMessages, 4);
+        assert.equal(plan.injections.filter(item => item.kind === 'facts').length, 1);
+        assert.equal(plan.text.split('守卫把铜钥匙交给旅人。').length - 1, 1);
+        assert.match(plan.text, /第一日/);
+        assert.equal(plan.messages.at(-1).mes, f.fullChat.at(-1).mes);
+        assert.equal(JSON.stringify(f.memory), before);
+    }
+    assert.ok(!build(f, { options: { facts } }).injections.some(item => item.kind === 'facts'));
+});
+
+test('fact injection rejects private, stale and discarded-future revisions', () => {
+    const f = fixture(2), source = { kind: 'history', roundRange: '1', startMessageId: 0, endMessageId: 1, signature: 'one' };
+    applyFactChanges(f.memory, [{ op: 'add', text: '旧钥匙在城门。' }, { op: 'add', text: '秘密口令', visibility: 'private' }], source);
+    const old = getActiveFacts(f.memory), id = old[0].id;
+    applyFactChanges(f.memory, [{ op: 'update', id, text: '钥匙已移到码头。' }], { ...source, roundRange: '2', startMessageId: 2, endMessageId: 3, signature: 'two' });
+    const current = getActiveFacts(f.memory);
+    const settings = { longTermMemory: true, autoHideOldMessages: false };
+    const latest = build(f, { settings, options: { facts: [...old, ...current] } });
+    assert.match(latest.text, /钥匙已移到码头。/);
+    assert.doesNotMatch(latest.text, /旧钥匙在城门。|秘密口令/);
+    const swipe = build(f, { settings, core: f.core(3), options: { facts: [...old, ...current] } });
+    assert.match(swipe.text, /旧钥匙在城门。/);
+    assert.doesNotMatch(swipe.text, /钥匙已移到码头。|秘密口令/);
+});
+
+for (const restriction of ['private', 'delete']) {
+    test(`historical injection rejects cached public facts after a later manual ${restriction}`, () => {
+        const f = fixture(3);
+        f.memory = createEmptyMemoryData();
+        applyFactChanges(f.memory, [{ op: 'add', text: '禁止历史注入的旧口令' }],
+            { kind: 'history', roundRange: '1', startMessageId: 0, endMessageId: 1, signature: 'original' });
+        const cached = getActiveFacts(f.memory);
+        f.memory.lastProcessedMessageId = 5;
+        f.memory.lastProcessedRound = 3;
+        if (restriction === 'private') editFact(f.memory, cached[0].id, { visibility: 'private' });
+        else deleteFact(f.memory, cached[0].id);
+        const plan = build(f, { settings: { longTermMemory: true }, core: f.core(5),
+            options: { facts: cached, generationType: 'swipe' } });
+        assert.equal(plan.generationEnd, 4);
+        assert.doesNotMatch(plan.text, /禁止历史注入的旧口令/);
+        assert.ok(!plan.injections.some(item => item.kind === 'facts'));
+    });
+}
 
 test('a grouped L0 validated against full turns is still never cropped into the raw window', () => {
     const f = fixture();

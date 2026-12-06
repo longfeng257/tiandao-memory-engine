@@ -21,6 +21,7 @@ import {
     computeHiddenMessageCutoff,
     rebuildMemoryHierarchy,
     checkAndCascadeMerge,
+    getHierarchyMergeStatus,
     collectPendingAiTurns,
     collectMissingAiTurns,
     cleanupPlaceholderCharacters,
@@ -48,8 +49,10 @@ import {
     sanitizeSummaryFlourish,
     resolveStateUpdateMode, getStateLedgerCursor, getStateLedgerAtMessage, ensureLiveStateStorage,
     recordStateLedger, applyStateChanges, extractStateChanges, formatCharacterGrowth, characterDisplayName,
-    embedArchivedRawVectors, rawVectorMemoryActive,
+    embedArchivedRawVectors, rawVectorMemoryActive, extractLongTermFacts,
 } from "./memory-engine.js";
+import { getActiveFacts, editFact, deleteFact, buildFactSource } from "./long-term-memory.js";
+import { retrieveLongTermFacts, embedLongTermFactVectors, pruneFactVectors } from "./fact-vectors.js";
 import { readMainResponseState, stripStateUpdateMessage } from "./state-protocol.js";
 import { loadHostPromptProcessor, createPromptTextReader, preparePromptHistory } from "./host-prompt.js";
 import { bindCoreHistory, buildChatHistoryReplacement, buildHistoryCoverage } from "./history-builder.js";
@@ -78,10 +81,23 @@ let chatLoadEpoch = 0;
 let visibilitySaveQueue = Promise.resolve();
 const pendingVisibilitySaves = new Map();
 const confirmedMemories = new WeakMap();
+const metadataSaveVersions = new WeakMap();
 const normalizedMemoryObjects = new WeakSet();
 let hostVisibilityModule;
 let swipePreviewTimer = null;
 let generationSetup = null;
+let activeHostGeneration = null;
+
+function isHostGenerating(ctx = getSTContext()) {
+    return Boolean(ctx.generating || (typeof ctx.isGenerating === 'function' ? ctx.isGenerating() : ctx.isGenerating)
+        || (activeHostGeneration?.key === getStateSaveKey(ctx) && activeHostGeneration.loadEpoch === chatLoadEpoch));
+}
+
+function canOrganizeStoryMemory() {
+    if (!isHostGenerating()) return true;
+    updateStatusBar('请等待当前回复生成结束后再梳理记忆', true);
+    return false;
+}
 // 按任务 token 记账：聊天切换 clear() 之后，旧任务 finally 的注销不会误删新任务的标记。
 const activeSummaryChats = new Map();
 function markSummaryChat(chatKey) {
@@ -130,8 +146,13 @@ function overwriteMemoryData(target, source) {
     normalizedMemoryObjects.delete(target);
     // Summary drafts must preserve independently completed raw-vector work.
     const rawVectors = target.rawVectors;
+    const existingVectors = [...(source.factVectors || []), ...(target.factVectors || [])];
     for (const key of Object.keys(target)) delete target[key];
     Object.assign(target, clonePlainData(source), { rawVectors });
+    if (existingVectors.length) {
+        target.factVectors = existingVectors;
+        pruneFactVectors(target);
+    }
 }
 
 function getPendingSummarySave(ctx = getSTContext()) {
@@ -191,12 +212,13 @@ function deletePendingSave(metadata, pending) {
 
 function retainPendingSummarySave(key, target, pending) {
     const { before, ...draft } = pending;
-    pendingSummarySaves.set(key, { ...draft, key, target, kind: pending.kind === 'merge' ? 'merge' : 'summary',
+    pendingSummarySaves.set(key, { ...draft, key, target, kind: ['merge', 'facts'].includes(pending.kind) ? pending.kind : 'summary',
         baseMemory: buildMemoryUpdateBaseline(before) });
 }
 
 function pendingSaveDescription(pending) {
-    return pending.kind === 'merge' ? '高层合并结果'
+    return pending.kind === 'facts' ? '第 ' + pending.roundRange + ' 轮长期事实'
+        : pending.kind === 'merge' ? '高层合并结果'
         : '第 ' + pending.roundRange + ' 轮' + (pending.kind === 'state' ? '状态' : '摘要');
 }
 
@@ -233,12 +255,16 @@ async function retryPendingSummarySave() {
     try {
         const expectedFields = { tiandao_memory: clonePlainData(target),
             [RECOVERY_KEY]: Object.prototype.hasOwnProperty.call(metadata, RECOVERY_KEY) ? clonePlainData(metadata[RECOVERY_KEY]) : undefined };
+        const saveVersion = (metadataSaveVersions.get(metadata) || 0) + 1;
+        metadataSaveVersions.set(metadata, saveVersion);
         const result = await readPersistedFields(ctx, expectedFields, globalThis.fetch, null, originalIsActive);
         if (!originalIsActive() || recoveryChatSignature(chat.slice(0, pending.endMessageId + 1)) !== pending.signature) {
             throw new Error("聊天内容或存档已切换，已取消本次重试保存");
         }
         if (result.status === CHAT_PERSISTENCE_STATUS.confirmed) {
-            confirmedMemories.set(metadata, clonePlainData(expectedFields.tiandao_memory));
+            if (metadataSaveVersions.get(metadata) === saveVersion) {
+                confirmedMemories.set(metadata, clonePlainData(expectedFields.tiandao_memory));
+            }
         } else {
             await saveChatMemory();
         }
@@ -248,6 +274,7 @@ async function retryPendingSummarySave() {
             throw error;
         }
         deletePendingSave(metadata, pending);
+        scheduleFactVectorSync(ctx, target);
         if (originalIsActive()) {
             updateStatusBar('✅ ' + pendingSaveDescription(pending) + '已保存；本次没有调用 API');
             await refreshPromptInjection('', { skipRetrieval: true }).catch(() => {});
@@ -430,6 +457,7 @@ async function restoreSelectedRecovery() {
     if (!checkpoint) return;
     const isActive = () => matchesMemoryOperation(chatKey, metadata);
     summaryEpoch++;
+    cancelFactRequests();
     summaryTaskGate.invalidate();
     try {
         await saveReplacementMemory(checkpoint, restored);
@@ -892,6 +920,8 @@ async function saveChatMemory() {
             ? clonePlainData(metadata[RECOVERY_KEY])
             : undefined,
     };
+    const saveVersion = (metadataSaveVersions.get(metadata) || 0) + 1;
+    metadataSaveVersions.set(metadata, saveVersion);
     const result = await saveAndVerifyChatMetadata(ctx, expectedFields, savers, globalThis.fetch, isCurrent);
     if (!isCurrent()) {
         const error = new Error("聊天已切换，无法确认原聊天的保存结果");
@@ -903,7 +933,56 @@ async function saveChatMemory() {
         error.persistenceStatus = result.status;
         throw error;
     }
-    confirmedMemories.set(metadata, clonePlainData(expectedFields.tiandao_memory));
+    if (metadataSaveVersions.get(metadata) === saveVersion) {
+        confirmedMemories.set(metadata, clonePlainData(expectedFields.tiandao_memory));
+        scheduleFactVectorSync(ctx, metadata.tiandao_memory);
+    }
+}
+
+let factVectorSync = null;
+let factVectorSyncQueued = false;
+function scheduleFactVectorSync(ctx, memory) {
+    if (!getSettings().enabled || !getSettings().longTermMemory || !getSettings().useEmbeddingApi
+        || !memory?.longTermFacts?.revisions?.length) return;
+    const isActive = captureChatSaveIdentity(ctx, ctx.chatMetadata || window.chat_metadata);
+    const epoch = summaryEpoch;
+    Promise.resolve().then(() => {
+        if (isActive() && epoch === summaryEpoch) runFactVectorSync(ctx, memory).catch(() => {});
+    });
+}
+
+async function runFactVectorSync(ctx, memory) {
+    if (factVectorSync) { factVectorSyncQueued = true; return; }
+    const metadata = ctx.chatMetadata || window.chat_metadata;
+    const isActive = captureChatSaveIdentity(ctx, metadata);
+    const epoch = summaryEpoch;
+    const settings = { ...getSettings() };
+    const settingsSignature = JSON.stringify(settings);
+    const controller = new AbortController();
+    factVectorSync = controller;
+    const canCommit = () => isActive() && epoch === summaryEpoch && !controller.signal.aborted
+        && settingsSignature === JSON.stringify(getSettings()) && !getPendingSummarySave(ctx)
+        && !recoveryBusy && !activeSummaryTask && !activeSummaryChats.size
+        && JSON.stringify(memory.longTermFacts) === JSON.stringify(confirmedMemories.get(metadata)?.longTermFacts);
+    try {
+        if (!canCommit()) return;
+        const draft = clonePlainData(getPlanningMemory(ctx, memory));
+        const count = await embedLongTermFactVectors(settings, draft, { signal: controller.signal, maxFacts: 24, canCommit });
+        if (!count || !canCommit()) return;
+        const before = memory.factVectors;
+        memory.factVectors = draft.factVectors;
+        pruneFactVectors(memory);
+        const committedCache = memory.factVectors;
+        try { await saveChatMemory(); }
+        catch (_) { if (isActive() && memory.factVectors === committedCache) memory.factVectors = before; }
+    } finally {
+        factVectorSync = null;
+        if (factVectorSyncQueued) {
+            factVectorSyncQueued = false;
+            const current = getSTContext();
+            scheduleFactVectorSync(current, currentMemoryReference(current));
+        }
+    }
 }
 
 // 事件回调里的保存失败不能变成 unhandled rejection；切换聊天属正常竞争只记日志，真实失败提示状态栏。
@@ -985,11 +1064,14 @@ function finishSummaryTask(task) {
     activeSummaryTask = null;
     summaryTaskGate.release(task.slot);
     renderSummaryProgress();
+    const ctx = getSTContext();
+    scheduleFactVectorSync(ctx, currentMemoryReference(ctx));
 }
 
 function requestSummaryTaskStop() {
     // 停止必须同时作废队列：只 abort 当前 task 的话，下一项会立刻接替执行。
     summaryEpoch++;
+    cancelFactRequests();
     summaryTaskGate.invalidate();
     clearSwipeRepairTimer();
     const task = activeSummaryTask;
@@ -1007,6 +1089,7 @@ function requestSummaryTaskStop() {
 
 function invalidateActiveSummaryWork(reason = "聊天内容已变化") {
     summaryEpoch++;
+    cancelFactRequests();
     summaryTaskGate.invalidate();
     clearSwipeRepairTimer();
     const task = activeSummaryTask;
@@ -1109,6 +1192,19 @@ function currentMemoryReference(ctx = getSTContext()) {
     return (ctx.chatMetadata || window.chat_metadata)?.tiandao_memory;
 }
 
+const factRetrievalControllers = new Set();
+function cancelFactRequests() {
+    factVectorSync?.abort();
+    for (const controller of factRetrievalControllers) controller.abort();
+}
+
+async function retrieveScopedFacts(settings, memory, query, options) {
+    const controller = new AbortController();
+    factRetrievalControllers.add(controller);
+    try { return await retrieveLongTermFacts(settings, memory, query, { ...options, signal: controller.signal }); }
+    finally { factRetrievalControllers.delete(controller); }
+}
+
 async function refreshPromptInjection(customQuery = "", options = {}) {
     const requestSequence = ++injectionRequestSequence;
     const requestEpoch = summaryEpoch;
@@ -1135,7 +1231,7 @@ async function refreshPromptInjection(customQuery = "", options = {}) {
     const memoryData = getChatMemory();
     const fullChat = ctx.chat || [];
     const canUseTools = Boolean(ctx.isToolCallingSupported?.());
-    const needsRetrieval = settings.enableRetrieval && !options.skipRetrieval;
+    const needsRetrieval = settings.longTermMemory || (settings.enableRetrieval && !options.skipRetrieval);
     if (!options.coreChat) syncHiddenMessagesState({ generationType: options.generationType, restoreOnly: Boolean(options.rawOnly) });
     const coreChat = options.coreChat || preparePromptHistory(fullChat, await loadHostPromptProcessor(ctx), options.generationType, canUseTools);
     if (!isCurrentChat(chatKey) || requestEpoch !== summaryEpoch || loadEpoch !== chatLoadEpoch || scopeKey !== getStateSaveKey(getSTContext()) || currentMemoryReference(ctx) !== memoryData) return null;
@@ -1151,12 +1247,18 @@ async function refreshPromptInjection(customQuery = "", options = {}) {
             { skipNormalize: true, allowNetwork: Boolean(options.coreChat) && options.allowNetwork !== false, details: retrievalDetails, focusQuery: buildLatestUserQuery(coreChat, settings),
               chat: fullChat, roundIndex: getCachedRoundIndex(fullChat, settings.includeNativeHidden) });
     }
+    const bound = options.bound || bindCoreHistory(coreChat, fullChat, canUseTools);
+    const generationEnd = bound.reduce((end, item) => Number.isInteger(item.sourceIndex) ? Math.max(end, item.sourceIndex) : end, -1);
+    const planningMemory = getPlanningMemory(ctx, memoryData);
+    const facts = settings.longTermMemory && queryText
+        ? await retrieveScopedFacts(settings, planningMemory, queryText, { generationEnd,
+            allowEmbedding: Boolean(options.coreChat) && options.allowNetwork !== false && !options.skipRetrieval }) : [];
     if (!isCurrentChat(chatKey) || requestEpoch !== summaryEpoch || loadEpoch !== chatLoadEpoch || scopeKey !== getStateSaveKey(getSTContext())
         || currentMemoryReference(ctx) !== memoryData) return null;
     if (requestSequence !== injectionRequestSequence && !options.coreChat) return null;
     if (settingsSignature !== JSON.stringify(getSettings())) return null;
     const plan = buildChatHistoryReplacement(getPlanningMemory(ctx, memoryData), fullChat, coreChat, options.rawOnly ? { ...settings, autoHideOldMessages: false } : settings, retrieved, ctx.name1 || "", {
-        bound: options.bound, generationType: options.generationType, canUseTools, roundIndex: getCachedRoundIndex(fullChat, settings.includeNativeHidden), retrievalDetails,
+        bound, generationEnd, facts, generationType: options.generationType, canUseTools, roundIndex: getCachedRoundIndex(fullChat, settings.includeNativeHidden), retrievalDetails,
     });
     if (options.coreChat) {
         const present = new Set((options.bound || bindGenerationHistory(coreChat, fullChat, ctx)).map(item => item.sourceIndex));
@@ -1355,6 +1457,7 @@ async function resummarizeRoundInPlace(
         working.stateLedger = clonePlainData(memoryData.stateLedger);
     }
     working.lastProcessedMessageId = groupStartMessageId - 1;
+    working.longTermFacts = clonePlainData(memoryData.longTermFacts || { version: 1, revisions: [] });
     working.lastProcessedRound = Math.max(0, groupStartRound - 1);
 
     const replacement = await summarizeSingleTurn(settings, working, {
@@ -1378,6 +1481,8 @@ async function resummarizeRoundInPlace(
     if (!replacement) return false;
     delete replacement.mergeStatus;
     replaceL0Entry(memoryData, target, replacement);
+    memoryData.longTermFacts = working.longTermFacts;
+    pruneFactVectors(memoryData);
     refreshLedgerFromLatestL0(memoryData);
     return true;
 }
@@ -1643,7 +1748,9 @@ function getPlanningMemory(ctx, memory) {
         const signatures = new Set((saved.levels?.[level] || []).map(planningMemoryEntryKey));
         levels[level] = (memory.levels?.[level] || []).filter(item => signatures.has(planningMemoryEntryKey(item)));
     }
-    return { ...memory, archivePool: (memory.archivePool || []).filter(item => archive.has(planningMemoryEntryKey(item))), levels,
+    return { ...memory, longTermFacts: saved.longTermFacts || { version: 1, revisions: [] },
+        factVectors: memory.factVectors || [],
+        archivePool: (memory.archivePool || []).filter(item => archive.has(planningMemoryEntryKey(item))), levels,
         farHistory: sameFarHistory(saved.farHistory, memory.farHistory) ? memory.farHistory : {} };
 }
 
@@ -2101,6 +2208,14 @@ async function processSingleAiTurn(targetMessageId, isManual = false, options = 
             userName: summaryInput.userName,
             charName: summaryInput.charName,
             dialogueText: summaryInput.dialogueText,
+            onMergeProgress: progress => {
+                const target = progress.level === 4 ? '远史' : 'L' + progress.level;
+                updateSummaryTask(task, {
+                    current: progress.completed, total: progress.completed + 1, level: progress.level,
+                    detail: `正在合并 ${target} · 第 ${progress.roundRange} 轮（${progress.count} 条）；调用总结 API`,
+                });
+                options.onMergeProgress?.(progress);
+            },
             onRetry: (attempt, total, error) => {
                 if (!isCurrentChat(chatKey)) return;
                 updateSummaryTask(task, {
@@ -2144,9 +2259,11 @@ async function processSingleAiTurn(targetMessageId, isManual = false, options = 
             runRawVectorSync(chat, memoryData);
         }
         if (isCurrentChat(chatKey)) {
-            updateStatusBar(result.mergeStatus === 'failed' || result.mergeStatus === 'deferred'
-                ? `⚠️ 第 ${roundRange} 轮 L0 已保存，高层合并待重试`
-                : `✅ 第 ${roundRange} 轮已归档为 L0`);
+            updateStatusBar(result.factStatus === 'failed'
+                ? `第 ${roundRange} 轮摘要已保存，但长期事实提取失败：${result.factError || '请在剧情页重试提取'}`
+                : result.mergeStatus === 'failed' || result.mergeStatus === 'deferred'
+                    ? `⚠️ 第 ${roundRange} 轮 L0 已保存，高层合并待重试`
+                    : `✅ 第 ${roundRange} 轮已归档为 L0`, result.factStatus === 'failed');
         }
         return result.mergeStatus === 'failed' ? { archived: true, mergeFailed: true } : true;
     } catch (err) {
@@ -2264,6 +2381,7 @@ function enqueuePendingAiTurns(chat, upToIndex, options = {}) {
                     epoch,
                     summaryTask: task,
                     groupTurns: group,
+                    onMergeProgress: options.onMergeProgress,
                 });
                 if (!ok || ok.mergeFailed) return;
                 if (isSummaryTaskCancelled(task)) {
@@ -2391,13 +2509,32 @@ function getPendingBacklog(chat, memoryData) {
     );
 }
 
+function getStoryOrganizationPending(chat, memoryData) {
+    const settings = getSettings();
+    return collectMissingAiTurns(chat, memoryData, chat.length - 1, settings.includeNativeHidden,
+        getCachedRoundIndex(chat, settings.includeNativeHidden));
+}
+
 function renderStoryRecoveryState(memoryData = getChatMemory(), pendingOverride = null) {
     const box = document.getElementById("tiandao_story_error_box");
     const messageEl = document.getElementById("tiandao_story_error_message");
     const recoverBtn = document.getElementById("tiandao_story_recover_btn");
+    const organizeBtn = document.getElementById("tiandao_story_organize_btn");
+    const pendingSave = getPendingSummarySave();
+    if (organizeBtn) {
+        const active = isActiveChatContext(getSTContext());
+        const pending = active ? getStoryOrganizationPending(getSTContext().chat || [], memoryData) : [];
+        const merge = active ? getHierarchyMergeStatus(getSettings(), memoryData) : null;
+        organizeBtn.disabled = !active || isHostGenerating() || Boolean(storyEditingKey) || (pendingSave ? recoveryBusy : memoryOperationBusy());
+        organizeBtn.textContent = pendingSave ? '重试保存' : '梳理记忆';
+        organizeBtn.title = pendingSave ? '仅重试保存已生成结果，不调用总结 API'
+            : pending.length > 0 ? `补齐 ${pending.length} 轮 L0 并梳理层级；将调用总结 API`
+                : merge?.eligible ? `继续合并至 ${merge.level === 4 ? '远史' : 'L' + merge.level}（第 ${merge.roundRange} 轮）；将调用总结 API`
+                    : merge?.blocked ? `层级 ${merge.level === 4 ? '远史' : 'L' + merge.level} 暂不满足连续条件；不调用总结 API`
+                        : '无可合并层级（0 批）；不调用总结 API';
+    }
     if (!box || !messageEl) return;
 
-    const pendingSave = getPendingSummarySave();
     if (pendingSave) {
         box.style.display = 'flex';
         messageEl.textContent = pendingSaveDescription(pendingSave) + '已生成，但尚未写入存档。重试只保存已有结果，不调用 API；刷新页面前请先保存成功。';
@@ -2463,7 +2600,13 @@ function retryHierarchyMerges() {
     if (!isActiveChatContext(ctx) || memoryOperationBusy()) return null;
     const metadata = ctx.chatMetadata || window.chat_metadata;
     const memoryData = getChatMemory();
-    if (!memoryData.lastMergeError) return null;
+    const readiness = getHierarchyMergeStatus(getSettings(), memoryData);
+    if (!readiness.eligible) {
+        updateStatusBar(readiness.blocked
+            ? `层级 ${readiness.level === 4 ? '远史' : 'L' + readiness.level} 暂不满足连续合并条件；未调用总结 API`
+            : '当前无可合并层级（0 批）；未调用总结 API');
+        return null;
+    }
     const chat = ctx.chat || [];
     const chatKey = getChatKey(ctx);
     const saveKey = getStateSaveKey(ctx);
@@ -2481,19 +2624,36 @@ function retryHierarchyMerges() {
     updateFloatingWidgetUI();
     const job = enqueueBackgroundSummary(async () => {
         if (!valid()) return false;
-        const task = await acquireSummaryTask({ label: '重试高层合并', total: 1, canCancel: true }, valid);
+        const task = await acquireSummaryTask({ label: '梳理记忆层级', total: 1, canCancel: true }, valid);
         if (!task) return false;
         const signal = task.controller.signal;
         const token = markSummaryChat(chatKey);
         const working = clonePlainData(before);
         let saving = false;
         let draft = null;
+        let mergeCalls = 0;
+        let completed = 0;
+        let lastRange = readiness.roundRange;
+        const targetLevels = new Set();
         try {
-            updateSummaryTask(task, { current: 1, detail: '从现有层级继续合并，不重新生成 L0' });
+            updateSummaryTask(task, { current: 0, detail: '从现有层级继续合并，将调用总结 API' });
             const result = await checkAndCascadeMerge(getSettings(), working, {
                 signal, recoverMergeErrors: true, shouldCommit: () => valid() && !signal.aborted,
+                onProgress: progress => {
+                    mergeCalls++;
+                    completed = progress.completed;
+                    lastRange = progress.roundRange;
+                    const target = progress.level === 4 ? '远史' : 'L' + progress.level;
+                    targetLevels.add(target);
+                    updateSummaryTask(task, {
+                        current: completed, total: completed + 1, level: progress.level,
+                        detail: `正在合并 ${target} · 第 ${progress.roundRange} 轮（${progress.count} 条）；调用总结 API`,
+                    });
+                },
             });
             if (!valid() || signal.aborted) return false;
+            if (mergeCalls === 0) return false;
+            if (result.status !== 'failed') completed++;
             draft = clonePlainData(working);
             overwriteMemoryData(memoryData, draft);
             saving = true;
@@ -2503,11 +2663,12 @@ function retryHierarchyMerges() {
             await refreshPromptInjection('', { skipRetrieval: true }).catch(() => {});
             if (!originalIsActive() || epoch !== summaryEpoch) return false;
             syncHiddenMessagesState();
+            const summary = `${completed} 批 · ${[...targetLevels].join('/')}`;
             updateStatusBar(result.status === 'failed'
-                ? '⚠️ 已保存合并进度，高层合并仍待重试'
+                ? `已保存 ${summary}；合并仍待重试，本次已调用总结 API`
                 : result.status === 'blocked'
-                    ? '⚠️ 当前归档不满足连续合并条件，已保留源条目'
-                    : '✅ 高层合并完成；已有 L0 未重新生成');
+                    ? `已梳理 ${summary}；余下层级需连续归档，本次已调用总结 API`
+                    : `已梳理 ${summary}；本次已调用总结 API`);
             return result.status !== 'failed';
         } catch (error) {
             if (saving && metadata?.tiandao_memory === memoryData
@@ -2515,7 +2676,8 @@ function retryHierarchyMerges() {
                 overwriteMemoryData(memoryData, before);
                 if (recoveryChatSignature(chat.slice(0, endMessageId + 1)) === signature || !originalIsActive()) {
                     retainPendingSummarySave(saveKey, memoryData, { before, draft, signature, endMessageId,
-                        kind: 'merge', roundNumber: before.lastProcessedRound, roundRange: before.lastMergeError.roundRange });
+                        kind: 'merge', roundNumber: before.lastProcessedRound,
+                        roundRange: before.lastMergeError?.roundRange || lastRange || String(before.lastProcessedRound || '') });
                 }
                 if (originalIsActive()) updateStatusBar('❌ 高层合并结果已生成但保存未确认；请重试保存，不会重新调用 API', true);
                 return false;
@@ -2531,36 +2693,64 @@ function retryHierarchyMerges() {
             finishSummaryTask(task);
             if (originalIsActive()) updateFloatingWidgetUI();
         }
-    }, '重试高层合并');
+    }, '梳理记忆层级');
     return job.finally(() => {
         if (pendingHierarchyEdits.get(chatKey) === pendingToken) pendingHierarchyEdits.delete(chatKey);
         if (originalIsActive()) updateFloatingWidgetUI();
     });
 }
 
+function organizeStoryMemory() {
+    if (!canOrganizeStoryMemory()) return null;
+    if (getPendingSummarySave()) return retryPendingSummarySave();
+    if (!isActiveChatContext(getSTContext()) || memoryOperationBusy() || storyEditingKey) return null;
+    return recoverPendingSummaries();
+}
+
 function recoverPendingSummaries() {
+    if (!canOrganizeStoryMemory()) return null;
     if (getPendingSummarySave()) return retryPendingSummarySave();
     const ctx = getSTContext();
+    if (!isActiveChatContext(ctx) || memoryOperationBusy() || storyEditingKey) return null;
     const chat = ctx.chat || [];
     const memoryData = getChatMemory();
-    if (memoryData.lastMergeError && !memoryData.lastSummaryError) return retryHierarchyMerges();
-    const pending = getPendingBacklog(chat, memoryData);
+    const pending = getStoryOrganizationPending(chat, memoryData);
     if (pending.length === 0) {
-        updateStatusBar("✅ 当前没有待补的历史轮次");
         renderStoryRecoveryState(memoryData);
-        return;
+        return retryHierarchyMerges();
     }
+    const chatKey = getChatKey();
+    const epoch = summaryEpoch;
+    const metadata = ctx.chatMetadata || window.chat_metadata;
+    const originalIsActive = captureChatSaveIdentity(ctx, metadata);
+    const signature = recoveryChatSignature(chat);
+    const originalMergeError = JSON.stringify(memoryData.lastMergeError);
+    let mergeBatches = 0;
+    const mergedLevels = new Set();
+    const onMergeProgress = progress => {
+        mergeBatches++;
+        mergedLevels.add(progress.level === 4 ? '远史' : 'L' + progress.level);
+    };
+    // Chain only after the queued task has released its slot. Waiting for a new
+    // queue entry inside onDone would wait on the current entry itself.
+    const continueHierarchy = job => job?.then(() => {
+        if (!originalIsActive() || epoch !== summaryEpoch || currentMemoryReference() !== memoryData
+            || recoveryChatSignature(chat) !== signature || getPendingSummarySave()
+            || memoryData.lastSummaryError || getStoryOrganizationPending(chat, memoryData).length > 0
+            || (memoryData.lastMergeError && JSON.stringify(memoryData.lastMergeError) !== originalMergeError)) return;
+        if (getHierarchyMergeStatus(getSettings(), memoryData).eligible) return retryHierarchyMerges();
+        const merged = mergeBatches ? `；高层合并 ${mergeBatches} 批 · ${[...mergedLevels].join('/')}` : '';
+        updateStatusBar(`已梳理 ${pending.length} 轮（L0）${merged}；本次已调用总结 API`);
+    });
     const btn = document.getElementById("tiandao_story_recover_btn");
     if (pending.some(turn => turn.idx <= memoryData.lastProcessedMessageId)) {
-        return runStoryResummarize(pending, {
+        return continueHierarchy(runStoryResummarize(pending, {
             button: btn,
             title: "补齐历史缺档",
             groups: groupAiTurnsForL0(pending, resolveL0RoundsPerSummary(getSettings()), false),
-        });
+        }));
     }
     const upToIndex = pending[pending.length - 1].idx;
-    const chatKey = getChatKey();
-    const epoch = summaryEpoch;
     const job = enqueuePendingAiTurns(chat, upToIndex, {
         ctx,
         chatKey,
@@ -2568,17 +2758,19 @@ function recoverPendingSummaries() {
         memoryData,
         isManual: true,
         label: "手动补齐待归档轮次",
+        onMergeProgress,
         onDone: async () => {
             memoryData.lastSummaryError = null;
             await saveChatMemory().catch(() => {});
             updateFloatingWidgetUI();
-            updateStatusBar(`✅ 已补齐 ${pending.length} 轮待归档历史`);
+            updateStatusBar(`已补齐 ${pending.length} 轮（L0）；本次已调用总结 API`);
         },
     });
     if (btn && job) {
         btn.disabled = true;
         job.finally(() => { btn.disabled = false; });
     }
+    return continueHierarchy(job);
 }
 
 /**
@@ -3274,6 +3466,9 @@ function initFloatingWidget() {
                     <div class="tiandao-story-filter-bar">
                         <input id="tiandao_story_search" type="search" class="tiandao-input" aria-label="搜索人物、关系或事件" placeholder="搜索人物、关系、约定或事件" />
                         <div class="tiandao-story-filter-controls">
+                            <button type="button" id="tiandao_story_organize_btn" class="tiandao-btn tiandao-btn-sm" title="补齐待归档轮次并梳理可合并层级；有可合并内容时调用总结 API">
+                                <i class="fa-solid fa-wand-magic-sparkles" aria-hidden="true"></i> 梳理记忆
+                            </button>
                             <select id="tiandao_story_scope" class="tiandao-select" aria-label="记忆树范围">
                                 <option value="active">当前记忆树</option>
                                 <option value="all">全部 L0 归档</option>
@@ -3314,6 +3509,18 @@ function initFloatingWidget() {
                                 <i class="fa-solid fa-arrows-rotate" aria-hidden="true"></i> 重新总结全部
                             </button>
                         </div>
+                    </details>
+                    <details class="tiandao-story-operations" id="tiandao_facts_panel">
+                        <summary>长期事实</summary>
+                        <p class="tiandao-field-caption">独立保存已确认事实；私密项不参与注入。</p>
+                        <input id="tiandao_facts_search" type="search" class="tiandao-input" aria-label="搜索长期事实" placeholder="搜索人物或事实" />
+                        <div id="tiandao_facts_list"></div>
+                        <div class="tiandao-action-grid">
+                            <button type="button" id="tiandao_facts_prev" class="tiandao-btn tiandao-btn-sm">上一页</button>
+                            <span id="tiandao_facts_count" class="tiandao-field-caption" role="status"></span>
+                            <button type="button" id="tiandao_facts_next" class="tiandao-btn tiandao-btn-sm">下一页</button>
+                        </div>
+                        <button type="button" id="tiandao_facts_extract" class="tiandao-btn tiandao-btn-sm">从旧历史提取事实</button>
                     </details>
                     <div id="tiandao_story_page_timeline" class="tiandao-story-page"></div>
                 </div>
@@ -3439,6 +3646,11 @@ function initFloatingWidget() {
                             <div class="tiandao-panel-title">
                                 <i class="fa-solid fa-brain"></i> 陈年小事按需唤醒 (混合召回)
                             </div>
+                            <label class="tiandao-toggle-row">
+                                <span class="tiandao-toggle-label">启用独立长期事实</span>
+                                <input id="tiandao_long_term_memory" type="checkbox" class="tiandao-checkbox" />
+                            </label>
+                            <p class="tiandao-field-caption">默认关闭。随总结保存事实，按需独立召回；旧历史需手动提取。</p>
                             <label class="tiandao-toggle-row">
                                 <span class="tiandao-toggle-label">开启微摘要按需唤醒 (聊到旧事自动召回)</span>
                                 <input id="tiandao_enable_retrieval" type="checkbox" class="tiandao-checkbox" />
@@ -3894,6 +4106,8 @@ function initFloatingWidget() {
             updateStatusBar("无法访问剪贴板，已选中文本，请手动复制");
         }
     });
+    const storyOrganizeBtn = document.getElementById("tiandao_story_organize_btn");
+    if (storyOrganizeBtn) storyOrganizeBtn.addEventListener("click", organizeStoryMemory);
     const storyRangeBtn = document.getElementById("tiandao_story_range_btn");
     if (storyRangeBtn) storyRangeBtn.addEventListener("click", resummarizeStoryRange);
     const storyRebuildAllBtn = document.getElementById("tiandao_story_rebuild_all_btn");
@@ -4214,6 +4428,7 @@ function renderFloatingWidgetUI({ forceLedger = false } = {}) {
     renderRecoveryPoints();
     renderInjectionPreview();
     renderRuntimeStats();
+    renderLongTermFacts();
 
     const memoryData = getChatMemory();
     const pill = document.getElementById("tiandao_widget_pill");
@@ -4300,6 +4515,168 @@ function renderFloatingWidgetUI({ forceLedger = false } = {}) {
 /**
  * HTML 转义：账本内容来自模型输出或用户导入，统一转义防止注入
  */
+let factPage = 0;
+let factEditingRevision = null;
+let factViewScope = '';
+const FACT_PAGE_SIZE = 10;
+function renderLongTermFacts() {
+    const list = document.getElementById('tiandao_facts_list');
+    if (!list) return;
+    const ctx = getSTContext(), scope = getStateSaveKey(ctx);
+    if (scope !== factViewScope) { factViewScope = scope; factPage = 0; factEditingRevision = null; }
+    if (factEditingRevision) {
+        const editing = getActiveFacts(getPlanningMemory(ctx, getChatMemory())).some(fact => fact.revisionId === factEditingRevision);
+        if (editing) return;
+        factEditingRevision = null;
+    }
+    const query = String(document.getElementById('tiandao_facts_search')?.value || '').trim().toLocaleLowerCase();
+    const facts = getActiveFacts(getPlanningMemory(ctx, getChatMemory())).filter(fact =>
+        !query || [fact.text, ...fact.subjects, fact.storyTime].join(' ').toLocaleLowerCase().includes(query));
+    const pages = Math.max(1, Math.ceil(facts.length / FACT_PAGE_SIZE));
+    factPage = Math.max(0, Math.min(factPage, pages - 1));
+    const busy = memoryOperationBusy();
+    list.innerHTML = facts.slice(factPage * FACT_PAGE_SIZE, (factPage + 1) * FACT_PAGE_SIZE).map(fact => `
+        <div class="tiandao-card-panel" data-fact-id="${escapeHTML(fact.id)}" data-fact-revision="${escapeHTML(fact.revisionId)}">
+            <div class="tiandao-field-caption">${escapeHTML(fact.subjects.join('、'))}${fact.storyTime ? ' · ' + escapeHTML(fact.storyTime) : ''} · ${fact.visibility === 'private' ? '私密' : '公开'}</div>
+            <div class="tiandao-fact-text">${escapeHTML(fact.text)}</div>
+            <div class="tiandao-field-caption">来源：第 ${escapeHTML(fact.source.roundRange)} 轮 · ${fact.sources.length} 个凭据</div>
+            <button type="button" class="tiandao-btn tiandao-btn-sm" data-fact-action="edit" ${busy ? 'disabled' : ''}>编辑</button>
+            <button type="button" class="tiandao-btn tiandao-btn-sm" data-fact-action="delete" ${busy ? 'disabled' : ''}>删除</button>
+        </div>`).join('') || '<p class="tiandao-field-caption">暂无匹配事实</p>';
+    const count = document.getElementById('tiandao_facts_count');
+    if (count) count.textContent = `${facts.length} 条 · ${factPage + 1}/${pages} 页`;
+    const prev = document.getElementById('tiandao_facts_prev'), next = document.getElementById('tiandao_facts_next');
+    if (prev) prev.disabled = factPage === 0;
+    if (next) next.disabled = factPage >= pages - 1;
+    const extract = document.getElementById('tiandao_facts_extract');
+    if (extract) extract.disabled = busy || !getSettings().longTermMemory;
+}
+
+async function changeLongTermFact(id, revisionId, patch = null) {
+    if (memoryOperationBusy()) return false;
+    const ctx = getSTContext(), memory = getChatMemory();
+    const fact = getActiveFacts(memory).find(item => item.id === id && item.revisionId === revisionId);
+    if (!fact) { renderLongTermFacts(); return false; }
+    const checkpoint = checkpointBeforeChange(patch ? '编辑长期事实' : '删除长期事实', memory);
+    if (!checkpoint) return false;
+    const isActive = captureChatSaveIdentity(ctx, ctx.chatMetadata || window.chat_metadata);
+    const before = clonePlainData(memory), draft = clonePlainData(memory);
+    try {
+        if (patch) editFact(draft, id, patch);
+        else deleteFact(draft, id);
+        pruneFactVectors(draft);
+        await saveCheckpointedEdit(checkpoint, () => overwriteMemoryData(memory, draft), () => overwriteMemoryData(memory, before));
+    } catch (error) {
+        checkpoint.rollback();
+        if (isActive()) updateStatusBar('事实保存失败：' + memoryOperationError(error), true);
+        return false;
+    }
+    if (isActive()) renderLongTermFacts();
+    await reportSavedMemoryChange(isActive, checkpoint, patch ? '长期事实已修改' : '长期事实已删除');
+    return true;
+}
+
+function bindLongTermFactsUI() {
+    document.getElementById('tiandao_facts_search')?.addEventListener('input', () => { factPage = 0; renderLongTermFacts(); });
+    document.getElementById('tiandao_facts_prev')?.addEventListener('click', () => { factPage--; renderLongTermFacts(); });
+    document.getElementById('tiandao_facts_next')?.addEventListener('click', () => { factPage++; renderLongTermFacts(); });
+    document.getElementById('tiandao_facts_extract')?.addEventListener('click', () => extractHistoryFacts());
+    document.getElementById('tiandao_facts_list')?.addEventListener('click', async event => {
+        const button = event.target.closest?.('[data-fact-action]'), card = button?.closest('[data-fact-id]');
+        if (!card || button.disabled) return;
+        const { factId: id, factRevision: revision } = card.dataset;
+        const fact = getActiveFacts(getChatMemory()).find(item => item.id === id && item.revisionId === revision);
+        if (!fact) return renderLongTermFacts();
+        if (button.dataset.factAction === 'delete') {
+            if (confirm('删除这条长期事实？')) await changeLongTermFact(id, revision);
+        } else if (button.dataset.factAction === 'edit') {
+            factEditingRevision = revision;
+            card.innerHTML = `<label class="tiandao-field-caption">事实正文<textarea class="tiandao-input" data-fact-text maxlength="2000">${escapeHTML(fact.text)}</textarea></label>
+                <label class="tiandao-field-caption">人物（逗号分隔）<input class="tiandao-input" data-fact-subjects value="${escapeHTML(fact.subjects.join('、'))}" /></label>
+                <label class="tiandao-field-caption">故事时间<input class="tiandao-input" data-fact-time maxlength="200" value="${escapeHTML(fact.storyTime)}" /></label>
+                <label class="tiandao-inline-check"><input type="checkbox" data-fact-private ${fact.visibility === 'private' ? 'checked' : ''} />私密</label>
+                <button type="button" class="tiandao-btn tiandao-btn-sm" data-fact-action="save">保存</button>
+                <button type="button" class="tiandao-btn tiandao-btn-sm" data-fact-action="cancel">取消</button>`;
+        } else if (button.dataset.factAction === 'save') {
+            const patch = { text: card.querySelector('[data-fact-text]').value.trim(),
+                subjects: card.querySelector('[data-fact-subjects]').value.split(/[,，、]/).map(value => value.trim()).filter(Boolean),
+                storyTime: card.querySelector('[data-fact-time]').value.trim(),
+                visibility: card.querySelector('[data-fact-private]').checked ? 'private' : 'public' };
+            if (!patch.text) return updateStatusBar('事实正文不能为空', true);
+            if (await changeLongTermFact(id, revision, patch)) { factEditingRevision = null; renderLongTermFacts(); }
+        } else { factEditingRevision = null; renderLongTermFacts(); }
+    });
+}
+
+async function extractHistoryFacts() {
+    flushSettingInputs();
+    if (!getSettings().longTermMemory || memoryOperationBusy()) return;
+    const ctx = getSTContext(), chat = ctx.chat || [], memory = getChatMemory();
+    const metadata = ctx.chatMetadata || window.chat_metadata;
+    const settings = { ...getSettings() };
+    const knownSources = new Set([
+        ...(memory.longTermFacts?.scannedSources || []),
+        ...(memory.longTermFacts?.revisions || []).flatMap(revision => revision.sources || []),
+    ].map(source => JSON.stringify(source)));
+    const turns = getCachedRoundIndex(chat, settings.includeNativeHidden).aiTurns.filter(turn => {
+        const source = buildFactSource({ roundNumber: turn.round, startMessageId: turn.window.startMessageId,
+            endMessageId: turn.idx, sourceFingerprint: recoveryChatSignature(chat.slice(0, turn.idx + 1)) }, 'history');
+        return !knownSources.has(JSON.stringify(source));
+    });
+    if (!turns.length) return updateStatusBar('暂无需要提取的旧历史');
+    if (!confirm(`从 ${turns.length} 轮旧历史提取长期事实？共 ${turns.length} 批，每批调用一次总结 API，可随时停止；已保存批次（含空结果）会跳过。`)) return;
+    const stage = prepareRecoveryCheckpoint('提取旧历史事实', memory);
+    if (!stage) return;
+    const isActive = captureChatSaveIdentity(ctx, metadata), epoch = summaryEpoch, key = getStateSaveKey(ctx);
+    const task = beginSummaryTask({ label: '提取长期事实', total: turns.length, canCancel: true });
+    if (!task) return;
+    const signal = task.controller.signal;
+    let saved = 0;
+    try {
+        for (const turn of turns) {
+            const signature = recoveryChatSignature(chat.slice(0, turn.idx + 1));
+            const valid = () => isActive() && epoch === summaryEpoch && !signal.aborted
+                && settings.longTermMemory && getSettings().longTermMemory
+                && recoveryChatSignature(chat.slice(0, turn.idx + 1)) === signature;
+            if (!valid()) break;
+            updateSummaryTask(task, { current: saved, roundNumber: turn.round, detail: `正在提取第 ${turn.round} 轮（${saved}/${turns.length} 批已保存）` });
+            const input = await buildTurnSummaryInput(chat, turn.idx, settings, ctx, turn);
+            if (!valid()) break;
+            if (!input) { saved++; continue; }
+            const before = clonePlainData(memory), draft = clonePlainData(memory);
+            const result = await extractLongTermFacts(settings, draft, { ...input, sourceFingerprint: signature }, { signal, shouldCommit: valid });
+            if (!result || !valid()) break;
+            const recoveryBefore = captureRecoveryMetadata(metadata);
+            const checkpoint = saved === 0 ? stage() : { metadata, created: false, rollback() {} };
+            if (!checkpoint) break;
+            pruneFactVectors(draft);
+            overwriteMemoryData(memory, draft);
+            try { await saveChatMemory(); }
+            catch (error) {
+                const recoveryDraft = captureRecoveryMetadata(metadata);
+                overwriteMemoryData(memory, before);
+                checkpoint.rollback();
+                retainPendingSummarySave(key, memory, { kind: 'facts', before, draft,
+                    signature, endMessageId: turn.idx, roundNumber: turn.round, roundRange: String(turn.round),
+                    recoveryBefore, recoveryDraft });
+                if (isActive()) updateStatusBar('事实已提取，保存未确认；请重试保存，不会重新调用 API', true);
+                return;
+            }
+            saved++;
+            updateSummaryTask(task, { current: saved, detail: `已保存 ${saved}/${turns.length} 批` });
+        }
+        if (isActive()) {
+            await refreshPromptInjection('', { skipRetrieval: true });
+            updateStatusBar(`长期事实提取${saved < turns.length ? '已停止' : '完成'}，已保存 ${saved}/${turns.length} 批`);
+        }
+    } catch (error) {
+        if (isActive()) updateStatusBar(signal.aborted ? `已停止，保留 ${saved} 批已保存事实` : '事实提取失败：' + memoryOperationError(error), !signal.aborted);
+    } finally {
+        finishSummaryTask(task);
+        if (isActive()) { updateFloatingWidgetUI(); scheduleFactVectorSync(ctx, memory); }
+    }
+}
+
 function escapeHTML(value) {
     return String(value ?? "")
         .replace(/&/g, "&amp;")
@@ -5163,6 +5540,7 @@ async function clearCurrentChatMemory() {
     if (!checkpoint) return;
     const isActive = () => matchesMemoryOperation(chatKey, metadata);
     summaryEpoch++;
+    cancelFactRequests();
     summaryTaskGate.invalidate();
     try {
         await saveReplacementMemory(checkpoint, createEmptyMemoryData());
@@ -5289,9 +5667,8 @@ async function scanChatHistory(backfillBtn) {
         updateStatusBar("⏸️ 正在安全停止历史回溯...");
         return;
     }
-    const scanKey = getStateSaveKey(getSTContext());
-    if (getPendingSummarySave() && !await retryPendingSummarySave()) return;
-    if (getStateSaveKey(getSTContext()) !== scanKey) return;
+    if (!canOrganizeStoryMemory()) return;
+    if (getPendingSummarySave()) return retryPendingSummarySave();
     if (activeSummaryTask || activeSummaryChats.size > 0 || pendingHierarchyEdits.size > 0) {
         updateStatusBar("⏳ 已有总结任务正在进行，请先等待或点击停止", true);
         return;
@@ -5309,7 +5686,7 @@ async function scanChatHistory(backfillBtn) {
         getCachedRoundIndex(chat, getSettings().includeNativeHidden));
     const hasHistoricalGaps = missing.some(turn => turn.idx <= memoryData.lastProcessedMessageId);
     const groups = groupAiTurnsForL0(missing, l0Chunk, completeOnly);
-    if (missing.length === 0) return updateStatusBar("✅ 所有历史对话轮次均已在记忆树中。");
+    if (missing.length === 0) return retryHierarchyMerges();
     if (completeOnly && groups.length === 0) {
         updateStatusBar(hasHistoricalGaps
             ? `历史缺档不足 ${l0Chunk} 轮，未扫描；请在剧情页选择范围补档。`
@@ -5470,6 +5847,7 @@ function bindApiTest() {
 function bindSettingsUI() {
     document.getElementById("tiandao_pending_save_retry")?.addEventListener("click", () => retryPendingSummarySave());
     const settings = getSettings();
+    bindLongTermFactsUI();
 
     const bindCheck = (id, key, onChange) => {
         const el = document.getElementById(id);
@@ -5615,6 +5993,12 @@ function bindSettingsUI() {
     refreshApiProfileSelect();
 
     bindInput("tiandao_merge_chunk", "mergeChunkSize", true);
+    bindCheck("tiandao_long_term_memory", "longTermMemory", () => {
+        invalidateActiveSummaryWork('长期事实开关已变更');
+        refreshPromptInjection('', { allowNetwork: false }).catch(() => {});
+        updateFloatingWidgetUI();
+        updateStatusBar(getSettings().longTermMemory ? '长期事实已启用；旧历史可在剧情页手动提取' : '长期事实已关闭，已保存事实保留');
+    });
     bindCheck("tiandao_enable_retrieval", "enableRetrieval", () => refreshPromptInjection().catch(error => console.warn("[溯微] 召回开关切换后刷新注入失败:", error?.name || error?.message || error)));
     bindCheck("tiandao_vector_raw_memory", "vectorRawMemory", async (checked) => {
         refreshPromptInjection("", { skipRetrieval: true }).catch(() => {});
@@ -5730,6 +6114,7 @@ function registerMemoryEvents(ctx = getSTContext()) {
             if (eventTypes.CHAT_CHANGED) eventSource.on(eventTypes.CHAT_CHANGED, async () => {
                 if (generationSetup) generationSetup.stale = true;
                 chatLoadEpoch++;
+                cancelFactRequests();
                 const loadEpoch = chatLoadEpoch;
                 clearDryRunPrompts(getSTContext());
                 clearTimeout(swipePreviewTimer);
@@ -5767,10 +6152,12 @@ function registerMemoryEvents(ctx = getSTContext()) {
                 syncHiddenMessagesState(); updateFloatingWidgetUI();
             });
             if (eventTypes.GENERATION_STARTED) eventSource.on(eventTypes.GENERATION_STARTED, async (type, _options, dryRun) => {
+                clearSwipeRepairTimer();
                 const current = getSTContext();
+                if (!dryRun) activeHostGeneration = { key: getStateSaveKey(current), loadEpoch: chatLoadEpoch };
+                updateFloatingWidgetUI();
                 const loadEpoch = chatLoadEpoch, key = getStateSaveKey(current);
                 clearDryRunPrompts(current);
-                clearSwipeRepairTimer();
                 invalidateRoundIndexCache(current.chat || []);
                 syncHiddenMessagesState({ generationType: type, restoreOnly: type === "quiet" || (dryRun && typeof current.setExtensionPrompt !== "function") });
                 await visibilitySaveQueue;
@@ -5806,7 +6193,12 @@ function registerMemoryEvents(ctx = getSTContext()) {
                 generationSetup = null;
             });
             for (const event of [eventTypes.GENERATION_STOPPED, eventTypes.GENERATION_ENDED].filter(Boolean)) {
-                eventSource.on(event, () => { clearDryRunPrompts(getSTContext()); scheduleRestoredSwipePreview(); });
+                eventSource.on(event, () => {
+                    activeHostGeneration = null;
+                    clearDryRunPrompts(getSTContext());
+                    scheduleRestoredSwipePreview();
+                    updateFloatingWidgetUI();
+                });
             }
             if (eventTypes.USER_MESSAGE_RENDERED) eventSource.on(eventTypes.USER_MESSAGE_RENDERED, () => {
                 const chat = getSTContext().chat || [];
@@ -5876,8 +6268,9 @@ function registerMemoryEvents(ctx = getSTContext()) {
                 invalidateRoundIndexCache(chat);
                 refreshChatFingerprint(chat);
                 const memoryData = getChatMemory();
-                if (Math.max(memoryData.lastProcessedMessageId, getStateLedgerCursor(memoryData).endMessageId) >= idx) {
-                    rollbackMemoryFromMessageIndex(memoryData, idx, { skipNormalize: true });
+                const hadProcessed = Math.max(memoryData.lastProcessedMessageId, getStateLedgerCursor(memoryData).endMessageId) >= idx;
+                const rolledBack = rollbackMemoryFromMessageIndex(memoryData, idx, { skipNormalize: true });
+                if (hadProcessed || rolledBack) {
                     memoryData.lastSummaryError = null;
                     syncHiddenMessagesState();
                     await saveMemoryQuietly();
@@ -5927,8 +6320,9 @@ function registerMemoryEvents(ctx = getSTContext()) {
                 refreshChatFingerprint(chat);
                 const memoryData = getChatMemory();
                 const startFloor = idx > 0 && chat[idx - 1]?.is_user ? idx - 1 : idx;
-                if (Math.max(memoryData.lastProcessedMessageId, getStateLedgerCursor(memoryData).endMessageId) >= startFloor) {
-                    rollbackMemoryFromMessageIndex(memoryData, startFloor, { skipNormalize: true });
+                const hadProcessed = Math.max(memoryData.lastProcessedMessageId, getStateLedgerCursor(memoryData).endMessageId) >= startFloor;
+                const rolledBack = rollbackMemoryFromMessageIndex(memoryData, startFloor, { skipNormalize: true });
+                if (hadProcessed || rolledBack) {
                     memoryData.lastSummaryError = null;
                     syncHiddenMessagesState();
                     await saveMemoryQuietly();
@@ -5975,6 +6369,6 @@ function registerMemoryEvents(ctx = getSTContext()) {
 
         registerMemoryEvents(ctx);
         updateFloatingWidgetUI();
-        console.log("[溯微] v1.20.0 (状态来源追踪·物品分类·界面优化) 加载完毕！");
+        console.log("[溯微] v1.21.0 (长期事实记忆·一键层级梳理) 加载完毕！");
     } catch (err) { console.error("[溯微] 初始化异常:", err); }
 })();

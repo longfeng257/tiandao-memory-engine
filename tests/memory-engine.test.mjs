@@ -23,6 +23,7 @@ import {
     calculateRoundForMessageIndex,
     estimatePromptTokens,
     checkAndCascadeMerge,
+    getHierarchyMergeStatus,
     backfillExistingChatHistory,
     resolveStateLedgerAfterEntry,
     isActiveChatContext,
@@ -519,6 +520,251 @@ test("rollback invalidates far history that may contain removed rounds", () => {
     assert.deepEqual(data.pendingFarHistory.map(item => item.roundRange), ["1-2"]);
     assert.equal(data.farHistory.text, "");
     assert.equal(data.fadedHistory.count, 0);
+});
+
+function memoryWithMergeSources(level, ranges, archivedRounds = 0) {
+    const data = memoryWithRounds(archivedRounds);
+    data.levels[0] = [];
+    data.levels[level] = ranges.map((roundRange, index) => ({
+        id: `source-L${level}-${index}`, level, roundRange,
+        text: `景和三年春，阶段${roundRange}的事实。`,
+    }));
+    return data;
+}
+
+for (const [sourceLevel, keepRecent] of [[0, 6], [1, 4], [2, 3]]) {
+    for (const chunkSize of [2, 5]) {
+        test(`getHierarchyMergeStatus L${sourceLevel} threshold retains ${keepRecent} sources with chunks of ${chunkSize}`, () => {
+            for (const excess of [-1, 0, 1]) {
+                const count = keepRecent + chunkSize + excess;
+                const data = memoryWithMergeSources(sourceLevel,
+                    Array.from({ length: count }, (_, index) => String(index + 1)));
+                assert.deepEqual(getHierarchyMergeStatus({ ...SETTINGS, mergeChunkSize: chunkSize }, data), {
+                    eligible: excess >= 0, blocked: false,
+                    level: excess >= 0 ? sourceLevel + 1 : null,
+                    roundRange: excess >= 0 ? `1-${chunkSize}` : null,
+                }, `${count} L${sourceLevel} sources`);
+            }
+        });
+    }
+}
+
+for (const [label, mergeChunkSize, threshold, range] of [
+    ["omitted default", undefined, 11, "1-5"],
+    ["blank default", "", 11, "1-5"],
+    ["invalid default", "invalid", 11, "1-5"],
+    ["minimum clamp", 1, 8, "1-2"],
+    ["maximum clamp", 99, 26, "1-20"],
+    ["numeric string", "3", 9, "1-3"],
+]) {
+    test(`getHierarchyMergeStatus respects the ${label} chunk setting`, () => {
+        const settings = { ...SETTINGS, mergeChunkSize };
+        if (mergeChunkSize === undefined) delete settings.mergeChunkSize;
+        assert.deepEqual(getHierarchyMergeStatus(settings, memoryWithRounds(threshold - 1)), {
+            eligible: false, blocked: false, level: null, roundRange: null,
+        });
+        assert.deepEqual(getHierarchyMergeStatus(settings, memoryWithRounds(threshold)), {
+            eligible: true, blocked: false, level: 1, roundRange: range,
+        });
+    });
+}
+
+for (const [level, count] of [[1, 6], [2, 5]]) {
+    test(`getHierarchyMergeStatus finds independent L${level} backlog with L0 below threshold`, () => {
+        const data = memoryWithMergeSources(level,
+            Array.from({ length: count }, (_, index) => `${index * 2 + 1}-${index * 2 + 2}`), count * 2 + 1);
+        data.levels[0] = data.archivePool.slice(-1);
+        assert.deepEqual(getHierarchyMergeStatus(SETTINGS, data), {
+            eligible: true, blocked: false, level: level + 1, roundRange: "1-4",
+        });
+    });
+}
+
+const hierarchyStatusCases = [
+    {
+        name: "has no candidate for empty memory",
+        setup: () => createEmptyMemoryData(),
+        expected: { eligible: false, blocked: false, level: null, roundRange: null },
+        result: "complete", calls: 0,
+    },
+    {
+        name: "does not reactivate historical L0 when the active window is empty",
+        setup: () => {
+            const data = memoryWithRounds(20);
+            data.levels[0] = [];
+            return data;
+        },
+        expected: { eligible: false, blocked: false, level: null, roundRange: null },
+        result: "complete", calls: 0,
+    },
+    {
+        name: "does not skip a broken L0 prefix for a later continuous batch",
+        setup: () => memoryWithMergeSources(0, ["1", "3", "4", "5", "6", "7", "8", "9"]),
+        expected: { eligible: false, blocked: true, level: 1, roundRange: null },
+        result: "blocked", calls: 0,
+    },
+    {
+        name: "rejects overlapping L0 ranges",
+        setup: () => memoryWithMergeSources(0, ["1-2", "2-3", "4", "5", "6", "7", "8", "9"]),
+        expected: { eligible: false, blocked: true, level: 1, roundRange: null },
+        result: "blocked", calls: 0,
+    },
+    ...[1, 2].map(level => ({
+        name: `blocks L${level} backlog when archived L0 facts have a hole`,
+        setup: () => {
+            const data = memoryWithMergeSources(level,
+                Array.from({ length: level === 1 ? 6 : 5 }, (_, index) => String(index + 1)), 6);
+            if (level === 1) data.archivePool.splice(1, 1);
+            else data.archivePool[1].text = "  \n  ";
+            return data;
+        },
+        expected: { eligible: false, blocked: true, level: level + 1, roundRange: "1-2" },
+        result: "blocked", calls: 0,
+    })),
+    {
+        name: "reports both flags and selects ready L1 despite blocked L0",
+        setup: () => {
+            const data = memoryWithMergeSources(1, ["1", "2", "3", "4", "5", "6"], 9);
+            data.levels[0] = data.archivePool.filter(item => item.roundRange !== "2");
+            return data;
+        },
+        expected: { eligible: true, blocked: true, level: 2, roundRange: "1-2" },
+        result: "blocked", calls: 1,
+    },
+    {
+        name: "reports a blocked higher level even when L0 is ready",
+        setup: () => {
+            const data = memoryWithMergeSources(1, ["1", "3", "4", "5", "6", "7"], 15);
+            data.levels[0] = data.archivePool.slice(7);
+            return data;
+        },
+        expected: { eligible: true, blocked: true, level: 1, roundRange: "8-9" },
+        result: "blocked", calls: 1,
+    },
+    {
+        name: "prefers ready L0 when higher levels are also ready",
+        setup: () => {
+            const data = memoryWithMergeSources(1, ["9", "10", "11", "12", "13", "14"], 14);
+            data.levels[0] = data.archivePool.slice(0, 8);
+            return data;
+        },
+        expected: { eligible: true, blocked: false, level: 1, roundRange: "1-2" },
+        result: "complete", calls: 2,
+    },
+    {
+        name: "sorts imported higher-level sources before choosing the oldest batch",
+        setup: () => memoryWithMergeSources(2, ["5", "3", "1", "4", "2"], 5),
+        expected: { eligible: true, blocked: false, level: 3, roundRange: "1-2" },
+        result: "complete", calls: 1,
+    },
+    {
+        name: "finds independent far-history backlog and sorts pending ranges",
+        setup: () => {
+            const data = createEmptyMemoryData();
+            data.pendingFarHistory = ["3-4", "1-2"].map(roundRange => ({ level: 3, roundRange, text: "守卫守住城门。" }));
+            return data;
+        },
+        expected: { eligible: true, blocked: false, level: 4, roundRange: "1-4" },
+        result: "complete", calls: 1,
+    },
+    {
+        name: "limits the first far-history batch to eight entries",
+        setup: () => {
+            const data = createEmptyMemoryData();
+            data.pendingFarHistory = Array.from({ length: 9 }, (_, index) => ({
+                level: 3, roundRange: String(index + 1), text: "守卫守住城门。",
+            }));
+            return data;
+        },
+        expected: { eligible: true, blocked: false, level: 4, roundRange: "1-8" },
+        result: "complete", calls: 2,
+    },
+    {
+        name: "allows a continuous far-history prefix but stops at a later gap",
+        setup: () => {
+            const data = createEmptyMemoryData();
+            data.pendingFarHistory = ["1", "3"].map(roundRange => ({ level: 3, roundRange, text: "守卫守住城门。" }));
+            return data;
+        },
+        expected: { eligible: true, blocked: false, level: 4, roundRange: "1" },
+        result: "blocked", calls: 1,
+    },
+    ...["baseline gap", "missing L0 coverage"].map(reason => ({
+        name: `blocks far-history merging on ${reason}`,
+        setup: () => {
+            const data = memoryWithRounds(6);
+            data.levels[0] = [];
+            data.farHistory = { text: "旅人抵达旧城。", earliestRound: 1, latestRound: 2, updatedAt: 1 };
+            data.pendingFarHistory = [{ level: 3, roundRange: reason === "baseline gap" ? "5-6" : "3-4", text: "守卫守住城门。" }];
+            if (reason === "missing L0 coverage") data.archivePool[1].text = "";
+            return data;
+        },
+        expected: { eligible: false, blocked: true, level: 4, roundRange: reason === "baseline gap" ? "5-6" : "3-4" },
+        result: "blocked", calls: 0,
+    })),
+    {
+        name: "detects far-history backlog created by normalizing overflowing L3",
+        setup: () => memoryWithMergeSources(3,
+            Array.from({ length: 17 }, (_, index) => String(index + 1)), 17),
+        expected: { eligible: true, blocked: false, level: 4, roundRange: "5" },
+        result: "complete", calls: 1,
+    },
+];
+
+for (const { name, setup, expected, result, calls } of hierarchyStatusCases) {
+    test(`getHierarchyMergeStatus ${name} and agrees with cascade selection`, async t => {
+        const data = setup();
+        const before = structuredClone(data);
+        const requests = mockMemoryCompletion(t, () => completionResponse("景和三年春，守卫守住城门。"));
+        const status = getHierarchyMergeStatus(SETTINGS, data);
+        assert.deepEqual(status, expected);
+        assert.deepEqual(data, before, "status inspection must not normalize or consume the source");
+        assert.equal(requests.length, 0, "status inspection must not call the model");
+
+        const progress = [];
+        const merged = await checkAndCascadeMerge(SETTINGS, data, { onProgress: item => progress.push(item) });
+        assert.equal(merged.status, result);
+        assert.equal(requests.length, calls);
+        assert.equal(progress.length, calls);
+        if (status.eligible) {
+            assert.equal(progress[0].level, status.level);
+            assert.equal(progress[0].roundRange, status.roundRange);
+            assert.equal(requests[0].kind, status.level === 4 ? "far" : "merge");
+        } else {
+            assert.deepEqual(data.levels, normalizeMemoryData(structuredClone(before)).levels,
+                "blocked candidates must retain their source entries");
+        }
+    });
+}
+
+test("getHierarchyMergeStatus is read-only even for frozen imports requiring nested repairs and L3 overflow", t => {
+    const data = memoryWithMergeSources(3, Array.from({ length: 17 }, (_, index) => String(index + 1)), 17);
+    data.levels[0] = data.archivePool.slice(-7).reverse();
+    data.archivePool.reverse();
+    data.stateLedger.todosAndPromises = ["明日在城门会合"];
+    data.lastProcessedRound = 999;
+    data.lastMergeError = { level: 1, roundRange: "1-2", message: "stale", at: 1, sourceSignature: "stale" };
+    data.importMetadata = { keep: ["original"] };
+    const before = structuredClone(data);
+    const originalEntry = data.levels[0][0];
+    const freeze = value => {
+        if (!value || typeof value !== "object" || Object.isFrozen(value)) return;
+        Object.freeze(value);
+        for (const child of Object.values(value)) freeze(child);
+    };
+    freeze(data);
+    const settings = Object.freeze({ ...SETTINGS, mergeChunkSize: "" });
+    const requests = mockMemoryCompletion(t, () => { throw new Error("unexpected model request"); });
+
+    for (let attempt = 0; attempt < 2; attempt++) {
+        assert.deepEqual(getHierarchyMergeStatus(settings, data), {
+            eligible: true, blocked: false, level: 4, roundRange: "5",
+        });
+    }
+    assert.deepEqual(data, before);
+    assert.strictEqual(data.levels[0][0], originalEntry);
+    assert.strictEqual(data.archivePool.find(item => item.id === originalEntry.id), originalEntry);
+    assert.equal(requests.length, 0);
 });
 
 test("automatic archive keeps L0 on merge failure, defers later merges and explicitly retries without duplicates", async t => {

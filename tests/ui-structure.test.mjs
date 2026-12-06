@@ -41,6 +41,8 @@ test("story browsing controls are grouped separately from batch operations", () 
     const debugStart = indexSource.indexOf('id="tiandao_tab_debug_content"', storyStart);
     const story = indexSource.slice(storyStart, debugStart);
     assert.ok(story.indexOf("tiandao-story-filter-bar") < story.indexOf("tiandao-story-operations"));
+    assert.match(story, /id="tiandao_story_organize_btn"[^>]*>\s*<i[^>]*><\/i> 梳理记忆\s*<\/button>/);
+    assert.ok(story.indexOf('id="tiandao_story_organize_btn"') < story.indexOf('id="tiandao_story_scope"'));
     assert.match(story, /<details class="tiandao-story-operations">[\s\S]*?id="tiandao_story_range_from"[\s\S]*?id="tiandao_story_range_mode"[\s\S]*?id="tiandao_story_range_btn"[\s\S]*?id="tiandao_story_rebuild_all_btn"/);
     assert.match(styleSource, /\.tiandao-story-filter-controls\s*\{/);
     assert.match(styleSource, /\.tiandao-story-operations\s*\{/);

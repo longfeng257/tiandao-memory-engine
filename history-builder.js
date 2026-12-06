@@ -1,3 +1,4 @@
+import { getActiveFacts } from './long-term-memory.js';
 import { buildStateUpdateInstruction, stripStateUpdateMessage } from "./state-protocol.js";
 import { sanitizeSummaryFlourish, buildInjectedMemoryPrompt, buildRoundMessageIndex, computeHiddenMessageCutoff, estimatePromptTokens, numOr, parseRoundRange, getL0CoverageRanges, hasSummaryFacts, isRoundRangeCovered, resolveStateLedgerAfterEntry, getStateLedgerAtMessage, resolveStateUpdateMode } from "./memory-engine.js";
 
@@ -198,6 +199,19 @@ export function buildChatHistoryReplacement(memory, fullChat, coreChat, settings
     // 已在近期原文窗口里的片段不再重复注入；只保留被记忆替换掉的旧原文片段。
     const rawDetails = retrievedRaw.filter(item => Number.isInteger(item.messageId) && item.messageId >= 0 && item.messageId < rawStart);
     const events = raw.map((item, sequence) => ({ position: Number.isInteger(item.sourceIndex) ? item.sourceIndex : item.order + 0.01, sequence, message: item.message }));
+    // Facts have their own retrieval channel and do not depend on historical coverage.
+    const activeFacts = new Map((settings.longTermMemory ? getActiveFacts(memory, { generationEnd }) : []).map(fact => [fact.id, fact]));
+    const facts = [...new Map((settings.longTermMemory ? options.facts || [] : [])
+        .filter(fact => fact?.visibility === 'public' && String(fact.text || '').trim()
+            && activeFacts.get(fact.id)?.revisionId === fact.revisionId && activeFacts.get(fact.id)?.signature === fact.signature
+            && activeFacts.get(fact.id)?.text === fact.text
+            && (!Number.isInteger(fact.source?.endMessageId) || fact.source.endMessageId <= generationEnd))
+        .map(fact => [fact.id || fact.revisionId || fact.text, fact])).values()];
+    if (facts.length) {
+        const text = '【长期事实】\n以下是已确认的历史事实；后续正文中的明确变化优先。\n'
+            + facts.map(fact => '• ' + (fact.storyTime ? '[' + fact.storyTime + '] ' : '') + fact.text).join('\n');
+        events.push({ position: -2, sequence: -2, message: narrator(text, 'facts', null) });
+    }
     if (selected.length) {
         const levels = { 0: [], 1: [], 2: [], 3: [] };
         let farHistory;

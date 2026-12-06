@@ -1,7 +1,8 @@
-<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>溯微 · 本地测试页</title><link rel="stylesheet" href="/style.css"><style>body{font:16px system-ui;background:#e8ece9;padding:30px;color:#2a332f}main{max-width:650px}button{cursor:pointer;padding:8px;margin:5px}#fixture_log{white-space:pre-wrap;overflow-wrap:anywhere}#fixture_controls{display:flex;flex-wrap:wrap}</style><body><main><h1>溯微本地交互测试</h1><p>全部为虚构测试数据，无 API 密钥；不接触实际酒馆或用户存档。</p><div id="fixture_controls"><button id="refresh">刷新本地注入</button><button id="continue">续写预览</button><button id="swipe">重 Roll 预览</button><button id="switch">切换测试聊天</button><button id="edit">模拟原文变化</button><button id="fail">切换保存失败</button><button id="mobile">窄屏预览提示</button></div><pre id="fixture_log"></pre><div id="chat"></div></main>
+<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>溯微 · 本地测试页</title><link rel="stylesheet" href="/style.css"><style>body{font:16px system-ui;background:#e8ece9;padding:30px;color:#2a332f}main{max-width:650px}button{cursor:pointer;padding:8px;margin:5px}#fixture_log{white-space:pre-wrap;overflow-wrap:anywhere}#fixture_controls{display:flex;flex-wrap:wrap}</style><body><main><h1>溯微本地交互测试</h1><p>全部为虚构测试数据，无 API 密钥；不接触实际酒馆或用户存档。</p><div id="fixture_controls"><button id="refresh">刷新本地注入</button><button id="continue">续写预览</button><button id="swipe">重 Roll 预览</button><button id="switch">切换测试聊天</button><button id="edit">模拟原文变化</button><button id="fail">切换保存失败</button><button id="backlog">加载 80 条 L0（模拟接口）</button><button id="mobile">窄屏预览提示</button></div><pre id="fixture_log"></pre><div id="chat"></div></main>
 <script type="module">
 import { createEmptyMemoryData, DEFAULT_SETTINGS } from "/memory-engine.js";
-let current = 0, failSave = false;
+import { applyFactChanges } from "/long-term-memory.js";
+let current = 0, failSave = false, mockMergeCalls = 0;
 const nativeConsoleError = console.error.bind(console);
 console.error = (...values) => {
  const output = document.getElementById("fixture_errors") || document.body.appendChild(Object.assign(document.createElement("pre"), {id:"fixture_errors"}));
@@ -22,19 +23,25 @@ const makeContext = id => {
  memory.levels[1]=[{id:"L1_phase",level:1,roundRange:"1-8",text:"旅人抵达城门，与守卫结识并交换信息。"}];
  memory.archivePool[0].pinned=true;
  memory.lastProcessedRound=14;memory.lastProcessedMessageId=27;
+ applyFactChanges(memory,[{op:"add",text:"铜钥匙由林舟的祖父铸造，钥匙柄刻着北岸渡口的旧纹章。",subjects:["林舟","旅人"],storyTime:"旅人抵达前"}],{kind:"history",roundRange:"1",startMessageId:0,endMessageId:1,signature:"fixture-key-"+id});
  memory.stateLedger={time:"次日清晨",characters:{旅人:{location:"城门",wear:"布衣",statusAndAction:"等待",inventory:["铜钥匙"],removedItemsLock:[],present:true,importance:"core",importanceReason:"玩家持续扮演的旅人",growth:[{key:"人生阶段",dimension:"lifeStage",target:"",state:"成年，已独自离乡旅行",evidence:"开场说明已成年并独自出发。",sourceRound:1},{key:"处理承诺",dimension:"values",target:"",state:"倾向先核实约定的代价，再作出承诺",evidence:"归还钥匙后，主动询问新约定的条件。",sourceRound:14}]},守卫:{canonicalName:"林舟",aliases:["守卫"],named:true,importance:"supporting",importanceReason:"持续与旅人追查失踪者并保管关键线索",location:"城门",statusAndAction:"等待旅人归还铜钥匙",present:true},路人甲:{named:false,importance:"incidental",importanceReason:"只在城门口短暂路过",location:"城门",present:true}},todosAndPromises:[{id:"promise",text:"把铜钥匙还给守卫",completed:false}]};
  const listeners=new Map();
- const ctx={name1:"旅人",name2:"守卫",chat,chatId:id,characterId:0,characters:[{avatar:"fixture.png"}],getRequestHeaders:()=>({"X-CSRF-Token":"local-fixture"}),chatMetadata:{tiandao_memory:memory},extensionSettings:{"tiandao-memory-engine":{...DEFAULT_SETTINGS,autoSummarizePerTurn:false,enableRetrieval:false,autoHideOldMessages:true}},eventTypes:{CHAT_CHANGED:"chat_changed",MESSAGE_EDITED:"message_edited",MESSAGE_SWIPED:"message_swiped",MESSAGE_DELETED:"message_deleted"},eventSource:{on:(name,fn)=>listeners.set(name,fn)},getCurrentChatId:()=>id,saveSettingsDebounced:()=>{},saveMetadata:async()=>{if(failSave)throw Error("测试保存失败");persisted.set(id,structuredClone(ctx.chatMetadata));log();},setExtensionPrompt:(key,text)=>{ctx.injected=text;log();}};
+ const ctx={name1:"旅人",name2:"守卫",chat,chatId:id,characterId:0,characters:[{avatar:"fixture.png"}],getRequestHeaders:()=>({"X-CSRF-Token":"local-fixture"}),chatMetadata:{tiandao_memory:memory},extensionSettings:{"tiandao-memory-engine":{...DEFAULT_SETTINGS,longTermMemory:true,autoSummarizePerTurn:false,enableRetrieval:false,autoHideOldMessages:true}},eventTypes:{CHAT_CHANGED:"chat_changed",MESSAGE_EDITED:"message_edited",MESSAGE_SWIPED:"message_swiped",MESSAGE_DELETED:"message_deleted"},eventSource:{on:(name,fn)=>listeners.set(name,fn)},getCurrentChatId:()=>id,saveSettingsDebounced:()=>{},saveMetadata:async()=>{if(failSave)throw Error("测试保存失败");persisted.set(id,structuredClone(ctx.chatMetadata));log();},setExtensionPrompt:(key,text)=>{ctx.injected=text;log();}};
  persisted.set(id,structuredClone(ctx.chatMetadata));
  ctx.emit=async (name,...args)=>listeners.get(name)?.(...args);
  return ctx;
 };
-function log(){const ctx=contexts[current];document.getElementById("fixture_log").textContent="聊天 "+ctx.chatId+" · 恢复点 "+(ctx.chatMetadata.suwei_memory_recovery_v1?.length||0)+" · 旧注入字符 "+(ctx.injected?.length||0)+" · 替换记录 "+(ctx.lastHistory?.length||0)+" · 保存失败 "+failSave;}
+function log(){const ctx=contexts[current],memory=ctx.chatMetadata.tiandao_memory;document.getElementById("fixture_log").textContent="聊天 "+ctx.chatId+" · 恢复点 "+(ctx.chatMetadata.suwei_memory_recovery_v1?.length||0)+" · 旧注入字符 "+(ctx.injected?.length||0)+" · 替换记录 "+(ctx.lastHistory?.length||0)+" · 保存失败 "+failSave+"\n活动层级 "+[0,1,2,3].map(level=>"L"+level+"="+memory.levels[level].length).join(" / ")+" · L0 归档 "+memory.archivePool.length+" · 模拟合并请求 "+mockMergeCalls;}
 const contexts=[makeContext("test-a"),makeContext("test-b")];
 // A single event bus models the host's global CHAT_CHANGED event.
 contexts[1].eventSource=contexts[0].eventSource;
 window.SillyTavern={getContext:()=>contexts[current]};
 window.fetch=async(url,options)=>{
+ if(url==="https://fixture.invalid/v1/chat/completions"){
+  mockMergeCalls++;log();
+  await new Promise(resolve=>setTimeout(resolve,80));
+  return new Response(JSON.stringify({choices:[{message:{content:"春日，旅人到达城门，守卫收下铜钥匙并答应保管。"}}]}),{headers:{"Content-Type":"application/json"}});
+ }
  if(url==="/api/chats/get"||url==="/api/chats/group/get"){
   const body=JSON.parse(options?.body||"{}");
   const id=body.file_name||body.id;
@@ -69,5 +76,16 @@ document.getElementById("swipe").onclick=()=>runPreview("swipe");
 document.getElementById("switch").onclick=async()=>{current=1-current;await contexts[0].emit("chat_changed");log();};
 document.getElementById("edit").onclick=async()=>{contexts[current].chat[0].mes+="（修改过）";await contexts[0].emit("message_edited",0);await runPreview();log();};
 document.getElementById("fail").onclick=()=>{failSave=!failSave;log();};
+document.getElementById("backlog").onclick=async()=>{
+ const ctx=contexts[current],memory=ctx.chatMetadata.tiandao_memory;
+ ctx.chat=Array.from({length:80},(_,i)=>[{is_user:true,name:"旅人",mes:"旅人询问第"+(i+1)+"条线索。"},{is_user:false,name:"守卫",mes:"守卫确认第"+(i+1)+"条线索。"}]).flat();
+ memory.archivePool=Array.from({length:80},(_,i)=>({id:"fixture-backlog-"+i,level:0,roundRange:String(i+1),startMessageId:i*2,endMessageId:i*2+1,text:"春日，守卫与旅人确认第"+(i+1)+"条线索。",keywords:[]}));
+ memory.levels={0:memory.archivePool.slice(),1:[],2:[],3:[]};
+ memory.lastProcessedRound=80;memory.lastProcessedMessageId=159;
+ memory.lastSummaryError=null;memory.lastMergeError=null;
+ Object.assign(ctx.extensionSettings["tiandao-memory-engine"],{apiUrl:"https://fixture.invalid/v1",apiKey:"local-mock",model:"fixture",mergeChunkSize:2,l0RoundsPerSummary:1,summaryRetryCount:0});
+ mockMergeCalls=0;persisted.set(ctx.chatId,structuredClone(ctx.chatMetadata));
+ await contexts[0].emit("chat_changed");log();
+};
 document.getElementById("mobile").onclick=()=>{document.getElementById("fixture_log").textContent+="\n请调整浏览器视口检查窄屏布局。";};
 </script></body></html>

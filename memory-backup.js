@@ -1,4 +1,5 @@
 import { normalizeMemoryData } from "./memory-engine.js";
+import { normalizeLongTermFacts, normalizeFactVectors } from "./long-term-memory.js";
 import { normalizeCharacterMemory } from "./character-memory.js";
 
 export const MAX_IMPORT_FILE_BYTES = 20 * 1024 * 1024;
@@ -189,6 +190,8 @@ function validateMemory(memory) {
         });
     }
 
+    if (owns(memory, 'longTermFacts')) normalizeLongTermFacts(memory.longTermFacts);
+    if (owns(memory, 'factVectors')) normalizeFactVectors(memory.factVectors);
     const sync = memory.stateSync;
     if (sync === null || sync === undefined) return;
     requireValid(isRecord(sync) && sync.version === 1 && isRecord(sync.base), "stateSync");

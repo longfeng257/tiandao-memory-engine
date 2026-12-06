@@ -72,7 +72,7 @@ export function extractBigramsAndTokens(text) {
     return set;
 }
 
-function cosineSimilarity(vecA, vecB) {
+export function cosineSimilarity(vecA, vecB) {
     if (!Array.isArray(vecA) || !Array.isArray(vecB) || vecA.length !== vecB.length) return 0;
     let dot = 0, normA = 0, normB = 0;
     for (let i = 0; i < vecA.length; i++) {
@@ -139,7 +139,8 @@ export async function getEmbeddingVector(
     }
 }
 
-async function getQueryEmbedding(settings, queryText, allowNetwork = true) {
+export async function getQueryEmbedding(settings, queryText, allowNetwork = true, signal = null) {
+    throwIfAborted(signal);
     if (!settings.useEmbeddingApi || !settings.embeddingApiUrl || !settings.embeddingApiKey) return null;
     // Config/credentials scope the cache; result selection is recomputed against live memory.
     const key = JSON.stringify([embeddingServiceKey(settings), queryText.slice(0, 1000)]);
@@ -266,9 +267,11 @@ function recordEmbeddingFailure(settings, status = 0) {
  * 批量嵌入：一次 /embeddings 请求携带多段原文，按返回的 index 对齐。
  * 需要渠道支持 OpenAI /embeddings 批量格式（data 数组带 index）；仅支持单个文本的端点不适用。
  */
-export async function getEmbeddingVectors(settings, texts, timeoutMs = EMBEDDING_REQUEST_TIMEOUT_MS, signal = null) {
+export async function getEmbeddingVectors(settings, texts, timeoutMs = EMBEDDING_REQUEST_TIMEOUT_MS, signal = null, { maxInputChars = 1000 } = {}) {
     throwIfAborted(signal);
-    if (!rawVectorMemoryActive(settings) || !Array.isArray(texts) || texts.length === 0) return null;
+    if (!settings.useEmbeddingApi || !String(settings.embeddingApiUrl || '').trim()
+        || !String(settings.embeddingApiKey || '').trim() || !Array.isArray(texts) || texts.length === 0) return null;
+    if (!Number.isInteger(maxInputChars) || maxInputChars < 1 || maxInputChars > 10000) throw new Error('无效的向量输入长度');
     const failureKey = rawBatchFailureKey(settings);
     if (Date.now() < (embeddingFailures.get(failureKey)?.until || 0)) return null;
     try {
@@ -283,7 +286,7 @@ export async function getEmbeddingVectors(settings, texts, timeoutMs = EMBEDDING
             },
             body: JSON.stringify({
                 model: resolveEmbeddingModelName(settings),
-                input: texts.map(text => String(text ?? "").slice(0, 1000)),
+                input: texts.map(text => String(text ?? '').slice(0, maxInputChars)),
             }),
         }, timeoutMs, signal);
         if (!res.ok) {
@@ -293,8 +296,13 @@ export async function getEmbeddingVectors(settings, texts, timeoutMs = EMBEDDING
         const data = JSON.parse(await readResponseText(res, timeoutMs, signal));
         const rows = Array.isArray(data?.data) ? data.data.slice()
             .sort((a, b) => numOr(a?.index, 0) - numOr(b?.index, 0)) : [];
+        const strict = maxInputChars !== 1000;
+        const validRows = !strict || rows.every((row, index) => row?.index === index
+            && Array.isArray(row.embedding) && row.embedding.length > 0 && row.embedding.length <= 4096
+            && row.embedding.every(Number.isFinite));
         const vectors = rows.map(row => normalizeEmbeddingVector(row?.embedding));
-        if (vectors.length !== texts.length || vectors.some(vec => !vec?.length)) {
+        if (!validRows || vectors.length !== texts.length || vectors.some(vec => !vec?.length)
+            || (strict && vectors.some(vec => vec.length !== vectors[0]?.length))) {
             recordEmbeddingFailure(settings);
             return null;
         }

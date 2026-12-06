@@ -1,0 +1,438 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import vm from 'node:vm';
+import { readFileSync } from 'node:fs';
+import * as engine from '../memory-engine.js';
+import * as facts from '../long-term-memory.js';
+import * as vectors from '../fact-vectors.js';
+import * as history from '../history-builder.js';
+import * as recovery from '../recovery-store.js';
+import * as persistence from '../host-persistence.js';
+import { createSummaryTaskGate } from '../task-gate.js';
+import { createPromptTextReader } from '../host-prompt.js';
+
+const source = readFileSync(new URL('../index.js', import.meta.url), 'utf8')
+    .replace(/^import[\s\S]*?;\r?\n/gm, '').split('(async function initTiandaoMemoryExtension()')[0];
+const copy = value => structuredClone(value);
+function deferred() {
+    let resolve;
+    const promise = new Promise(yes => { resolve = yes; });
+    return { promise, resolve };
+}
+function fixture(count = 2) {
+    return { chatId: 'same', characterId: 0, characters: [{ avatar: 'one.png' }], name1: '旅人', name2: '守卫',
+        chat: Array.from({ length: count * 2 }, (_, i) => ({ is_user: i % 2 === 0, mes: i % 2 ? '铜钥匙交给旅人。' : '铜钥匙在哪？' })),
+        chatMetadata: { tiandao_memory: engine.createEmptyMemoryData() } };
+}
+function harness(count = 2) {
+    let current = fixture(count), saves = 0, failSave = false;
+    const status = [], confirmations = [], retrievals = [], embeddings = [], extractions = [];
+    const settings = { ...engine.DEFAULT_SETTINGS, enabled: true, longTermMemory: true, enableRetrieval: false,
+        autoHideOldMessages: false, vectorRawMemory: false, useEmbeddingApi: false, embeddingModel: 'mock' };
+    const nodes = new Map();
+    const scope = vm.createContext({ ...engine, ...facts, ...vectors, ...history, ...recovery, ...persistence,
+        createSummaryTaskGate, createPromptTextReader, AbortController, structuredClone, setTimeout, clearTimeout, console,
+        document: { getElementById: id => nodes.get(id) }, window: {}, SillyTavern: { getContext: () => current },
+        confirm: text => { confirmations.push(text); return true; },
+        clearDryRunPrompts() {}, preparePromptHistory: chat => chat.map(message => ({ ...message })),
+        loadHostPromptProcessor: async () => text => text,
+        saveAndVerifyChatMetadata: async (_ctx, expected) => {
+            saves++; if (failSave) return { status: 'unknown', reason: 'offline' };
+            return { status: 'confirmed' };
+        },
+        readPersistedFields: async () => ({ status: 'failed' }),
+        retrieveLongTermFacts: async (config, memory, query, options) => {
+            retrievals.push({ config, memory: copy(memory), query, options });
+            return vectors.retrieveLongTermFacts({ ...config, useEmbeddingApi: false }, memory, query, options);
+        },
+        embedLongTermFactVectors: async (config, memory, options) => {
+            embeddings.push({ config, memory, options });
+            return 0;
+        },
+        extractLongTermFacts: async (config, memory, turn, options) => {
+            extractions.push({ config, turn, options });
+            if (!options.shouldCommit()) return null;
+            return facts.applyFactChanges(memory, [{ op: 'add', text: '第' + turn.roundNumber + '轮铜钥匙事实' }], facts.buildFactSource(turn, 'history'));
+        },
+    });
+    current.saveMetadata = async () => {};
+    scope.settings = settings;
+    scope.status = status;
+    vm.runInContext(source + `
+        getSettings = () => settings;
+        updateFloatingWidgetUI = () => {};
+        renderInjectionPreview = () => {};
+        renderSummaryProgress = () => {};
+        syncHiddenMessagesState = () => {};
+        flushSettingInputs = () => {};
+        updateStatusBar = text => status.push(text);
+        globalThis.api = { getChatMemory, getPlanningMemory, overwriteMemoryData, saveChatMemory, refreshPromptInjection,
+            runFactVectorSync, scheduleFactVectorSync, extractHistoryFacts, retryPendingSummarySave, getPendingSummarySave,
+            resummarizeRoundInPlace, requestSummaryTaskStop, renderLongTermFacts, bindLongTermFactsUI,
+            changeLongTermFact, registerMemoryEvents,
+            confirm() { const ctx = getSTContext(); confirmedMemories.set(ctx.chatMetadata, clonePlainData(ctx.chatMetadata.tiandao_memory)); },
+            invalidate() { invalidateActiveSummaryWork(); },
+            busy(value) { recoveryBusy = value; },
+            pendingFacts(draft) { const ctx = getSTContext(), before = clonePlainData(currentMemoryReference());
+                retainPendingSummarySave(getStateSaveKey(ctx), currentMemoryReference(), { kind: 'facts', before, draft,
+                    signature: recoveryChatSignature(ctx.chat), endMessageId: ctx.chat.length - 1, roundNumber: 2, roundRange: '1-2' }); },
+        };`, scope);
+    return { api: scope.api, scope, settings, status, confirmations, retrievals, embeddings, extractions, nodes,
+        current: () => current, saves: () => saves, fail(value) { failSave = value; },
+        switchTo(ctx = fixture()) { current = ctx; current.saveMetadata = async () => {}; },
+        seed(text = '铜钥匙归旅人所有。', visibility = 'public') {
+            facts.applyFactChanges(current.chatMetadata.tiandao_memory, [{ op: 'add', text, visibility }],
+                { kind: 'history', roundRange: '1', startMessageId: 0, endMessageId: 1, signature: 'seed' });
+            return facts.getActiveFacts(current.chatMetadata.tiandao_memory).at(-1);
+        } };
+}
+function factListDOM(h) {
+    const listeners = new Map();
+    for (const id of ['tiandao_facts_list', 'tiandao_facts_count', 'tiandao_facts_prev', 'tiandao_facts_next']) {
+        h.nodes.set(id, { innerHTML: '', textContent: '', disabled: false,
+            addEventListener(type, listener) { listeners.set(id + ':' + type, listener); } });
+    }
+    h.api.bindLongTermFactsUI();
+    h.api.renderLongTermFacts();
+    return {
+        list: h.nodes.get('tiandao_facts_list'), count: h.nodes.get('tiandao_facts_count'),
+        next() { listeners.get('tiandao_facts_next:click')(); },
+        remove(fact) {
+            const card = { dataset: { factId: fact.id, factRevision: fact.revisionId } };
+            const button = { disabled: false, dataset: { factAction: 'delete' }, closest: () => card };
+            return listeners.get('tiandao_facts_list:click')({ target: { closest: () => button } });
+        },
+    };
+}
+
+test('delete click immediately refreshes the fact DOM before preview or animation-frame work completes', async () => {
+    const h = harness(), removed = h.seed('应立即移除的事实');
+    h.seed('继续保留的事实'); h.api.getChatMemory();
+    const dom = factListDOM(h), started = deferred(), release = deferred();
+    h.scope.refreshPromptInjection = async () => { started.resolve(); await release.promise; };
+    assert.match(dom.list.innerHTML, /应立即移除的事实/);
+    const deletion = dom.remove(removed);
+    await started.promise;
+    try {
+        assert.equal(h.current().chatMetadata.tiandao_memory.longTermFacts.revisions.at(-1).op, 'delete');
+        assert.doesNotMatch(dom.list.innerHTML, /应立即移除的事实/);
+        assert.match(dom.list.innerHTML, /继续保留的事实/);
+        assert.equal(dom.count.textContent, '1 条 · 1/1 页');
+    } finally { release.resolve(); await deletion; }
+});
+
+test('deleting the last fact on the final page immediately clamps the fact DOM to the previous page', async () => {
+    const h = harness();
+    for (let i = 0; i < 11; i++) h.seed('分页事实' + i);
+    const memory = h.api.getChatMemory(), last = facts.getActiveFacts(memory).at(-1);
+    const dom = factListDOM(h); dom.next();
+    assert.equal(dom.count.textContent, '11 条 · 2/2 页');
+    await dom.remove(last);
+    assert.equal(dom.count.textContent, '10 条 · 1/1 页');
+    assert.doesNotMatch(dom.list.innerHTML, /分页事实10/);
+    assert.match(dom.list.innerHTML, /分页事实0/);
+    assert.equal(h.nodes.get('tiandao_facts_next').disabled, true);
+});
+
+test('a failed fact delete keeps the DOM row and the original saved fact', async () => {
+    const h = harness(), fact = h.seed(); h.api.getChatMemory();
+    const dom = factListDOM(h), before = dom.list.innerHTML;
+    h.fail(true);
+    await dom.remove(fact);
+    assert.equal(dom.list.innerHTML, before);
+    assert.equal(dom.count.textContent, '1 条 · 1/1 页');
+    assert.equal(facts.getActiveFacts(h.current().chatMetadata.tiandao_memory)[0].revisionId, fact.revisionId);
+    assert.match(h.status.at(-1), /事实保存失败/);
+});
+
+const tick = () => new Promise(resolve => setTimeout(resolve, 0));
+
+test('planning and preview retain confirmed facts while a draft changes or deletes them', async () => {
+    const h = harness(), old = h.seed(); h.api.getChatMemory();
+    facts.editFact(h.current().chatMetadata.tiandao_memory, old.id, { text: '未保存的铜钥匙改动' });
+    const plan = await h.api.refreshPromptInjection();
+    assert.match(plan.text, /铜钥匙归旅人所有/);
+    assert.doesNotMatch(plan.text, /未保存/);
+    assert.equal(h.retrievals[0].options.allowEmbedding, false);
+    assert.equal(h.embeddings.length, 0);
+    facts.deleteFact(h.current().chatMetadata.tiandao_memory, old.id);
+    assert.match((await h.api.refreshPromptInjection()).text, /铜钥匙归旅人所有/);
+});
+
+test('generation independently retrieves facts with raw and old-summary retrieval disabled', async () => {
+    const h = harness(); h.seed(); h.api.getChatMemory();
+    const chat = h.current().chat.map((message, index) => ({ ...message, index }));
+    const plan = await h.api.refreshPromptInjection('', { coreChat: chat });
+    assert.ok(plan.injections.some(item => item.kind === 'facts'));
+    assert.equal(h.retrievals[0].options.allowEmbedding, true);
+    assert.equal(h.retrievals[0].options.generationEnd, 3);
+    assert.equal(plan.rawMessages, 4);
+});
+
+test('fact query is aborted by scope invalidation and a same-file owner switch drops late results', async () => {
+    const h = harness(); h.seed(); h.api.getChatMemory();
+    const gate = deferred(); let options;
+    h.scope.retrieveLongTermFacts = async (_settings, memory, _query, value) => { options = value; await gate.promise; return facts.getActiveFacts(memory); };
+    const query = h.api.refreshPromptInjection();
+    await tick();
+    h.api.invalidate(); assert.equal(options.signal.aborted, true);
+    const next = fixture(); next.characters[0].avatar = 'two.png'; h.switchTo(next);
+    gate.resolve(); assert.equal(await query, null);
+});
+
+test('overwrite retains only public cache entries matching the replacement fact revision and signature', () => {
+    const h = harness(), original = h.seed(), target = h.current().chatMetadata.tiandao_memory;
+    const cache = fact => ({ factId: fact.id, revisionId: fact.revisionId, sig: fact.signature, model: 'mock', dim: 2, embedding: [1, 0] });
+    target.factVectors = [cache(original)];
+    const draft = copy(target); facts.editFact(draft, original.id, { text: '铜钥匙现归守卫。' });
+    const edited = facts.getActiveFacts(draft)[0];
+    draft.factVectors = [cache(edited), { ...cache(edited), sig: 'wrong' }];
+    h.api.overwriteMemoryData(target, draft);
+    assert.deepEqual(copy(target.factVectors), [cache(edited)]);
+    const privateDraft = copy(target); facts.editFact(privateDraft, edited.id, { visibility: 'private' });
+    h.api.overwriteMemoryData(target, privateDraft); assert.equal(target.factVectors.length, 0);
+});
+
+test('facts pending retry saves existing generated revisions without extracting again', async () => {
+    const h = harness(); h.seed(); const memory = h.api.getChatMemory(), draft = copy(memory);
+    facts.applyFactChanges(draft, [{ op: 'add', text: '铜钥匙新发现。' }]);
+    h.api.pendingFacts(draft);
+    assert.equal(facts.getActiveFacts(h.api.getPlanningMemory(h.current(), memory)).length, 1);
+    assert.equal(h.api.getPendingSummarySave().kind, 'facts');
+    assert.equal(await h.api.retryPendingSummarySave(), true);
+    assert.equal(facts.getActiveFacts(memory).length, 2);
+    assert.equal(h.extractions.length, 0);
+});
+
+test('background embedding waits for confirmation and discards a late edit result', async () => {
+    const h = harness(); h.seed(); h.api.getChatMemory(); h.settings.useEmbeddingApi = true;
+    const gate = deferred();
+    h.scope.embedLongTermFactVectors = async (_settings, draft, options) => {
+        h.embeddings.push({ draft, options }); await gate.promise;
+        if (!options.canCommit()) return 0;
+        throw Error('late commit should not happen');
+    };
+    const work = h.api.runFactVectorSync(h.current(), h.current().chatMetadata.tiandao_memory);
+    await tick(); assert.equal(h.embeddings.length, 1);
+    const memory = h.current().chatMetadata.tiandao_memory;
+    facts.editFact(memory, facts.getActiveFacts(memory)[0].id, { text: '未保存改动' });
+    gate.resolve(); await work;
+    assert.equal(h.saves(), 0); assert.equal(memory.factVectors.length, 0);
+    h.api.scheduleFactVectorSync(h.current(), memory); await tick();
+    assert.equal(h.embeddings.length, 1);
+});
+
+test('a delayed background save readback cannot restore a fact after a newer private edit is confirmed', async () => {
+    const h = harness(), fact = h.seed('铜钥匙私密来历'), memory = h.api.getChatMemory(), ctx = h.current();
+    h.settings.useEmbeddingApi = true;
+    let persisted, reads = 0;
+    const started = deferred(), release = deferred();
+    ctx.getRequestHeaders = () => ({ 'X-CSRF-Token': 'fixture' });
+    ctx.saveMetadata = async () => { persisted = copy(ctx.chatMetadata); };
+    h.scope.saveAndVerifyChatMetadata = persistence.saveAndVerifyChatMetadata;
+    h.scope.fetch = async () => {
+        const snapshot = copy(persisted), first = ++reads === 1;
+        return { ok: true, json: async () => {
+            if (first) { started.resolve(); await release.promise; }
+            return [{ chat_metadata: snapshot }];
+        } };
+    };
+    h.scope.embedLongTermFactVectors = async (_settings, draft) => {
+        const active = facts.getActiveFacts(draft).filter(item => item.visibility === 'public');
+        if (!active.length || draft.factVectors.length) return 0;
+        draft.factVectors = [{ factId: fact.id, revisionId: fact.revisionId, sig: fact.signature,
+            model: 'mock', dim: 1, embedding: [1] }];
+        return 1;
+    };
+    const background = h.api.runFactVectorSync(ctx, memory);
+    await started.promise;
+    assert.equal(await h.api.changeLongTermFact(fact.id, fact.revisionId, { visibility: 'private' }), true);
+    assert.equal(facts.getActiveFacts(persisted.tiandao_memory)[0].visibility, 'private');
+    release.resolve(); await background; await tick();
+    assert.equal(facts.getActiveFacts(h.api.getPlanningMemory(ctx, memory))[0].visibility, 'private');
+    assert.doesNotMatch((await h.api.refreshPromptInjection()).text, /铜钥匙私密来历/);
+});
+
+for (const event of ['MESSAGE_EDITED', 'MESSAGE_SWIPED']) {
+    test(event + ' revokes independently extracted history even when summary and state cursors are unset', async () => {
+        const h = harness(1), memory = h.api.getChatMemory(), ctx = h.current();
+        h.settings.autoSummarizePerTurn = false;
+        const handlers = new Map();
+        ctx.eventTypes = { [event]: event };
+        ctx.eventSource = { on: (type, handler) => handlers.set(type, handler) };
+        h.api.registerMemoryEvents(ctx);
+        await h.api.extractHistoryFacts();
+        assert.equal(memory.lastProcessedMessageId, -1);
+        assert.equal(engine.getStateLedgerCursor(memory).endMessageId, -1);
+        assert.match((await h.api.refreshPromptInjection()).text, /铜钥匙事实/);
+        ctx.chat[1].mes = '守卫说明铜钥匙已损毁。';
+        await handlers.get(event)(1);
+        assert.equal(facts.getActiveFacts(memory).length, 0);
+        assert.equal(memory.longTermFacts.scannedSources.length, 0);
+        assert.doesNotMatch((await h.api.refreshPromptInjection()).text, /铜钥匙事实/);
+    });
+}
+
+test('background sync fills more than 24 facts after confirmed saves without raw vector mode', async () => {
+    const h = harness(); for (let i = 0; i < 29; i++) h.seed('铜钥匙事实' + i);
+    h.api.getChatMemory(); h.settings.useEmbeddingApi = true;
+    h.scope.embedLongTermFactVectors = async (_settings, draft, options) => {
+        h.embeddings.push(options.maxFacts);
+        const indexed = new Set(draft.factVectors.map(item => item.factId));
+        const batch = facts.getActiveFacts(draft).filter(fact => !indexed.has(fact.id)).slice(0, options.maxFacts);
+        if (!options.canCommit()) return 0;
+        draft.factVectors.push(...batch.map(fact => ({ factId: fact.id, revisionId: fact.revisionId, sig: fact.signature, model: 'mock', dim: 1, embedding: [1] })));
+        return batch.length;
+    };
+    await h.api.saveChatMemory();
+    for (let i = 0; i < 12 && h.current().chatMetadata.tiandao_memory.factVectors.length < 29; i++) await tick();
+    assert.equal(h.current().chatMetadata.tiandao_memory.factVectors.length, 29);
+    assert.ok(h.embeddings.every(limit => limit === 24));
+    assert.equal(h.settings.vectorRawMemory, false);
+});
+
+test('history extraction discloses batch cost, preserves stop progress and skips saved source batches', async () => {
+    const h = harness(3); h.api.getChatMemory();
+    h.scope.extractLongTermFacts = async (settings, memory, turn, options) => {
+        h.extractions.push(turn);
+        const result = facts.applyFactChanges(memory, [{ op: 'add', text: '铜钥匙批次' + turn.roundNumber }], facts.buildFactSource(turn, 'history'));
+        return result;
+    };
+    let stop = true;
+    h.scope.saveAndVerifyChatMetadata = async () => { if (stop) { stop = false; h.api.requestSummaryTaskStop(); } return { status: 'confirmed' }; };
+    await h.api.extractHistoryFacts();
+    assert.match(h.confirmations[0], /3 批.*一次总结 API.*已保存批次（含空结果）会跳过/);
+    assert.equal(h.extractions.length, 1);
+    assert.equal(facts.getActiveFacts(h.current().chatMetadata.tiandao_memory).length, 1);
+    await h.api.extractHistoryFacts();
+    assert.match(h.confirmations[1], /2 批/);
+    assert.equal(h.extractions.length, 3);
+    assert.equal(facts.getActiveFacts(h.current().chatMetadata.tiandao_memory).length, 3);
+});
+
+for (const change of ['stop', 'owner switch']) {
+    test(`fact retrieval discards late results after ${change} alone`, async () => {
+        const h = harness(); h.seed(); h.api.getChatMemory();
+        const started = deferred(), release = deferred(); let signal;
+        h.scope.retrieveLongTermFacts = async (_config, memory, _query, options) => {
+            signal = options.signal; started.resolve(); await release.promise;
+            return facts.getActiveFacts(memory);
+        };
+        const query = h.api.refreshPromptInjection();
+        await started.promise;
+        if (change === 'stop') { h.api.requestSummaryTaskStop(); assert.equal(signal.aborted, true); }
+        else { const next = fixture(); next.characters[0].avatar = 'two.png'; h.switchTo(next); }
+        release.resolve();
+        assert.equal(await query, null);
+        assert.equal(h.saves(), 0);
+    });
+
+    test(`background embedding discards populated late cache after ${change} alone`, async () => {
+        const h = harness(); h.seed(); const memory = h.api.getChatMemory(); h.settings.useEmbeddingApi = true;
+        const started = deferred(), release = deferred(); let options;
+        h.scope.embedLongTermFactVectors = async (_settings, draft, value) => {
+            options = value; started.resolve(); await release.promise;
+            const fact = facts.getActiveFacts(draft)[0];
+            // Model an API response that arrives despite cancellation; the UI must guard its own commit.
+            draft.factVectors = [{ factId: fact.id, revisionId: fact.revisionId, sig: fact.signature, model: 'mock', dim: 1, embedding: [1] }];
+            return 1;
+        };
+        const work = h.api.runFactVectorSync(h.current(), memory);
+        await started.promise;
+        if (change === 'stop') { h.api.requestSummaryTaskStop(); assert.equal(options.signal.aborted, true); }
+        else { const next = fixture(); next.characters[0].avatar = 'two.png'; h.switchTo(next); }
+        assert.equal(options.canCommit(), false);
+        release.resolve(); await work;
+        assert.equal(memory.factVectors.length, 0);
+        assert.equal(h.current().chatMetadata.tiandao_memory.factVectors.length, 0);
+        assert.equal(h.saves(), 0);
+    });
+
+    test(`history extraction drops generated facts after ${change} during the request`, async () => {
+        const h = harness(1), memory = h.api.getChatMemory();
+        const started = deferred(), release = deferred(); let options;
+        h.scope.extractLongTermFacts = async (_config, draft, turn, value) => {
+            options = value; started.resolve(); await release.promise;
+            return facts.applyFactChanges(draft, [{ op: 'add', text: '晚到铜钥匙事实' }], facts.buildFactSource(turn, 'history'));
+        };
+        const work = h.api.extractHistoryFacts();
+        await started.promise;
+        if (change === 'stop') { h.api.requestSummaryTaskStop(); assert.equal(options.signal.aborted, true); }
+        else { const next = fixture(); next.characters[0].avatar = 'two.png'; h.switchTo(next); }
+        release.resolve(); await work;
+        assert.equal(facts.getActiveFacts(memory).length, 0);
+        assert.equal(h.saves(), 0);
+        assert.equal(h.api.getPendingSummarySave(), null);
+    });
+}
+
+test('pending fact additions never reach generation or embedding before save confirmation', async () => {
+    const h = harness(); h.seed(); const memory = h.api.getChatMemory(), draft = copy(memory);
+    facts.applyFactChanges(draft, [{ op: 'add', text: '未确认铜钥匙事实' }]);
+    h.api.pendingFacts(draft); h.settings.useEmbeddingApi = true;
+    const plan = await h.api.refreshPromptInjection('', { coreChat: h.current().chat.map((message, index) => ({ ...message, index })) });
+    assert.doesNotMatch(plan.text, /未确认铜钥匙事实/);
+    assert.equal(facts.getActiveFacts(h.retrievals[0].memory).length, 1);
+    await h.api.runFactVectorSync(h.current(), memory);
+    assert.equal(h.embeddings.length, 0);
+    assert.equal(h.saves(), 0);
+});
+
+test('history extraction resumes after empty results without repeating paid requests', async () => {
+    const h = harness(2), memory = h.api.getChatMemory();
+    h.scope.extractLongTermFacts = async (_config, draft, turn) => {
+        h.extractions.push(turn);
+        return facts.applyFactChanges(draft, [], facts.buildFactSource(turn, 'history'));
+    };
+    let stop = true;
+    h.scope.saveAndVerifyChatMetadata = async () => {
+        if (stop) { stop = false; h.api.requestSummaryTaskStop(); }
+        return { status: 'confirmed' };
+    };
+    await h.api.extractHistoryFacts();
+    assert.equal(h.extractions.length, 1);
+    assert.equal(memory.longTermFacts.revisions.length, 0);
+    assert.equal(memory.longTermFacts.scannedSources.length, 1);
+    await h.api.extractHistoryFacts();
+    assert.equal(h.extractions.length, 2);
+    assert.match(h.confirmations[1], /共 1 批/);
+    assert.equal(memory.longTermFacts.scannedSources.length, 2);
+    await h.api.extractHistoryFacts();
+    assert.equal(h.extractions.length, 2);
+    assert.equal(h.confirmations.length, 2);
+    assert.equal(h.status.at(-1), '暂无需要提取的旧历史');
+});
+
+test('history extraction still skips revision sources from stores without scannedSources', async () => {
+    const h = harness(1), memory = h.api.getChatMemory();
+    const turn = { roundNumber: 1, startMessageId: 0, endMessageId: 1,
+        sourceFingerprint: recovery.recoveryChatSignature(h.current().chat) };
+    facts.applyFactChanges(memory, [{ op: 'add', text: '旧来源铜钥匙事实' }], facts.buildFactSource(turn, 'history'));
+    delete memory.longTermFacts.scannedSources;
+    h.api.confirm();
+    await h.api.extractHistoryFacts();
+    assert.equal(h.extractions.length, 0);
+    assert.equal(h.confirmations.length, 0);
+});
+
+test('history extraction save failure retains fact draft and recovery for API-free retry', async () => {
+    const h = harness(1); const memory = h.api.getChatMemory(); h.fail(true);
+    await h.api.extractHistoryFacts();
+    assert.equal(facts.getActiveFacts(memory).length, 0);
+    assert.equal(h.extractions.length, 1);
+    assert.equal(h.api.getPendingSummarySave().kind, 'facts');
+    assert.equal(memory.longTermFacts.scannedSources.length, 0);
+    assert.equal(await h.api.retryPendingSummarySave(), false);
+    assert.equal(h.extractions.length, 1);
+    assert.equal(facts.getActiveFacts(memory).length, 0);
+    h.fail(false); assert.equal(await h.api.retryPendingSummarySave(), true);
+    assert.equal(facts.getActiveFacts(memory).length, 1);
+    assert.equal(memory.longTermFacts.scannedSources.length, 1);
+    assert.equal(h.extractions.length, 1);
+    assert.ok(h.current().chatMetadata.suwei_memory_recovery_v1.length);
+    const saved = h.saves();
+    assert.equal(await h.api.retryPendingSummarySave(), true);
+    await h.api.extractHistoryFacts();
+    assert.equal(h.extractions.length, 1);
+    assert.equal(h.saves(), saved);
+});
