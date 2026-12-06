@@ -163,6 +163,15 @@ function validateMemory(memory) {
         }
     }
     if (owns(memory, "lastSummaryError")) validateError(memory.lastSummaryError, "roundNumber", "lastSummaryError");
+    if (memory.lastMergeError !== null && memory.lastMergeError !== undefined) {
+        const error = memory.lastMergeError;
+        requireValid(isRecord(error), "lastMergeError");
+        requireValid(isInt(error.level, 1) && error.level <= 4, "lastMergeError.level");
+        requireValid(isRoundRange(error.roundRange) && Number(error.roundRange.trim().split(/\s*-/)[0]) >= 1, "lastMergeError.roundRange");
+        requireValid(isNonemptyText(error.sourceSignature), "lastMergeError.sourceSignature");
+        optional(error, "message", isText, "lastMergeError");
+        optional(error, "at", isInt, "lastMergeError");
+    }
 
     if (owns(memory, "rawVectors")) {
         const vectors = memory.rawVectors;

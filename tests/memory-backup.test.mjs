@@ -39,6 +39,7 @@ function makeHarness({ readsThrow = false, readbackUnavailable = false } = {}) {
     let decide = () => true;
     let persist = () => true;
     let refresh = () => {};
+    let recoveryCreates = 0;
     const persisted = new Map();
     const startIn = value => {
         ctx = value;
@@ -59,6 +60,7 @@ function makeHarness({ readsThrow = false, readbackUnavailable = false } = {}) {
     }
     const scope = vm.createContext({
         ...engine, ...recovery, ...backup, ...hostPersistence, ...history, ...visibility, ...bridge, createSummaryTaskGate, Blob, AbortController,
+        createRecoveryPoint: (...args) => { recoveryCreates++; return recovery.createRecoveryPoint(...args); },
         window: {}, SillyTavern: { getContext: () => ctx },
         document: {
             getElementById: id => nodes.get(id) || null,
@@ -92,12 +94,17 @@ function makeHarness({ readsThrow = false, readbackUnavailable = false } = {}) {
             checkpointBeforeChange, clearCurrentChatMemory, deleteLedgerItem, updateTodoCompletion, updateMemoryPin,
             exportMemoryJson, exportSelectedRecovery, importMemoryJsonFile, restoreSelectedRecovery,
             saveStoryEntry: window.tiandaoSaveStoryEntry, memoryOperationBusy, requestSummaryTaskStop,
+            retryPendingSummarySave, getPendingSummarySave, runRawVectorSync,
+            testRawEmbedding: embed => { embedArchivedRawVectors = embed; },
+            setEditing: (key, id) => { storyEditingKey = key; storyEditingId = id; },
+            getEditing: () => ({ key: storyEditingKey, id: storyEditingId }),
             whenIdle: () => summaryQueue,
             testHierarchyBuild: build => { rebuildHierarchyLevelsFromL0 = build; },
         };
     `, scope);
     return {
         api: scope.api, saves, readbacks, confirmations, statuses, readers, nodes, downloads,
+        recoveryCreates: () => recoveryCreates,
         context: () => ctx, alternateChat: makeContext, switchTo: startIn,
         setConfirm: callback => { decide = callback; }, setPersist: callback => { persist = callback; },
         setPreview: callback => { refresh = callback; },
@@ -145,6 +152,33 @@ test("legacy bare memory keeps omitted defaults and remains source-unverified", 
     assert.deepEqual(parsed.memory.stateLedger.todosAndPromises.map(todo => todo.text), ["归还钥匙", "守夜"]);
 });
 
+test("a merge failure diagnostic survives reload, JSON backup and a recovery point", async t => {
+    const memory = makeMemory();
+    const chat = Array.from({ length: 16 }, (_, index) => ({ is_user: index % 2 === 0, mes: "虚构剧情" + index }));
+    const entries = Array.from({ length: 8 }, (_, index) => ({
+        id: "round-" + index, level: 0, roundRange: String(index + 1),
+        startMessageId: index * 2, endMessageId: index * 2 + 1, text: "十月十四日，甲核对第" + (index + 1) + "批货物。",
+    }));
+    memory.levels[0] = entries;
+    memory.archivePool = [...entries];
+    engine.normalizeMemoryData(memory);
+    t.mock.method(globalThis, "fetch", async () => { throw Error("fixture merge unavailable"); });
+    const result = await engine.checkAndCascadeMerge({ ...engine.DEFAULT_SETTINGS, apiUrl: "https://example.invalid/v1",
+        apiKey: "test", model: "test", mergeChunkSize: 2 }, memory, { recoverMergeErrors: true });
+    assert.equal(result.status, "failed");
+    assert.equal(memory.lastMergeError.level, 1);
+    const error = structuredClone(memory.lastMergeError);
+    assert.deepEqual(engine.normalizeMemoryData(JSON.parse(JSON.stringify(memory))).lastMergeError, error);
+    const signature = recovery.recoveryChatSignature(chat);
+    const parsed = backup.parseMemoryBackup(JSON.stringify(backup.createMemoryBackup(memory, signature, 100)), signature);
+    assert.deepEqual(parsed.memory.lastMergeError, error);
+    const point = recovery.createRecoveryPoint(memory, chat, "合并失败前后恢复", 100);
+    assert.deepEqual(recovery.restoreRecoveryPoint(point, chat).lastMergeError, error);
+    parsed.memory.levels[0][0].text = "十月十五日，甲更正了货物清单。";
+    engine.reconcileMergeError(parsed.memory);
+    assert.equal(parsed.memory.lastMergeError, null);
+});
+
 test("malformed envelope, memory levels, ledger, archive and state changes are rejected", () => {
     const signature = recovery.recoveryChatSignature(makeChat());
     const valid = backup.createMemoryBackup(makeMemory(), signature, 100);
@@ -168,6 +202,9 @@ test("malformed envelope, memory levels, ledger, archive and state changes are r
         [{ ...makeMemory(), archivePool: [{ ...makeEntry(), embedding: ["1"] }] }, /embedding/],
         [{ ...makeMemory(), archivePool: [{ ...makeEntry(), postStateDelta: { t: "o", v: [] } }] }, /postStateDelta/],
         [{ ...makeMemory(), stateSync: { version: 1, base: { round: 0, endMessageId: -1, ledger: {} }, entries: [null] } }, /stateSync\.entries/],
+        [{ ...makeMemory(), lastMergeError: { level: 5, roundRange: "1-2", sourceSignature: "fixture" } }, /lastMergeError/],
+        [{ ...makeMemory(), lastMergeError: { level: 1, roundRange: "2-1", sourceSignature: "fixture" } }, /lastMergeError/],
+        [{ ...makeMemory(), lastMergeError: { level: 1, roundRange: "1-2", sourceSignature: {} } }, /lastMergeError/],
     ];
     for (const [value, error] of cases) assert.throws(() => backup.parseMemoryBackup(JSON.stringify(value), signature), error);
 });
@@ -371,8 +408,18 @@ for (const edit of ["todo", "inventory", "pin", "L0", "rebuilt L0"]) {
         }
         assert.equal(ctx.chatMetadata[RECOVERY_KEY], previousPoints);
         assert.deepEqual(JSON.parse(JSON.stringify(memory)), before);
-        assert.equal(h.api.memoryOperationBusy(), false);
+        assert.equal(h.api.memoryOperationBusy(), edit === "rebuilt L0");
         assert.equal(h.saves.length, 1);
+        if (edit === "rebuilt L0") {
+            assert.equal(h.api.getPendingSummarySave().kind, "merge");
+            assert.equal(memory.lastSummaryError, null);
+            h.setPersist(() => true);
+            assert.equal(await h.api.retryPendingSummarySave(), true);
+            assert.equal(memory.levels[0][0].text, "新剧情");
+            assert.equal(memory.levels[1][0].text, "新城门阶段");
+            assert.equal(h.api.getPendingSummarySave(), null);
+            assert.equal(ctx.chatMetadata[RECOVERY_KEY].length, previousPoints.length + 1);
+        }
     });
 }
 
@@ -407,4 +454,148 @@ test("cancelling a delayed story rebuild leaves live memory and recovery metadat
     assert.equal(ctx.chatMetadata[RECOVERY_KEY], points);
     assert.equal(h.api.memoryOperationBusy(), false);
     assert.match(h.statuses.at(-1).text, /本次修改未保存/);
+});
+
+for (const cancel of [false, true]) {
+    test(cancel ? "a rebuilt edit can be cancelled while waiting for raw vectors without replacing live memory"
+        : "a rebuilt edit waits for an in-flight raw-vector replacement and saves the latest vectors", async () => {
+        const h = makeHarness(), ctx = h.context(), memory = ctx.chatMetadata.tiandao_memory;
+        const item = makeEntry();
+        memory.levels[0] = [item];
+        memory.archivePool = [item];
+        memory.levels[1] = [{ level: 1, roundRange: "1", text: "原阶段" }];
+        ctx.extensionSettings = { "tiandao-memory-engine": { ...engine.DEFAULT_SETTINGS,
+            vectorRawMemory: true, useEmbeddingApi: true, embeddingApiUrl: "https://example.invalid/v1",
+            embeddingApiKey: "test", embeddingModel: "fixture" } };
+        h.nodes.set("tiandao_story_page_timeline", { querySelector: () => ({ value: "新剧情" }) });
+        const vector = { index: 0, sig: "fictional-source", model: "fixture", dim: 2, embedding: [1, 0] };
+        let release, started;
+        const embeddingStarted = new Promise(resolve => { started = resolve; });
+        h.api.testRawEmbedding(async (_settings, target) => {
+            started();
+            await new Promise(resolve => { release = resolve; });
+            target.rawVectors = [vector];
+            return 1;
+        });
+        const embedding = h.api.runRawVectorSync(ctx.chat, memory);
+        await embeddingStarted;
+        let built;
+        const rebuilt = new Promise(resolve => { built = resolve; });
+        h.api.testHierarchyBuild(async (_settings, draft) => {
+            built();
+            return { levels: { ...draft.levels, 1: [{ level: 1, roundRange: "1", text: "新阶段" }] } };
+        });
+        const edit = h.api.saveStoryEntry(0, 0);
+        await rebuilt;
+        assert.equal(h.saves.length, 0, "the live memory object must not be replaced before embedding finishes");
+        if (cancel) {
+            h.api.requestSummaryTaskStop();
+            await edit;
+            assert.equal(h.saves.length, 0);
+            assert.equal(ctx.chatMetadata.tiandao_memory, memory);
+            assert.equal(memory.levels[0][0].text, "门开了");
+            assert.equal(h.api.memoryOperationBusy(), false);
+            release();
+            await embedding;
+            assert.deepEqual(memory.rawVectors, [vector]);
+            return;
+        }
+        release();
+        await embedding;
+        await edit;
+        await h.api.whenIdle();
+        assert.equal(h.saves.length, 1);
+        assert.equal(ctx.chatMetadata.tiandao_memory.levels[0][0].text, "新剧情");
+        assert.deepEqual(JSON.parse(JSON.stringify(ctx.chatMetadata.tiandao_memory.rawVectors)), [vector]);
+        assert.deepEqual(h.saves[0].tiandao_memory.rawVectors, [vector]);
+    });
+}
+
+test("a pending merge save survives concurrent vectors and repeated persistence retries without rebuilding", async () => {
+    const h = makeHarness(), ctx = h.context(), memory = ctx.chatMetadata.tiandao_memory;
+    const item = makeEntry();
+    memory.levels[0] = [item];
+    memory.archivePool = [item];
+    memory.levels[1] = [{ level: 1, roundRange: "1", text: "原阶段" }];
+    h.nodes.set("tiandao_story_page_timeline", { querySelector: () => ({ value: "新剧情" }) });
+    let rebuilds = 0;
+    const vectors = [0, 1].map(index => ({ index, sig: "source-" + index, model: "fixture", dim: 2, embedding: [1, 0] }));
+    h.api.testHierarchyBuild(async (_settings, draft) => {
+        rebuilds++;
+        memory.rawVectors.push(vectors[0]);
+        return { levels: { ...draft.levels, 1: [{ level: 1, roundRange: "1", text: "新阶段" }] } };
+    });
+    h.setPersist(() => false);
+    await h.api.saveStoryEntry(0, 0);
+    await h.api.whenIdle();
+    assert.equal(h.api.getPendingSummarySave().kind, "merge");
+    memory.rawVectors.push(vectors[1]);
+    assert.ok(h.api.getPendingSummarySave(), "a completed vector is not a change to the merge source");
+    assert.equal(await h.api.retryPendingSummarySave(), false);
+    assert.deepEqual(JSON.parse(JSON.stringify(memory.rawVectors)), vectors);
+    assert.equal(memory.lastSummaryError, null);
+    h.setPersist(() => true);
+    assert.equal(await h.api.retryPendingSummarySave(), true);
+    assert.equal(rebuilds, 1);
+    assert.equal(memory.levels[0][0].text, "新剧情");
+    assert.deepEqual(JSON.parse(JSON.stringify(memory.rawVectors)), vectors);
+    assert.deepEqual(h.saves.at(-1).tiandao_memory.rawVectors, vectors);
+    assert.equal(h.api.getPendingSummarySave(), null);
+});
+
+for (const level of [0, 1]) {
+    test(`an oversized L${level} edit keeps input, memory and recovery points without starting work`, async t => {
+        const h = makeHarness();
+        const ctx = h.context();
+        const memory = ctx.chatMetadata.tiandao_memory;
+        const item = makeEntry();
+        memory.levels[0] = [item];
+        memory.archivePool = [item];
+        memory.levels[1] = [{ id: "phase", level: 1, roundRange: "1", text: "城门阶段" }];
+        engine.normalizeMemoryData(memory);
+        seedRecovery(ctx);
+        const points = ctx.chatMetadata[RECOVERY_KEY];
+        const before = JSON.stringify(memory);
+        const editor = { value: "甲".repeat(4001) };
+        h.nodes.set("tiandao_story_page_timeline", { querySelector: () => editor });
+        const editingId = level === 0 ? item.id : "phase";
+        h.api.setEditing("editing", editingId);
+        let rebuilds = 0;
+        h.api.testHierarchyBuild(() => { rebuilds++; throw Error("不得重建"); });
+        const calls = t.mock.method(globalThis, "fetch", () => { throw Error("不得调用模型"); });
+        await h.api.saveStoryEntry(level, 0);
+        await h.api.whenIdle();
+        assert.equal(ctx.chatMetadata.tiandao_memory, memory);
+        assert.equal(JSON.stringify(memory), before);
+        assert.equal(ctx.chatMetadata[RECOVERY_KEY], points);
+        assert.equal(editor.value.length, 4001);
+        assert.deepEqual({ ...h.api.getEditing() }, { key: "editing", id: editingId });
+        assert.equal(h.saves.length, 0);
+        assert.equal(h.recoveryCreates(), 0);
+        assert.equal(rebuilds, 0);
+        assert.equal(calls.mock.callCount(), 0);
+        assert.match(h.statuses.at(-1).text, /4000.*4001.*未保存/);
+    });
+}
+
+test("an edit at the 4000-character limit survives save and reload verbatim", async t => {
+    const h = makeHarness();
+    const memory = h.context().chatMetadata.tiandao_memory;
+    const item = makeEntry();
+    memory.levels[0] = [item];
+    memory.archivePool = [item];
+    const text = " " + "甲".repeat(3997) + "。\n";
+    assert.equal(text.length, engine.MAX_SUMMARY_SAVE_CHARS);
+    h.nodes.set("tiandao_story_page_timeline", { querySelector: () => ({ value: text }) });
+    const calls = t.mock.method(globalThis, "fetch", () => { throw Error("未合并的 L0 不调用模型"); });
+    await h.api.saveStoryEntry(0, 0);
+    const saved = h.context().chatMetadata.tiandao_memory;
+    assert.equal(saved.levels[0][0].text, text);
+    assert.equal(saved.archivePool[0].text, text);
+    const reloaded = engine.normalizeMemoryData(JSON.parse(JSON.stringify(saved)));
+    assert.equal(reloaded.levels[0][0].text, text);
+    assert.equal(reloaded.archivePool[0].text, text);
+    assert.equal(h.saves.length, 1);
+    assert.equal(h.recoveryCreates(), 1);
+    assert.equal(calls.mock.callCount(), 0);
 });

@@ -242,7 +242,7 @@ test("long-chat performance paths avoid repeated full work", () => {
 test("story summary edits rebuild atomically and preserve old high-level summaries on failure", () => {
     assert.match(indexSource, /function startHierarchyRebuildTransaction\(/);
     assert.match(indexSource, /async function rebuildHierarchyLevelsFromL0\(/);
-    assert.match(indexSource, /Object\.assign\(draft, rebuiltLevels\);[\s\S]{0,220}await saveReplacementMemory\(checkpoint, draft\)/);
+    assert.match(indexSource, /Object\.assign\(draft, rebuiltLevels\);[\s\S]{0,400}await saveReplacementMemory\(checkpoint, draft\)/);
     assert.match(indexSource, /本次修改未保存/);
     assert.match(indexSource, /pendingHierarchyEdits/);
     assert.match(indexSource, /重建后的层级无法定位所选阶段/);

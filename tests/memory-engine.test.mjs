@@ -119,6 +119,44 @@ function stubChatCompletion(summaryText, mergeFails = false) {
     };
 }
 
+function completionResponse(content) {
+    return new Response(JSON.stringify({ choices: [{ message: { content } }] }), {
+        headers: { "Content-Type": "application/json" },
+    });
+}
+
+function mockMemoryCompletion(t, respond) {
+    const requests = [];
+    t.mock.method(globalThis, "fetch", async (_url, options = {}) => {
+        const body = JSON.parse(options.body || "{}");
+        const system = body.messages?.[0]?.content || "";
+        const kind = system.includes("编年史整理器") ? "far"
+            : system.includes("叙事剧情时间线提炼引擎") ? "merge" : "summary";
+        const request = { body, kind };
+        requests.push(request);
+        return respond(request, requests);
+    });
+    return requests;
+}
+
+function summaryCompletion(text = "景和三年春，旅人把铜钥匙交给守卫。") {
+    return completionResponse(JSON.stringify({
+        l0_summary: text,
+        keywords: ["铜钥匙"],
+        stateLedger: { time: "景和三年春", characters: {}, todosAndPromises: [] },
+    }));
+}
+
+function assertMergeDiagnostic(error, level, roundRange) {
+    assert.deepEqual(Object.keys(error).sort(), ["at", "level", "message", "roundRange", "sourceSignature"]);
+    assert.match(error.message, /API 请求失败/);
+    assert.equal(error.level, level);
+    assert.equal(error.roundRange, roundRange);
+    assert.ok(Number.isFinite(error.at) && error.at > 0);
+    assert.equal(typeof error.sourceSignature, "string");
+    assert.ok(error.sourceSignature.length > 0);
+}
+
 function sseResponse(chunks, headers = { "Content-Type": "text/event-stream" }) {
     const encoder = new TextEncoder();
     const stream = new ReadableStream({
@@ -483,26 +521,158 @@ test("rollback invalidates far history that may contain removed rounds", () => {
     assert.equal(data.fadedHistory.count, 0);
 });
 
-test("merge failure keeps memory unchanged and retry does not duplicate L0", async () => {
+test("automatic archive keeps L0 on merge failure, defers later merges and explicitly retries without duplicates", async t => {
     const data = memoryWithRounds(7);
-    stubChatCompletion("第二轮摘要", true);
+    const requests = mockMemoryCompletion(t, ({ kind }) => kind === "summary"
+        ? summaryCompletion() : new Response("merge failed", { status: 500 }));
     const turn = {
         roundNumber: 8,
         startMessageId: 14,
         endMessageId: 15,
-        userName: "我",
-        charName: "小明",
+        userName: "旅人",
+        charName: "守卫",
         shouldCommit: () => true,
-        dialogueText: "第八轮对话",
+        dialogueText: "景和三年春，旅人把铜钥匙交给守卫。",
     };
 
-    await assert.rejects(() => summarizeSingleTurn(SETTINGS, data, turn), /API 请求失败/);
-    assert.deepEqual(data.levels[0].map(x => x.roundRange), ["1", "2", "3", "4", "5", "6", "7"]);
-    assert.equal(data.lastProcessedMessageId, 13);
+    const failed = await summarizeSingleTurn(SETTINGS, data, turn);
+    assert.equal(failed.mergeStatus, "failed");
+    assert.deepEqual(requests.map(item => item.kind), ["summary", "merge"]);
+    assert.deepEqual(data.levels[0].map(item => item.roundRange), ["1", "2", "3", "4", "5", "6", "7", "8"]);
+    assert.equal(data.archivePool.filter(item => item.roundRange === "8").length, 1);
+    assert.equal(data.archivePool.at(-1).endMessageId, 15);
+    assert.equal(data.stateLedger.time, "景和三年春");
+    assert.equal(Object.hasOwn(data.archivePool.at(-1), "mergeStatus"), false);
+    assert.equal(Object.hasOwn(data.levels[0].at(-1), "mergeStatus"), false);
+    assertMergeDiagnostic(data.lastMergeError, 1, "1-2");
+    const diagnostic = structuredClone(data.lastMergeError);
+    normalizeMemoryData(data);
+    assert.deepEqual(data.lastMergeError, diagnostic, "valid diagnostics survive a save/load normalization");
 
-    await assert.rejects(() => summarizeSingleTurn(SETTINGS, data, turn), /API 请求失败/);
-    assert.deepEqual(data.levels[0].map(x => x.roundRange), ["1", "2", "3", "4", "5", "6", "7"]);
-    assert.equal(data.archivePool.filter(x => x.roundRange === "8").length, 0);
+    const deferred = await summarizeSingleTurn(SETTINGS, data, {
+        ...turn, roundNumber: 9, startMessageId: 16, endMessageId: 17,
+    });
+    assert.equal(deferred.mergeStatus, "deferred");
+    assert.deepEqual(requests.map(item => item.kind), ["summary", "merge", "summary"]);
+    assert.deepEqual(data.lastMergeError, diagnostic);
+    assert.equal(data.archivePool.length, 9);
+    assert.equal(data.archivePool.at(-1).roundRange, "9");
+    assert.equal(data.archivePool.at(-1).endMessageId, 17);
+    assert.ok(data.archivePool.every(item => !Object.hasOwn(item, "mergeStatus")));
+
+    requests.length = 0;
+    t.mock.method(globalThis, "fetch", async (_url, options = {}) => {
+        const body = JSON.parse(options.body || "{}");
+        requests.push({ body, kind: "merge" });
+        return completionResponse("景和三年春，守卫接下铜钥匙并承诺守住城门。");
+    });
+    normalizeMemoryData(data);
+    const archiveBeforeRetry = structuredClone(data.archivePool);
+    const result = await checkAndCascadeMerge(SETTINGS, data);
+    assert.deepEqual(result, { status: "complete" });
+    assert.equal(requests.length, 1);
+    assert.deepEqual(data.levels[1].map(item => item.roundRange), ["1-2"]);
+    assert.deepEqual(data.levels[0].map(item => item.roundRange), ["3", "4", "5", "6", "7", "8", "9"]);
+    assert.deepEqual(data.archivePool, archiveBeforeRetry);
+    assert.equal(data.lastMergeError, null);
+});
+
+test("checkAndCascadeMerge is strictly atomic by default after an earlier batch succeeded", async t => {
+    const data = memoryWithRounds(10);
+    const before = structuredClone(data);
+    const requests = mockMemoryCompletion(t, (_request, calls) => calls.length === 1
+        ? completionResponse("景和三年春，守卫接下铜钥匙。")
+        : new Response("second batch failed", { status: 500 }));
+
+    await assert.rejects(() => checkAndCascadeMerge(SETTINGS, data), /API 请求失败/);
+    assert.equal(requests.length, 2);
+    assert.deepEqual(data, before, "successful drafts and normalization must not mutate the source on strict failure");
+});
+
+for (const [level, sourceCount] of [[1, 10], [2, 8], [3, 7]]) {
+    test(`recoverMergeErrors preserves successful batches and the failed L${level} sources`, async t => {
+        const data = memoryWithRounds(sourceCount);
+        if (level > 1) {
+            data.levels[0] = [];
+            data.levels[level - 1] = data.archivePool.map(item => ({
+                id: `source-${level}-${item.roundRange}`, level: level - 1,
+                roundRange: item.roundRange, text: `景和三年春，阶段${item.roundRange}的事实。`,
+            }));
+        }
+        normalizeMemoryData(data);
+        const archiveBefore = structuredClone(data.archivePool);
+        let fail = true;
+        const requests = mockMemoryCompletion(t, (_request, calls) => fail && calls.length === 2
+            ? new Response("second batch failed", { status: 500 })
+            : completionResponse("景和三年春，守卫接下铜钥匙。"));
+
+        const result = await checkAndCascadeMerge(SETTINGS, data, { recoverMergeErrors: true });
+        assert.equal(result.status, "failed");
+        assert.deepEqual(result.error, data.lastMergeError);
+        assertMergeDiagnostic(result.error, level, "3-4");
+        assert.equal(requests.length, 2);
+        assert.deepEqual(data.levels[level].map(item => item.roundRange), ["1-2"]);
+        assert.deepEqual(data.levels[level - 1].map(item => item.roundRange),
+            Array.from({ length: sourceCount - 2 }, (_, index) => String(index + 3)));
+        assert.deepEqual(data.archivePool, archiveBefore);
+        const signature = data.lastMergeError.sourceSignature;
+        normalizeMemoryData(data);
+        assert.equal(data.lastMergeError.sourceSignature, signature);
+
+        fail = false;
+        const retried = await checkAndCascadeMerge(SETTINGS, data, { recoverMergeErrors: true });
+        assert.deepEqual(retried, { status: "complete" });
+        assert.deepEqual(data.levels[level].map(item => item.roundRange), ["1-2", "3-4"]);
+        assert.deepEqual(data.archivePool, archiveBefore);
+        assert.equal(data.lastMergeError, null);
+    });
+}
+
+test("automatic archive retains a successful cascade batch before a later merge fails", async t => {
+    const data = memoryWithRounds(9);
+    let mergeCalls = 0;
+    const requests = mockMemoryCompletion(t, ({ kind }) => {
+        if (kind === "summary") return summaryCompletion();
+        mergeCalls++;
+        return mergeCalls === 1 ? completionResponse("景和三年春，前两轮的事实。")
+            : new Response("second batch failed", { status: 500 });
+    });
+
+    const result = await summarizeSingleTurn(SETTINGS, data, {
+        roundNumber: 10, startMessageId: 18, endMessageId: 19,
+        shouldCommit: () => true, dialogueText: "景和三年春，守卫收好钥匙。",
+    });
+    assert.equal(result.mergeStatus, "failed");
+    assert.deepEqual(requests.map(item => item.kind), ["summary", "merge", "merge"]);
+    assert.deepEqual(data.levels[1].map(item => item.roundRange), ["1-2"]);
+    assert.deepEqual(data.levels[0].map(item => item.roundRange), ["3", "4", "5", "6", "7", "8", "9", "10"]);
+    assert.equal(data.archivePool.length, 10);
+    assert.equal(data.archivePool.at(-1).roundRange, "10");
+    assert.equal(data.archivePool.at(-1).endMessageId, 19);
+    assertMergeDiagnostic(data.lastMergeError, 1, "3-4");
+});
+
+test("editing failed sources clears the obsolete diagnostic and permits automatic merging again", async t => {
+    const data = memoryWithRounds(8);
+    let fail = true;
+    const requests = mockMemoryCompletion(t, ({ kind }) => kind === "summary" ? summaryCompletion()
+        : fail ? new Response("merge failed", { status: 500 })
+            : completionResponse("景和三年春，守卫接下修订后的钥匙约定。"));
+    await checkAndCascadeMerge(SETTINGS, data, { recoverMergeErrors: true });
+    assertMergeDiagnostic(data.lastMergeError, 1, "1-2");
+    data.archivePool[0].text = "景和三年春，旅人改为交出银钥匙。";
+    fail = false;
+
+    const result = await summarizeSingleTurn(SETTINGS, data, {
+        roundNumber: 9, startMessageId: 16, endMessageId: 17,
+        shouldCommit: () => true, dialogueText: "守卫接下银钥匙。",
+    });
+    assert.ok(result);
+    assert.notEqual(result.mergeStatus, "deferred");
+    assert.notEqual(result.mergeStatus, "failed");
+    assert.deepEqual(requests.map(item => item.kind), ["merge", "summary", "merge"]);
+    assert.equal(data.lastMergeError, null);
+    assert.match(data.levels[1][0].text, /修订后/);
 });
 
 test("removed item locks are inherited unless explicitly unlocked", () => {
@@ -749,6 +919,210 @@ test("rebuilding hierarchy uses edited L0 text", async () => {
     assert.equal(data.archivePool[0].text, "编辑后的第一轮");
 });
 
+test("hierarchy rebuild remains a strict transaction when a later merge request fails", async t => {
+    const data = memoryWithRounds(10);
+    data.levels[0] = data.levels[0].slice(4);
+    data.levels[1] = [{ id: "old-phase", level: 1, roundRange: "1-4", text: "旧阶段事实" }];
+    data.farHistory = { text: "旧远史事实", earliestRound: 1, latestRound: 2, updatedAt: 11 };
+    data.pendingFarHistory = [{ level: 3, roundRange: "3-4", text: "等待并入的旧事实" }];
+    const before = structuredClone(data);
+    const requests = mockMemoryCompletion(t, (_request, calls) => calls.length === 1
+        ? completionResponse("景和三年春，第一批重建成功。")
+        : new Response("rebuild failed", { status: 500 }));
+
+    await assert.rejects(() => rebuildMemoryHierarchy(SETTINGS, data, () => true), /API 请求失败/);
+    assert.equal(requests.length, 2);
+    assert.deepEqual(data, before, "old levels, far history and sources all survive a failed rebuild");
+});
+
+test("summary commits once and keeps raw vectors completed while its request is pending", async t => {
+    const data = memoryWithRounds(1);
+    const vectors = [
+        { index: 0, sig: "17:raw-user", embedding: [1, 0], model: "mock-embedding", dim: 2 },
+        { index: 1, sig: "18:raw-reply", embedding: [0, 1], model: "mock-embedding", dim: 2 },
+    ];
+    data.rawVectors = [structuredClone(vectors[0])];
+    const requests = mockMemoryCompletion(t, () => {
+        data.rawVectors.push(structuredClone(vectors[1]));
+        return summaryCompletion();
+    });
+
+    const result = await summarizeSingleTurn(SETTINGS, data, {
+        roundNumber: 2, startMessageId: 2, endMessageId: 3,
+        shouldCommit: () => true, dialogueText: "景和三年春，旅人把铜钥匙交给守卫。",
+    });
+
+    assert.ok(result, "background embedding must not discard the paid summary");
+    assert.equal(result.mergeStatus, "complete");
+    assert.deepEqual(requests.map(item => item.kind), ["summary"]);
+    assert.deepEqual(data.archivePool.map(item => item.roundRange), ["1", "2"]);
+    assert.equal(data.archivePool.filter(item => item.id === result.id).length, 1);
+    assert.equal(data.archivePool.at(-1).text, result.text);
+    assert.equal(data.stateLedger.time, "景和三年春");
+    assert.deepEqual(data.rawVectors, vectors);
+});
+
+for (const operation of ["cascade", "rebuild"]) {
+    test(`${operation} commits its hierarchy and keeps raw vectors updated during the merge request`, async t => {
+        const data = memoryWithRounds(8);
+        data.rawVectors = [{ index: 0, sig: "17:raw-user" }];
+        normalizeMemoryData(data);
+        const archiveBefore = structuredClone(data.archivePool);
+        const completedVector = { index: 0, sig: "17:raw-user", embedding: [0.5, 0.25], model: "mock-embedding", dim: 2 };
+        const requests = mockMemoryCompletion(t, () => {
+            data.rawVectors = [structuredClone(completedVector)];
+            return completionResponse("景和三年春，守卫接下铜钥匙并承诺守住城门。");
+        });
+
+        const result = operation === "cascade"
+            ? await checkAndCascadeMerge(SETTINGS, data)
+            : await rebuildMemoryHierarchy(SETTINGS, data, () => true);
+
+        if (operation === "cascade") assert.deepEqual(result, { status: "complete" });
+        else assert.equal(result, true);
+        assert.deepEqual(requests.map(item => item.kind), ["merge"]);
+        assert.deepEqual(data.levels[1].map(item => item.roundRange), ["1-2"]);
+        assert.deepEqual(data.levels[0].map(item => item.roundRange), ["3", "4", "5", "6", "7", "8"]);
+        assert.deepEqual(data.archivePool, archiveBefore);
+        assert.deepEqual(data.rawVectors, [completedVector], "hierarchy commit must preserve the latest embedding result");
+    });
+}
+
+for (const operation of ["cascade", "summary", "rebuild"]) {
+    for (const stopKind of ["abort", "stale"]) {
+        test(`${operation} stops after its first merge response on ${stopKind} without committing a draft`, async t => {
+            const data = memoryWithRounds(operation === "summary" ? 9 : 10);
+            normalizeMemoryData(data);
+            const before = structuredClone(data);
+            const controller = new AbortController();
+            let valid = true;
+            const requests = mockMemoryCompletion(t, ({ kind }) => {
+                if (kind === "summary") return summaryCompletion();
+                if (stopKind === "abort") controller.abort();
+                else valid = false;
+                return completionResponse("景和三年春，模型已返回第一批合并。");
+            });
+            const guard = () => valid;
+            const options = { signal: controller.signal, shouldCommit: guard, recoverMergeErrors: true };
+            const execute = () => operation === "summary"
+                ? summarizeSingleTurn(SETTINGS, data, { roundNumber: 10, startMessageId: 18, endMessageId: 19,
+                    dialogueText: "景和三年春，守卫接下钥匙。", ...options })
+                : operation === "rebuild"
+                    ? rebuildMemoryHierarchy(SETTINGS, data, guard, options)
+                    : checkAndCascadeMerge(SETTINGS, data, options);
+
+            if (stopKind === "abort") await assert.rejects(execute, error => error?.name === "AbortError");
+            else {
+                const result = await execute();
+                if (operation === "summary") assert.equal(result, null);
+                else if (operation === "rebuild") assert.equal(result, false);
+                else assert.deepEqual(result, { status: "blocked" });
+            }
+            assert.deepEqual(requests.map(item => item.kind), operation === "summary" ? ["summary", "merge"] : ["merge"]);
+            assert.deepEqual(data, before);
+            assert.equal(data.lastMergeError, null, "stopping is not recorded as a model failure");
+        });
+    }
+}
+
+test("cascade with an invalid commit guard makes no request and does not normalize its source", async t => {
+    const data = memoryWithRounds(10);
+    const before = structuredClone(data);
+    const requests = mockMemoryCompletion(t, () => { throw new Error("unexpected request"); });
+    const result = await checkAndCascadeMerge(SETTINGS, data, { shouldCommit: () => false, recoverMergeErrors: true });
+    assert.deepEqual(result, { status: "blocked" });
+    assert.equal(requests.length, 0);
+    assert.deepEqual(data, before);
+});
+
+test("cascade discards its draft if the original sources change while the request is pending", async t => {
+    const data = memoryWithRounds(10);
+    normalizeMemoryData(data);
+    let expected;
+    const requests = mockMemoryCompletion(t, () => {
+        data.archivePool[0].text = "景和三年春，玩家已改正第一轮的事实。";
+        expected = structuredClone(data);
+        return completionResponse("景和三年春，依据旧来源生成的合并不应保存。");
+    });
+
+    const result = await checkAndCascadeMerge(SETTINGS, data, { recoverMergeErrors: true });
+    assert.deepEqual(result, { status: "blocked" });
+    assert.equal(requests.length, 1, "source invalidation stops subsequent paid batches");
+    assert.deepEqual(data, expected);
+});
+
+test("all five summary prompt paths insert the same concrete story-time rule", async t => {
+    const summaryText = "景和三年春至秋，旅人交出铜钥匙，守卫完成守城约定。";
+    const requests = mockMemoryCompletion(t, ({ kind }) => kind === "summary"
+        ? completionResponse(JSON.stringify({
+            l0_summary: summaryText, keywords: ["铜钥匙"],
+            stateLedger: { time: "景和三年秋", characters: {}, todosAndPromises: [] },
+            stateUpdate: { version: 1, baseRound: 0, changes: { time: "景和三年秋" } },
+        })) : completionResponse(summaryText));
+    for (const mode of ["with_summary", "summaryOnly", "independent"]) {
+        const memory = createEmptyMemoryData();
+        const result = await summarizeSingleTurn({ ...SETTINGS, mergeChunkSize: 20,
+            stateUpdateMode: mode === "independent" ? "independent" : "with_summary" }, memory, {
+            roundNumber: 2, startRound: 1, endRound: 2, startMessageId: 0, endMessageId: 3,
+            shouldCommit: () => true, summaryOnly: mode === "summaryOnly",
+            dialogueText: "景和三年春，旅人交出铜钥匙。景和三年秋，守卫完成守城约定。",
+        });
+        assert.equal(result.text, summaryText);
+    }
+    const hierarchy = memoryWithRounds(8);
+    hierarchy.archivePool[0].text = "景和三年春，旅人交出铜钥匙。";
+    hierarchy.archivePool[1].text = "景和三年秋，守卫完成守城约定。";
+    await checkAndCascadeMerge(SETTINGS, hierarchy);
+    assert.equal(hierarchy.levels[1][0].text, summaryText);
+    const far = createEmptyMemoryData();
+    far.pendingFarHistory = [{ level: 3, roundRange: "1-2", text: summaryText }];
+    await checkAndCascadeMerge(SETTINGS, far);
+    assert.equal(far.farHistory.text, summaryText);
+
+    assert.deepEqual(requests.map(item => item.kind), ["summary", "summary", "summary", "merge", "far"]);
+    const rules = requests.map(({ body }) => {
+        const system = body.messages[0].content;
+        assert.doesNotMatch(system, /\$\{STORY_TIME_RULE\}/);
+        const rule = system.match(/每条摘要以[\s\S]*?不得编造无依据的日期。/)?.[0];
+        assert.ok(rule, "the actual model request must contain the shared story-time rule");
+        assert.match(rule, /具体剧情时间锚点[^。]*开头/);
+        assert.match(rule, /有起止时间依据[^。]*开头[^。]*起止锚点/);
+        assert.match(rule, /没有时间依据[^。]*可省略锚点/);
+        assert.match(rule, /不得自行编造[^。]*第一日\/第二日[^。]*剧情天数/);
+        assert.match(rule, /归档轮次仅用于排序/);
+        assert.match(rule, /不得把当前账本时间套用到早期剧情/);
+        return rule;
+    });
+    assert.equal(new Set(rules).size, 1);
+});
+
+for (const hasHistoricalAnchor of [true, false]) {
+    test(`historical summary ${hasHistoricalAnchor ? "uses its historical anchor" : "without an anchor omits the current time"}`, async t => {
+        const data = memoryWithRounds(4);
+        const past = { time: "景和三年正月初七午时", characters: {}, todosAndPromises: [] };
+        const current = { time: "景和九年重阳子时", characters: {}, todosAndPromises: [] };
+        data.stateLedger = current;
+        data.stateSync = { version: 1,
+            base: hasHistoricalAnchor ? { endMessageId: 1, round: 1, ledger: past }
+                : { endMessageId: -1, round: 0, ledger: { time: "未知时间", characters: {}, todosAndPromises: [] } },
+            entries: [{ endMessageId: 7, round: 4, postStateSnapshot: current }], lastError: null };
+        const requests = mockMemoryCompletion(t, () => summaryCompletion("守卫收好铜钥匙。"));
+        await summarizeSingleTurn({ ...SETTINGS, mergeChunkSize: 20 }, data, {
+            roundNumber: hasHistoricalAnchor ? 2 : 1,
+            startMessageId: hasHistoricalAnchor ? 2 : 0,
+            endMessageId: hasHistoricalAnchor ? 3 : 1,
+            shouldCommit: () => true, summaryOnly: true,
+            dialogueText: "守卫收好铜钥匙。",
+        });
+        assert.equal(requests.length, 1);
+        const prompt = requests[0].body.messages.map(item => item.content).join("\n");
+        assert.doesNotMatch(prompt, /景和九年重阳子时/);
+        if (hasHistoricalAnchor) assert.match(prompt, /归档区间起点对应账本时间参考[^\n]*景和三年正月初七午时/);
+        else assert.doesNotMatch(prompt, /归档区间起点对应账本时间参考/);
+        assert.equal(data.stateLedger.time, current.time, "historical archiving preserves the live state ledger");
+    });
+}
+
 test("top memory level keeps anchors and recent entries without growing forever", () => {
     const data = createEmptyMemoryData();
     for (let round = 1; round <= 100; round += 5) {
@@ -971,6 +1345,126 @@ test("history backfill saves in batches instead of after every round", async () 
 
     assert.equal(result.processedCount, 6);
     assert.equal(saves, 3);
+});
+
+test("history backfill saves completed L0 progress and stops this batch on a merge failure", async t => {
+    const data = createEmptyMemoryData();
+    const chat = [];
+    for (let round = 1; round <= 12; round++) {
+        chat.push({ is_user: true, mes: `旅人询问城门约定${round}。` },
+            { is_user: false, name: "守卫", mes: `守卫确认约定${round}。` });
+    }
+    const requests = mockMemoryCompletion(t, ({ kind }) => kind === "summary"
+        ? summaryCompletion() : new Response("merge failed", { status: 500 }));
+    const saves = [];
+    const result = await backfillExistingChatHistory(SETTINGS, data, chat, "旅人", "守卫", {
+        saveEvery: 20,
+        onChunkSaved: async endMessageId => { saves.push({ endMessageId, memory: structuredClone(data) }); },
+    });
+
+    assert.equal(result.mergeFailed, true);
+    assert.equal(result.processedCount, 8);
+    assert.equal(result.aborted, false);
+    assert.deepEqual(requests.map(item => item.kind), [...Array(8).fill("summary"), "merge"]);
+    assert.deepEqual(data.archivePool.map(item => item.roundRange), ["1", "2", "3", "4", "5", "6", "7", "8"]);
+    assert.equal(data.lastProcessedRound, 8);
+    assert.equal(data.lastProcessedMessageId, 15);
+    assert.equal(saves.length, 1, "the incomplete persistence batch is flushed once before stopping");
+    assert.equal(saves[0].endMessageId, 15);
+    assert.deepEqual(saves[0].memory, data);
+    assertMergeDiagnostic(saves[0].memory.lastMergeError, 1, "1-2");
+    assert.ok(saves[0].memory.archivePool.every(item => !Object.hasOwn(item, "mergeStatus")));
+});
+
+test("history backfill reuses a failed-save draft across raw vector updates without another model request", async t => {
+    const data = memoryWithRounds(2);
+    const vectors = Array.from({ length: 4 }, (_, index) => ({
+        index, sig: `18:raw-${index}`, embedding: [index + 1, 1], model: "mock-embedding", dim: 2,
+    }));
+    data.rawVectors = [structuredClone(vectors[0])];
+    normalizeMemoryData(data);
+    const beforeBatch = structuredClone(data);
+    const chat = [];
+    for (let round = 1; round <= 3; round++) {
+        chat.push({ is_user: true, mes: `旅人询问城门约定${round}。` },
+            { is_user: false, name: "守卫", mes: `守卫确认约定${round}。` });
+    }
+    const requests = mockMemoryCompletion(t, () => {
+        data.rawVectors.push(structuredClone(vectors[1]));
+        return summaryCompletion();
+    });
+    const saves = [];
+    const options = { saveEvery: 5, onChunkSaved: async endMessageId => {
+        saves.push({ endMessageId, memory: structuredClone(data) });
+        if (saves.length === 1) {
+            data.rawVectors.push(structuredClone(vectors[2]));
+            throw new Error("mock metadata save failed");
+        }
+    } };
+    const settings = { ...SETTINGS, mergeChunkSize: 20 };
+
+    await assert.rejects(
+        () => backfillExistingChatHistory(settings, data, chat, "旅人", "守卫", options),
+        { code: "MEMORY_SAVE_FAILED" },
+    );
+    assert.deepEqual(requests.map(item => item.kind), ["summary"]);
+    assert.equal(saves.length, 1);
+    assert.equal(saves[0].endMessageId, 5);
+    assert.deepEqual(saves[0].memory.archivePool.map(item => item.roundRange), ["1", "2", "3"]);
+    assert.deepEqual(data, { ...beforeBatch, rawVectors: vectors.slice(0, 3) },
+        "save failure rolls back the archive while keeping vectors completed during summary and save");
+
+    data.rawVectors.push(structuredClone(vectors[3]));
+    const result = await backfillExistingChatHistory(settings, data, chat, "旅人", "守卫", options);
+
+    assert.deepEqual(result, { processedCount: 1, aborted: false });
+    assert.equal(requests.length, 1, "retry must persist the retained paid draft without another summary");
+    assert.deepEqual(saves.map(item => item.endMessageId), [5, 5]);
+    assert.deepEqual(data.archivePool, saves[0].memory.archivePool);
+    assert.equal(data.lastProcessedMessageId, 5);
+    assert.equal(data.lastProcessedRound, 3);
+    assert.deepEqual(data.rawVectors, vectors);
+    assert.deepEqual(saves[1].memory, data, "retry persistence includes the latest vectors and the original summary");
+});
+
+test("history backfill finally discards an unsaved batch when a later request edits an earlier source in place", async t => {
+    const data = createEmptyMemoryData();
+    data.stateLedger.time = "景和三年正月初七辰时";
+    normalizeMemoryData(data);
+    const beforeBatch = structuredClone(data);
+    const chat = [
+        { is_user: true, mes: "景和三年春，旅人交出铜钥匙。" },
+        { is_user: false, name: "守卫", mes: "守卫收好铜钥匙。" },
+        { is_user: true, mes: "旅人询问守城约定。" },
+        { is_user: false, name: "守卫", mes: "守卫承诺守住城门。" },
+    ];
+    const firstMessage = chat[0];
+    let firstRoundDraft, saves = 0;
+    const requests = mockMemoryCompletion(t, (_request, calls) => {
+        if (calls.length === 2) {
+            firstRoundDraft = structuredClone(data);
+            chat[0].mes = "景和三年春，旅人交出银钥匙。";
+        }
+        return summaryCompletion();
+    });
+
+    const result = await backfillExistingChatHistory(
+        { ...SETTINGS, mergeChunkSize: 20 }, data, chat, "旅人", "守卫", {
+            saveEvery: 5,
+            onChunkSaved: async () => { saves++; },
+        },
+    );
+
+    assert.deepEqual(requests.map(item => item.kind), ["summary", "summary"]);
+    assert.deepEqual(firstRoundDraft.archivePool.map(item => item.roundRange), ["1"]);
+    assert.equal(firstRoundDraft.lastProcessedMessageId, 1);
+    assert.equal(firstRoundDraft.lastProcessedRound, 1);
+    assert.notEqual(firstRoundDraft.stateLedger.time, beforeBatch.stateLedger.time);
+    assert.equal(chat[0], firstMessage, "the source edit preserves message identity");
+    assert.equal(chat[0].mes, "景和三年春，旅人交出银钥匙。");
+    assert.equal(result.aborted, true, "the second summary is rejected as stale");
+    assert.equal(saves, 0, "finally must not persist the stale first-round draft");
+    assert.deepEqual(data, beforeBatch, "all unsaved archive, cursor and ledger changes are rolled back");
 });
 
 test("history backfill creates complete configured multi-round L0 groups", async () => {

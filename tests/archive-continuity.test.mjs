@@ -93,7 +93,9 @@ test("cascade merges retain a noncontiguous batch without paid requests", async 
     memory.levels[0] = memory.archivePool.slice();
     const prompts = mockCompletion(t);
     const before = JSON.stringify(memory);
-    await checkAndCascadeMerge(settings, memory);
+    const result = await checkAndCascadeMerge(settings, memory, { recoverMergeErrors: true });
+    assert.deepEqual(result, { status: "blocked" });
+    assert.equal(memory.lastMergeError, null);
     assert.equal(prompts.length, 0);
     assert.equal(JSON.stringify(memory), before);
 });
@@ -106,7 +108,9 @@ test("higher-level cascade rejects a continuous label whose L0 sources contain a
         id: "phase-" + index, level: 1, roundRange: String(index + 1), text: "旧阶段事实",
     }));
     const prompts = mockCompletion(t);
-    await checkAndCascadeMerge(settings, memory);
+    const result = await checkAndCascadeMerge(settings, memory, { recoverMergeErrors: true });
+    assert.deepEqual(result, { status: "blocked" });
+    assert.equal(memory.lastMergeError, null);
     assert.equal(prompts.length, 0);
     assert.equal(memory.levels[1].length, 10);
     assert.equal(memory.levels[2].length, 0);
@@ -119,7 +123,9 @@ test("far history folds a continuous prefix and leaves later separated spans pen
         { level: 3, roundRange: "4-5", text: "后段事实" },
     ];
     const prompts = mockCompletion(t);
-    await checkAndCascadeMerge(settings, memory);
+    const result = await checkAndCascadeMerge(settings, memory, { recoverMergeErrors: true });
+    assert.deepEqual(result, { status: "blocked" });
+    assert.equal(memory.lastMergeError, null);
     assert.equal(prompts.length, 1);
     assert.equal(memory.farHistory.earliestRound, 1);
     assert.equal(memory.farHistory.latestRound, 2);
@@ -132,7 +138,9 @@ test("far-history labels with missing L0 sources do not trigger a merge", async 
     memory.levels[0] = [];
     memory.pendingFarHistory = [{ level: 3, roundRange: "1-5", text: "跨缺档旧远史" }];
     const prompts = mockCompletion(t);
-    await checkAndCascadeMerge(settings, memory);
+    const result = await checkAndCascadeMerge(settings, memory, { recoverMergeErrors: true });
+    assert.deepEqual(result, { status: "blocked" });
+    assert.equal(memory.lastMergeError, null);
     assert.equal(prompts.length, 0);
     assert.equal(memory.pendingFarHistory.length, 1);
     assert.equal(memory.farHistory.text, "");
@@ -254,13 +262,15 @@ test("far-history extension rechecks the existing span's L0 sources", async t =>
     memory.levels[0] = [];
     memory.farHistory = { earliestRound: 1, latestRound: 5, text: "已有远史事实", updatedAt: 1 };
     memory.pendingFarHistory = [{ level: 3, roundRange: "6-7", text: "新增远史事实" }];
-    const before = JSON.stringify(memory);
+    const before = structuredClone(memory);
     const prompts = mockCompletion(t);
 
-    await checkAndCascadeMerge(settings, memory);
+    const result = await checkAndCascadeMerge(settings, memory, { recoverMergeErrors: true });
 
+    assert.deepEqual(result, { status: "blocked" });
+    assert.equal(memory.lastMergeError, null);
     assert.equal(prompts.length, 0);
-    assert.equal(JSON.stringify(memory), before, "neither the old span nor the pending batch is consumed");
+    assert.deepEqual(memory, before, "neither the old span nor the pending batch is consumed");
 });
 
 test("far-history extension with complete sources still merges both spans", async t => {
@@ -270,8 +280,10 @@ test("far-history extension with complete sources still merges both spans", asyn
     memory.pendingFarHistory = [{ level: 3, roundRange: "6-7", text: "新增远史事实" }];
     const prompts = mockCompletion(t);
 
-    await checkAndCascadeMerge(settings, memory);
+    const result = await checkAndCascadeMerge(settings, memory, { recoverMergeErrors: true });
 
+    assert.deepEqual(result, { status: "complete" });
+    assert.equal(memory.lastMergeError, null);
     assert.equal(prompts.length, 1);
     assert.match(prompts[0].messages[1].content, /已有远史事实/);
     assert.match(prompts[0].messages[1].content, /新增远史事实/);
@@ -284,13 +296,126 @@ test("complete L0 sources cannot bridge a gap between far-history inputs", async
     memory.levels[0] = [];
     memory.farHistory = { earliestRound: 1, latestRound: 2, text: "已有远史事实", updatedAt: 1 };
     memory.pendingFarHistory = [{ level: 3, roundRange: "4-5", text: "不相接的远史事实" }];
-    const before = JSON.stringify(memory);
+    const before = structuredClone(memory);
     const prompts = mockCompletion(t);
 
-    await checkAndCascadeMerge(settings, memory);
+    const result = await checkAndCascadeMerge(settings, memory, { recoverMergeErrors: true });
 
+    assert.deepEqual(result, { status: "blocked" });
+    assert.equal(memory.lastMergeError, null);
     assert.equal(prompts.length, 0);
-    assert.equal(JSON.stringify(memory), before);
+    assert.deepEqual(memory, before);
+});
+
+test("far-history failure recovers its successful prefix and failed sources, then resumes without duplicates", async t => {
+    const { memory } = fixture(18);
+    memory.levels[0] = [];
+    memory.farHistory = { text: "景和三年正月，守卫接下守城约定。", earliestRound: 1, latestRound: 2, updatedAt: 7 };
+    memory.pendingFarHistory = Array.from({ length: 16 }, (_, index) => ({
+        level: 3, roundRange: String(index + 3), text: `景和三年春，阶段${index + 3}的守城事实。`,
+    }));
+    normalizeMemoryData(memory);
+    const archiveBefore = structuredClone(memory.archivePool);
+    const pendingBefore = structuredClone(memory.pendingFarHistory);
+    const prompts = [];
+    let fail = true;
+    t.mock.method(globalThis, "fetch", async (_url, options) => {
+        prompts.push(JSON.parse(options.body));
+        if (fail && prompts.length === 2) return new Response("far request failed", { status: 500 });
+        return new Response(JSON.stringify({ choices: [{ message: { content: "景和三年春，守卫履行约定并保管铜钥匙。" } }] }),
+            { headers: { "Content-Type": "application/json" } });
+    });
+
+    const result = await checkAndCascadeMerge(settings, memory, { recoverMergeErrors: true });
+    assert.equal(result.status, "failed");
+    assert.deepEqual(result.error, memory.lastMergeError);
+    assert.deepEqual(Object.keys(result.error).sort(), ["at", "level", "message", "roundRange", "sourceSignature"]);
+    assert.equal(result.error.level, 4);
+    assert.equal(result.error.roundRange, "11-18");
+    assert.match(result.error.message, /API 请求失败/);
+    assert.ok(Number.isFinite(result.error.at) && result.error.at > 0);
+    assert.ok(typeof result.error.sourceSignature === "string" && result.error.sourceSignature.length > 0);
+    assert.equal(prompts.length, 2);
+    assert.deepEqual([memory.farHistory.earliestRound, memory.farHistory.latestRound], [1, 10]);
+    assert.deepEqual(memory.pendingFarHistory, pendingBefore.slice(8));
+    assert.deepEqual(memory.archivePool, archiveBefore);
+    const diagnostic = structuredClone(memory.lastMergeError);
+    normalizeMemoryData(memory);
+    assert.deepEqual(memory.lastMergeError, diagnostic);
+
+    fail = false;
+    const retried = await checkAndCascadeMerge(settings, memory, { recoverMergeErrors: true });
+    assert.deepEqual(retried, { status: "complete" });
+    assert.equal(prompts.length, 3);
+    assert.deepEqual([memory.farHistory.earliestRound, memory.farHistory.latestRound], [1, 18]);
+    assert.equal(memory.pendingFarHistory.length, 0);
+    assert.deepEqual(memory.archivePool, archiveBefore);
+    assert.equal(memory.lastMergeError, null);
+});
+
+test("strict far-history failure rolls back a successful earlier request and normalization", async t => {
+    const { memory } = fixture(18);
+    memory.levels[0] = [];
+    memory.farHistory = { text: "景和三年正月，守卫接下约定。", earliestRound: 1, latestRound: 2, updatedAt: 7 };
+    memory.pendingFarHistory = Array.from({ length: 16 }, (_, index) => ({
+        level: 3, roundRange: String(index + 3), text: `景和三年春，守卫完成第${index + 3}段约定。`,
+    }));
+    const before = structuredClone(memory);
+    let calls = 0;
+    t.mock.method(globalThis, "fetch", async () => ++calls === 1
+        ? new Response(JSON.stringify({ choices: [{ message: { content: "景和三年春，第一批远史已整理。" } }] }),
+            { headers: { "Content-Type": "application/json" } })
+        : new Response("far request failed", { status: 500 }));
+
+    await assert.rejects(() => checkAndCascadeMerge(settings, memory), /API 请求失败/);
+    assert.equal(calls, 2);
+    assert.deepEqual(memory, before);
+});
+
+for (const stopKind of ["abort", "stale"]) {
+    test(`far history stops after the first response on ${stopKind} and commits no pending batch`, async t => {
+        const { memory } = fixture(16);
+        memory.levels[0] = [];
+        memory.pendingFarHistory = Array.from({ length: 16 }, (_, index) => ({
+            level: 3, roundRange: String(index + 1), text: `景和三年春，第${index + 1}段守城事实。`,
+        }));
+        const before = structuredClone(memory);
+        const controller = new AbortController();
+        let valid = true, calls = 0;
+        t.mock.method(globalThis, "fetch", async () => {
+            calls++;
+            if (stopKind === "abort") controller.abort();
+            else valid = false;
+            return new Response(JSON.stringify({ choices: [{ message: { content: "景和三年春，远史模型已经返回。" } }] }),
+                { headers: { "Content-Type": "application/json" } });
+        });
+        const request = () => checkAndCascadeMerge(settings, memory, {
+            recoverMergeErrors: true, signal: controller.signal, shouldCommit: () => valid,
+        });
+
+        if (stopKind === "abort") await assert.rejects(request, error => error?.name === "AbortError");
+        else assert.deepEqual(await request(), { status: "blocked" });
+        assert.equal(calls, 1, "no further far-history request follows invalidation");
+        assert.deepEqual(memory, before);
+        assert.equal(memory.lastMergeError, null);
+    });
+}
+
+test("far-history source edits invalidate a recovered error diagnostic", async t => {
+    const { memory } = fixture(4);
+    memory.levels[0] = [];
+    memory.farHistory = { text: "景和三年正月，已有约定。", earliestRound: 1, latestRound: 2, updatedAt: 7 };
+    memory.pendingFarHistory = [{ level: 3, roundRange: "3-4", text: "景和三年春，新增约定。" }];
+    t.mock.method(globalThis, "fetch", async () => new Response("far request failed", { status: 500 }));
+    const failed = await checkAndCascadeMerge(settings, memory, { recoverMergeErrors: true });
+    assert.equal(failed.status, "failed");
+    assert.equal(memory.lastMergeError.level, 4);
+    const saved = structuredClone(memory);
+    normalizeMemoryData(memory);
+    assert.deepEqual(memory.lastMergeError, saved.lastMergeError);
+    memory.farHistory.text = "景和三年正月，玩家修订了已有约定。";
+    normalizeMemoryData(memory);
+    assert.equal(memory.lastMergeError, null, "a changed far-history baseline must not defer unrelated later work");
 });
 
 test("a missing endpoint beyond the real chat cannot mask a backfill gap", async t => {

@@ -174,6 +174,187 @@ test('full-ledger summaries echoing old locks still retire them after a change o
     assert.deepEqual(unchangedWear.characters.甲.removedItemsLock, previous.characters.甲.removedItemsLock);
 });
 
+test('reworded belt/garment removal annotations across model switches stay one item and unlock on re-wear', () => {
+    const variants = [
+        '黑色皮带（已脱下放在沙发上）',
+        '黑色皮带（已解下放在床头）',
+        '黑色皮带（解开搭在椅背）',
+        '黑色皮带（从腰间抽出放在桌上）',
+        '黑色皮带（被他解下扔在地上）',
+        '黑色皮带（不在身上）',
+        '黑色皮带（未系）',
+        '黑色皮带（留在沙发上）',
+        '黑色皮带（掉在床边）',
+        '黑色皮带（在床头柜上）',
+        '黑色皮带（此前系在西裤上，现已解下）',
+    ];
+    for (const variant of variants) {
+        assert.equal(ledgerItemIdentity(variant), '黑色皮带');
+    }
+    assert.notEqual(ledgerItemIdentity('皮带（黑色，已解下）'), ledgerItemIdentity('皮带（棕色，已解下）'));
+
+    let ledger = { time: '夜', todosAndPromises: [], characters: {
+        甲: { named: true, location: '卧室', wear: '白衬衫、西裤、黑色皮带', inventory: [], removedItemsLock: [] },
+    } };
+    ledger = applyStateChanges(ledger, { version: 1, baseRound: 1, changes: { characters: {
+        甲: { wear: '白衬衫、西裤', removedItemsLockAdd: ['黑色皮带（已解下放在沙发上）'] },
+    } } }, 2);
+    assert.deepEqual(ledger.characters.甲.removedItemsLock, ['黑色皮带（已解下放在沙发上）']);
+
+    // Model switch rewords the parenthetical explanation of the same belt.
+    ledger = applyStateChanges(ledger, { version: 1, baseRound: 2, changes: { characters: {
+        甲: { removedItemsLockAdd: ['黑色皮带（被他解下扔在床边）'] },
+    } } }, 3);
+    assert.deepEqual(ledger.characters.甲.removedItemsLock, ['黑色皮带（被他解下扔在床边）']);
+
+    // Mentioning the belt as unfastened/not worn inside wear must NOT unlock it.
+    ledger = applyStateChanges(ledger, { version: 1, baseRound: 3, changes: { characters: {
+        甲: { wear: '白衬衫、西裤（黑色皮带解开未系）' },
+    } } }, 4);
+    assert.deepEqual(ledger.characters.甲.removedItemsLock, ['黑色皮带（被他解下扔在床边）']);
+
+    // Re-wearing the belt unlocks it cleanly.
+    ledger = applyStateChanges(ledger, { version: 1, baseRound: 4, changes: { characters: {
+        甲: { wear: '白衬衫、西裤、黑色皮带' },
+    } } }, 5);
+    assert.deepEqual(ledger.characters.甲.removedItemsLock, []);
+});
+
+for (const placement of ['拎在手里', '拿在手里', '捧在手中', '握在手中', '夹在臂弯里', '塞进口袋', '叠在桌上', '摆在桌上', '搁在床头']) {
+    test(`item placement ${placement} updates one identity and unlocks on re-wear`, () => {
+        const original = '眼镜（编号1，已摘下）';
+        const variants = [`眼镜（编号1，${placement}）`, `眼镜（编号1${placement}）`, `眼镜：编号1，现${placement}`];
+        for (const variant of variants) assert.equal(ledgerItemIdentity(variant), ledgerItemIdentity(original));
+        assert.notEqual(ledgerItemIdentity(`眼镜（编号2${placement}）`), ledgerItemIdentity(original));
+
+        let ledger = mergeStateLedger({}, { characters: { 甲: {
+            named: true, wear: '白衬衫', inventory: [original], removedItemsLock: [],
+        } } }, 1);
+        for (const [index, variant] of variants.entries()) {
+            ledger = applyStateChanges(ledger, { version: 1, baseRound: index + 1, changes: { characters: {
+                甲: { inventoryAdd: [variant] },
+            } } }, index + 2);
+            assert.deepEqual(ledger.characters.甲.inventory, [variant]);
+        }
+        ledger = mergeStateLedger(ledger, { characters: { 甲: {
+            removedItemsLock: [original, variants[0]],
+        } } }, 5);
+        assert.deepEqual(ledger.characters.甲.inventory, []);
+        assert.deepEqual(ledger.characters.甲.removedItemsLock, [variants[0]]);
+        ledger = mergeStateLedger(ledger, { characters: { 甲: { wear: '白衬衫、戴上眼镜（编号1）' } } }, 6);
+        assert.deepEqual(ledger.characters.甲.removedItemsLock, []);
+    });
+}
+
+test('organization-like identity words and state-prefix boundaries remain distinct', () => {
+    const organizations = ['归真会', '锁匠协会', '洗星会', '收容局', '先锋会', '现代研究所', '仍光会', '自由港', '自由市', '被遗忘者协会'];
+    for (const organization of organizations) {
+        assert.equal(ledgerItemIdentity(`徽章（${organization}，已摘下放在桌上）`), `徽章(${organization})`);
+    }
+    const old = '徽章（编号1，红色，归真会，所有者甲，仪式专用，已摘下放在蓝色盒中）';
+    const latest = '徽章：已摘下的编号1，红色，归真会，所有者甲，仪式专用';
+    assert.equal(ledgerItemIdentity(old), ledgerItemIdentity(latest));
+    assert.equal(ledgerItemIdentity('现已解下的徽章（编号1）'), ledgerItemIdentity('徽章（编号1）'));
+    assert.equal(ledgerItemIdentity('先放在衣架上的徽章'), '徽章');
+    assert.equal(ledgerItemIdentity('徽章（编号1，红色）'), ledgerItemIdentity('徽章（编号1放在桌上的红色）'));
+    assert.notEqual(ledgerItemIdentity('徽章（归真会，所有者甲，仪式专用）'), ledgerItemIdentity('徽章（归真会，所有者乙，仪式专用）'));
+    assert.notEqual(ledgerItemIdentity('徽章（归真会，所有者甲，仪式专用）'), ledgerItemIdentity('徽章（锁匠协会，所有者甲，仪式专用）'));
+    assert.notEqual(ledgerItemIdentity('徽章（归真会，所有者甲，仪式专用）'), ledgerItemIdentity('徽章（归真会，所有者甲，日常佩戴）'));
+    assert.notEqual(ledgerItemIdentity('徽章（编号1，红色）'), ledgerItemIdentity('徽章（编号10，深红色）'));
+
+    let ledger = mergeStateLedger({}, { characters: { 甲: {
+        named: true, wear: '白衬衫', removedItemsLock: [],
+        inventory: organizations.map(name => `徽章（${name}）`),
+    } } }, 1);
+    ledger = applyStateChanges(ledger, { version: 1, baseRound: 1, changes: { characters: {
+        甲: { inventoryAdd: organizations.map(name => `徽章（${name}，现由蓝衣守卫保管）`) },
+    } } }, 2);
+    assert.deepEqual(ledger.characters.甲.inventory, organizations.map(name => `徽章（${name}，现由蓝衣守卫保管）`));
+    ledger = applyStateChanges(ledger, { version: 1, baseRound: 2, changes: { characters: {
+        甲: { inventoryRemove: ['徽章（先锋会）'] },
+    } } }, 3);
+    assert.deepEqual(ledger.characters.甲.inventory, organizations.filter(name => name !== '先锋会').map(name => `徽章（${name}，现由蓝衣守卫保管）`));
+});
+
+test('identity text containing 由 or 被 keeps numbered objects separate through updates and reload', () => {
+    const items = ['徽章（自由港编号1）', '徽章（自由港编号2）', '钥匙（自由港）', '钥匙（自由市）', '信物（被遗忘者协会）'];
+    for (const item of items) assert.equal(ledgerItemIdentity(item), item.replace('（', '(').replace('）', ')'));
+    assert.equal(ledgerItemIdentity('徽章（编号1由甲保管）'), ledgerItemIdentity('徽章（编号1）'));
+    assert.equal(ledgerItemIdentity('徽章（编号1被甲取下）'), ledgerItemIdentity('徽章（编号1）'));
+    let ledger = mergeStateLedger({}, { characters: { 甲: {
+        named: true, wear: '白衬衫', inventory: items, removedItemsLock: [],
+    } } }, 1);
+    assert.deepEqual(ledger.characters.甲.inventory, items);
+    ledger = applyStateChanges(ledger, { version: 1, baseRound: 1, changes: { characters: {
+        甲: { inventoryAdd: ['徽章（自由港编号1，现由守卫保管）'] },
+    } } }, 2);
+    assert.deepEqual(ledger.characters.甲.inventory, ['徽章（自由港编号1，现由守卫保管）', ...items.slice(1)]);
+    ledger = applyStateChanges(ledger, { version: 1, baseRound: 2, changes: { characters: {
+        甲: { removedItemsLockAdd: ['徽章（自由港编号1，已摘下）'] },
+    } } }, 3);
+    assert.deepEqual(ledger.characters.甲.inventory, items.slice(1));
+    const memory = createEmptyMemoryData();
+    memory.stateLedger = JSON.parse(JSON.stringify(ledger));
+    normalizeMemoryData(memory);
+    const reloaded = normalizeMemoryData(JSON.parse(JSON.stringify(memory)));
+    assert.deepEqual(reloaded.stateLedger.characters.甲.inventory, items.slice(1));
+    assert.deepEqual(reloaded.stateLedger.characters.甲.removedItemsLock, ['徽章（自由港编号1，已摘下）']);
+    assert.deepEqual(normalizeMemoryData(reloaded), memory);
+});
+
+test('state-side color, organization and temporary holder do not become item identity', () => {
+    const original = '徽章（编号1，红色，归真会，所有者甲，仪式专用，已摘下放在蓝色盒中）';
+    const moved = '徽章：仪式专用，所有者甲，归真会，编号1，红色，现由收容局的深红色手套守卫保管';
+    assert.equal(ledgerItemIdentity(original), ledgerItemIdentity(moved));
+    assert.equal(ledgerItemIdentity('徽章（编号1放在长裤口袋）'), ledgerItemIdentity('徽章（编号1放在客厅桌面）'));
+    assert.equal(ledgerItemIdentity('徽章（已摘下的编号1）'), ledgerItemIdentity('徽章（编号1，已摘下）'));
+
+    let ledger = mergeStateLedger({}, { characters: { 甲: {
+        named: true, wear: '白衬衫', inventory: [original], removedItemsLock: [],
+    } } }, 1);
+    ledger = applyStateChanges(ledger, { version: 1, baseRound: 1, changes: { characters: {
+        甲: { inventoryAdd: [moved] },
+    } } }, 2);
+    assert.deepEqual(ledger.characters.甲.inventory, [moved]);
+    ledger = applyStateChanges(ledger, { version: 1, baseRound: 2, changes: { characters: {
+        甲: { removedItemsLockAdd: [moved] },
+    } } }, 3);
+    assert.deepEqual(ledger.characters.甲.inventory, []);
+    assert.deepEqual(ledger.characters.甲.removedItemsLock, [moved]);
+    ledger = applyStateChanges(ledger, { version: 1, baseRound: 3, changes: { characters: {
+        甲: { wear: '白衬衫、戴上徽章（编号1，红色，归真会，所有者甲，仪式专用）' },
+    } } }, 4);
+    assert.deepEqual(ledger.characters.甲.removedItemsLock, []);
+});
+
+test('item identifiers re-wear only on exact number and color, then remain separate through reload', () => {
+    let ledger = mergeStateLedger({}, { characters: { 甲: {
+        named: true, wear: '白衬衫', inventory: [],
+        removedItemsLock: ['徽章（编号1，已摘下）', '徽章（编号10，已摘下）', '戒指（红色，已摘下）', '戒指（深红色，已摘下）'],
+    } } }, 1);
+    ledger = applyStateChanges(ledger, { version: 1, baseRound: 1, changes: { characters: {
+        甲: { wear: '白衬衫、戴上徽章（编号10）、戴上深红色戒指' },
+    } } }, 2);
+    assert.deepEqual(ledger.characters.甲.removedItemsLock, ['徽章（编号1，已摘下）', '戒指（红色，已摘下）']);
+    assert.deepEqual(ledger.characters.甲.inventory, []);
+    const memory = createEmptyMemoryData();
+    memory.stateLedger = JSON.parse(JSON.stringify(ledger));
+    normalizeMemoryData(memory);
+    const first = JSON.stringify(memory);
+    normalizeMemoryData(memory);
+    assert.equal(JSON.stringify(memory), first);
+    ledger = applyStateChanges(memory.stateLedger, { version: 1, baseRound: 2, changes: { characters: {
+        甲: { wear: '白衬衫、戴上徽章（编号1）、戴上红色戒指' },
+    } } }, 3);
+    assert.deepEqual(ledger.characters.甲.removedItemsLock, []);
+});
+
+test('ambiguous state-and-identity boundary keeps its original fragment', () => {
+    const fragment = '徽章（已放在会馆的特别纪念款）';
+    assert.equal(ledgerItemIdentity(fragment), '徽章(已放在会馆的特别纪念款)');
+    assert.notEqual(ledgerItemIdentity(fragment), ledgerItemIdentity('徽章（特别纪念款）'));
+});
+
 test('reported unanswered-player and atmosphere endings are stripped without losing actions', () => {
     assert.equal(sanitizeSummaryFlourish('阿斯塔解开外袍第一颗纽扣，维安诺（user）尚未回应。密会在火光中推向更深一层。'), '阿斯塔解开外袍第一颗纽扣。');
     assert.equal(sanitizeSummaryFlourish('守卫询问明日何时出发；旅人仍未答复。张力升腾。'), '守卫询问明日何时出发。');

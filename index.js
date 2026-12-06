@@ -2,8 +2,10 @@ import {
     DEFAULT_SETTINGS,
     numOr,
     createEmptyMemoryData,
-    buildMemorySaveBaseline,
+    buildMemoryUpdateBaseline,
     normalizeMemoryData,
+    reconcileMergeError,
+    MAX_SUMMARY_SAVE_CHARS,
     cleanMessageText,
     callIndependentLLM,
     fetchWithTimeout,
@@ -126,8 +128,10 @@ let stagedPendingSave = null;
 
 function overwriteMemoryData(target, source) {
     normalizedMemoryObjects.delete(target);
+    // Summary drafts must preserve independently completed raw-vector work.
+    const rawVectors = target.rawVectors;
     for (const key of Object.keys(target)) delete target[key];
-    Object.assign(target, clonePlainData(source));
+    Object.assign(target, clonePlainData(source), { rawVectors });
 }
 
 function getPendingSummarySave(ctx = getSTContext()) {
@@ -144,7 +148,7 @@ function getPendingSummarySave(ctx = getSTContext()) {
             && JSON.stringify(captureRecoveryMetadata(metadata)) !== JSON.stringify(pending.recoveryBefore))
         || (!staged && (pending.kind === 'state'
             ? !canRestoreStateDraft(memory, pending)
-            : buildMemorySaveBaseline(memory) !== pending.baseMemory))) {
+            : buildMemoryUpdateBaseline(memory) !== pending.baseMemory))) {
         deletePendingSave(metadata, pending);
         if (/^(?:摘要|状态)已生成，等待重试保存/.test(memory?.lastSummaryError?.message || "")) memory.lastSummaryError = null;
         return null;
@@ -187,8 +191,13 @@ function deletePendingSave(metadata, pending) {
 
 function retainPendingSummarySave(key, target, pending) {
     const { before, ...draft } = pending;
-    pendingSummarySaves.set(key, { ...draft, key, target, kind: 'summary',
-        baseMemory: buildMemorySaveBaseline(before) });
+    pendingSummarySaves.set(key, { ...draft, key, target, kind: pending.kind === 'merge' ? 'merge' : 'summary',
+        baseMemory: buildMemoryUpdateBaseline(before) });
+}
+
+function pendingSaveDescription(pending) {
+    return pending.kind === 'merge' ? '高层合并结果'
+        : '第 ' + pending.roundRange + ' 轮' + (pending.kind === 'state' ? '状态' : '摘要');
 }
 
 function savedStateFields(memory) {
@@ -228,7 +237,11 @@ async function retryPendingSummarySave() {
         if (!originalIsActive() || recoveryChatSignature(chat.slice(0, pending.endMessageId + 1)) !== pending.signature) {
             throw new Error("聊天内容或存档已切换，已取消本次重试保存");
         }
-        if (result.status !== CHAT_PERSISTENCE_STATUS.confirmed) await saveChatMemory();
+        if (result.status === CHAT_PERSISTENCE_STATUS.confirmed) {
+            confirmedMemories.set(metadata, clonePlainData(expectedFields.tiandao_memory));
+        } else {
+            await saveChatMemory();
+        }
         if (!originalIsActive()) {
             const error = new Error("聊天已切换，无法确认原聊天的保存结果");
             error.persistenceStatus = CHAT_PERSISTENCE_STATUS.unknown;
@@ -236,7 +249,7 @@ async function retryPendingSummarySave() {
         }
         deletePendingSave(metadata, pending);
         if (originalIsActive()) {
-            updateStatusBar('✅ 第 ' + pending.roundRange + ' 轮' + (pending.kind === 'state' ? '状态' : '摘要') + '已保存；本次没有调用 API');
+            updateStatusBar('✅ ' + pendingSaveDescription(pending) + '已保存；本次没有调用 API');
             await refreshPromptInjection('', { skipRetrieval: true }).catch(() => {});
         }
         return true;
@@ -245,13 +258,13 @@ async function retryPendingSummarySave() {
         const sourceMatches = recoveryChatSignature(chat.slice(0, pending.endMessageId + 1)) === pending.signature;
         const stillPending = stateOnly
             ? pendingStateSaves.get(pending.key) === pending && getStateLedgerCursor(target).endMessageId === pending.endMessageId
-            : pendingSummarySaves.get(pending.key) === pending && buildMemorySaveBaseline(target) === buildMemorySaveBaseline(pending.draft);
+            : pendingSummarySaves.get(pending.key) === pending && buildMemoryUpdateBaseline(target) === buildMemoryUpdateBaseline(pending.draft);
         const canRetry = stillPending && (sourceMatches || !originalIsActive());
         if (stillPending) apply(before);
         if (pending.recoveryDraft && JSON.stringify(captureRecoveryMetadata(metadata)) === JSON.stringify(pending.recoveryDraft)) {
             applyRecoveryMetadata(metadata, recoveryBefore);
         }
-        if (!stateOnly && canRetry) {
+        if (!stateOnly && pending.kind !== 'merge' && canRetry) {
             target.lastSummaryError = { message: '摘要已生成，等待重试保存：' + String(error.message || error), roundNumber: pending.roundNumber, at: Date.now() };
         } else if (!canRetry) deletePendingSave(metadata, pending);
         if (originalIsActive() && canRetry) updateStatusBar('❌ 保存仍未成功，生成结果已保留；可再次重试保存', true);
@@ -1308,6 +1321,7 @@ async function resummarizeRoundInPlace(
     groupTurns = null,
     sourceMemory = memoryData,
 ) {
+    const sourceSignature = recoveryChatSignature(chat.slice(0, msgIdx + 1));
     const turn = Array.isArray(groupTurns) && groupTurns.length > 1
         ? await buildL0GroupSummaryInput(chat, groupTurns, settings, ctx)
         : await buildTurnSummaryInput(chat, msgIdx, settings, ctx, precomputedTurn);
@@ -1346,11 +1360,13 @@ async function resummarizeRoundInPlace(
     const replacement = await summarizeSingleTurn(settings, working, {
         ...turn,
         summaryOnly: Boolean(memoryData.stateSync),
+        recoverMergeErrors: false,
         memoryAlreadyNormalized: true,
         shouldCommit: () =>
             isCurrentChat(chatKey)
             && epoch === summaryEpoch
             && !signal?.aborted
+            && recoveryChatSignature(chat.slice(0, msgIdx + 1)) === sourceSignature
             && sourceMemory === currentMemoryReference()
             && (Array.isArray(groupTurns) && groupTurns.length > 0
                 ? groupTurns.every(item => chat[item.idx] === item.msg)
@@ -1360,6 +1376,7 @@ async function resummarizeRoundInPlace(
         signal,
     });
     if (!replacement) return false;
+    delete replacement.mergeStatus;
     replaceL0Entry(memoryData, target, replacement);
     refreshLedgerFromLatestL0(memoryData);
     return true;
@@ -1435,9 +1452,9 @@ function runStoryResummarize(turns, {
     )) return null;
     const before = clonePlainData(memoryData);
     const recoveryBefore = captureRecoveryMetadata(metadata);
-    const checkpoint = checkpointBeforeChange("重新总结第 " + fromRound + "-" + toRound + " 轮", memoryData);
-    if (!checkpoint) return null;
-    const recoveryDraft = captureRecoveryMetadata(metadata);
+    const stageCheckpoint = prepareRecoveryCheckpoint("重新总结第 " + fromRound + "-" + toRound + " 轮", memoryData);
+    if (!stageCheckpoint) return null;
+    let checkpoint = null;
     const working = clonePlainData(before);
     const saveKey = getStateSaveKey(ctx);
     const epoch = summaryEpoch;
@@ -1491,23 +1508,29 @@ function runStoryResummarize(turns, {
             else failure = error;
         }
         if (!valid()) return;
-        if (completedRounds === 0) {
-            updateStatusBar(cancelled ? "⏸️ 已停止重新总结，原记忆已保留" : "❌ 重新总结未完成：" + String(failure?.message || "没有生成有效摘要"), !cancelled);
+        if (cancelled || failure || !rebuiltSuccessfully || completedRounds !== resummarizeTurns.length) {
+            updateStatusBar(cancelled
+                ? "⏸️ 已停止重新总结，原记忆已保留"
+                : "❌ 重新总结未完成，原记忆已保留：" + String(failure?.message || "高层重建未完成"), !cancelled);
             return;
         }
         normalizeMemoryData(working);
         working.lastSummaryError = null;
-        if (buildMemorySaveBaseline(memoryData) !== buildMemorySaveBaseline(before)) {
+        working.lastMergeError = null;
+        if (buildMemoryUpdateBaseline(memoryData) !== buildMemoryUpdateBaseline(before)) {
             updateStatusBar("⚠️ 当前记忆已变化，生成结果未覆盖当前存档", true);
             return;
         }
+        checkpoint = stageCheckpoint();
+        if (!checkpoint) return;
+        const recoveryDraft = captureRecoveryMetadata(metadata);
         const draft = clonePlainData(working);
         overwriteMemoryData(memoryData, draft);
         try {
             await saveChatMemory();
             saved = true;
         } catch (error) {
-            if (metadata.tiandao_memory === memoryData && buildMemorySaveBaseline(memoryData) === buildMemorySaveBaseline(draft)) {
+            if (metadata.tiandao_memory === memoryData && buildMemoryUpdateBaseline(memoryData) === buildMemoryUpdateBaseline(draft)) {
                 overwriteMemoryData(memoryData, before);
                 const sourceMatches = recoveryChatSignature(chat.slice(0, endMessageId + 1)) === signature;
                 if (sourceMatches || !matchesMemoryOperation(chatKey, metadata)) {
@@ -1527,17 +1550,12 @@ function runStoryResummarize(turns, {
         if (!valid()) return;
         updateFloatingWidgetUI();
         renderStoryTimeline();
-        const complete = rebuiltSuccessfully && !cancelled && !failure;
-        if (complete) runRawVectorSync(chat, memoryData);
-        const status = complete
-            ? `已重新总结第 ${fromRound}-${toRound} 轮`
-            : `已${cancelled ? "停止" : "保存部分结果"}：完成 ${completedRounds}/${resummarizeTurns.length} 轮；未完成轮次保留原摘要`;
-        updateStatusBar((previewError || failure ? "⚠️ " : cancelled ? "⏸️ " : "✅ ") + status
-            + (failure ? "；" + String(failure.message || failure) : "")
-            + (previewError ? "；存档已保存，但预览刷新失败" : ""), Boolean(previewError || failure));
+        runRawVectorSync(chat, memoryData);
+        updateStatusBar((previewError ? "⚠️ " : "✅ ") + `已重新总结第 ${fromRound}-${toRound} 轮`
+            + (previewError ? "；存档已保存，但预览刷新失败" : ""), Boolean(previewError));
     }, title);
     job.finally(() => {
-        if (!saved) checkpoint.rollback();
+        if (!saved) checkpoint?.rollback();
         unmarkSummaryChat(chatKey, summaryChatToken);
         if (button) button.disabled = false;
         if (task) finishSummaryTask(task);
@@ -1768,12 +1786,15 @@ function scheduleRestoredSwipePreview() {
  */
 let rawVectorSyncBusy = false;
 let rawVectorSyncPending = false;
+let rawVectorSyncCompletion = Promise.resolve();
 async function runRawVectorSync(chat, memoryData, { maxMessages = 24 } = {}) {
     let settings = getSettings();
     if (!settings.enabled || !rawVectorMemoryActive(settings)) return;
     // 同步进行中又有归档登记时不丢弃请求：结束后用当前聊天状态补跑一轮。
     if (rawVectorSyncBusy) { rawVectorSyncPending = true; return; }
     rawVectorSyncBusy = true;
+    let finishSync;
+    rawVectorSyncCompletion = new Promise(resolve => { finishSync = resolve; });
     try {
         for (;;) {
             rawVectorSyncPending = false;
@@ -1800,6 +1821,7 @@ async function runRawVectorSync(chat, memoryData, { maxMessages = 24 } = {}) {
         if (error?.name !== "AbortError") console.warn("[溯微] 原文向量同步失败:", error?.name || "unknown");
     } finally {
         rawVectorSyncBusy = false;
+        finishSync();
     }
 }
 
@@ -1908,7 +1930,8 @@ function enqueueLiveStateUpdates(chat, upToIndex, options = {}) {
                 const groups = groupAiTurnsForL0(collectPendingAiTurns(chat, memory.lastProcessedMessageId, upToIndex, settings.includeNativeHidden), resolveL0RoundsPerSummary(settings), true);
                 for (const group of groups) {
                     if (!valid() || signal.aborted) return;
-                    if (!await processSingleAiTurn(group.at(-1).idx, false, { ctx, chat, chatKey, epoch, memoryData: memory, summaryTask: task, groupTurns: group })) return;
+                    const result = await processSingleAiTurn(group.at(-1).idx, false, { ctx, chat, chatKey, epoch, memoryData: memory, summaryTask: task, groupTurns: group });
+                    if (!result || result.mergeFailed) return;
                 }
             }
             if (!valid() || signal.aborted || currentMemoryReference() !== memory) return;
@@ -2022,8 +2045,10 @@ async function processSingleAiTurn(targetMessageId, isManual = false, options = 
     const firstTurn = groupTurns[0];
     const memoryData = options.memoryData || getChatMemory();
     if (memoryData.lastProcessedMessageId >= msgIdx) return true;
+    const sourceSignature = recoveryChatSignature(chat.slice(0, msgIdx + 1));
     const summaryInput = await buildL0GroupSummaryInput(chat, groupTurns, settings, ctx);
-    if (!isCurrentChat(chatKey) || epoch !== summaryEpoch || activeSummaryChats.has(chatKey)) return false;
+    if (!isCurrentChat(chatKey) || epoch !== summaryEpoch || activeSummaryChats.has(chatKey)
+        || recoveryChatSignature(chat.slice(0, msgIdx + 1)) !== sourceSignature) return false;
     if (memoryData.lastProcessedMessageId >= msgIdx) return true;
     if (!summaryInput) {
         // 空回复无需调用 API，但必须推进游标，避免后台队列永远卡在同一楼。
@@ -2061,7 +2086,6 @@ async function processSingleAiTurn(targetMessageId, isManual = false, options = 
         });
     updateFloatingWidgetUI();
     const beforeSummary = clonePlainData(memoryData);
-    const sourceSignature = recoveryChatSignature(chat.slice(0, msgIdx + 1));
     let savingGeneratedSummary = false;
     try {
         updateStatusBar(`⏳ 正在总结第 ${roundRange} 轮对话并更新状态账本...`);
@@ -2089,7 +2113,8 @@ async function processSingleAiTurn(targetMessageId, isManual = false, options = 
                 && (isManual || getSettings().enabled)
                 && !signal?.aborted
                 && currentMemoryReference() === memoryData
-                && groupTurns.every(turn => chat[turn.idx] === turn.msg),
+                && groupTurns.every(turn => chat[turn.idx] === turn.msg)
+                && recoveryChatSignature(chat.slice(0, msgIdx + 1)) === sourceSignature,
             signal,
         });
         if (!result) {
@@ -2119,9 +2144,11 @@ async function processSingleAiTurn(targetMessageId, isManual = false, options = 
             runRawVectorSync(chat, memoryData);
         }
         if (isCurrentChat(chatKey)) {
-            updateStatusBar(`✅ 第 ${roundRange} 轮已归档为 L0`);
+            updateStatusBar(result.mergeStatus === 'failed' || result.mergeStatus === 'deferred'
+                ? `⚠️ 第 ${roundRange} 轮 L0 已保存，高层合并待重试`
+                : `✅ 第 ${roundRange} 轮已归档为 L0`);
         }
-        return true;
+        return result.mergeStatus === 'failed' ? { archived: true, mergeFailed: true } : true;
     } catch (err) {
         if (savingGeneratedSummary) {
             const metadata = ctx.chatMetadata || window.chat_metadata;
@@ -2136,11 +2163,13 @@ async function processSingleAiTurn(targetMessageId, isManual = false, options = 
             return false;
         }
 
-        if (signal?.aborted || err?.name === "AbortError") {
+        if (signal?.aborted || err?.name === "AbortError" || epoch !== summaryEpoch
+            || currentMemoryReference() !== memoryData
+            || recoveryChatSignature(chat.slice(0, msgIdx + 1)) !== sourceSignature) {
             if (isCurrentChat(chatKey)) {
                 updateStatusBar(task?.cancelDetail
                     ? `⏸️ ${task.cancelDetail}，旧总结已停止`
-                    : "⏸️ 总结已停止");
+                    : "⏸️ 总结已停止：聊天内容或任务已变化");
             }
             return false;
         }
@@ -2236,7 +2265,7 @@ function enqueuePendingAiTurns(chat, upToIndex, options = {}) {
                     summaryTask: task,
                     groupTurns: group,
                 });
-                if (!ok) return;
+                if (!ok || ok.mergeFailed) return;
                 if (isSummaryTaskCancelled(task)) {
                     stopped = true;
                     return;
@@ -2371,7 +2400,7 @@ function renderStoryRecoveryState(memoryData = getChatMemory(), pendingOverride 
     const pendingSave = getPendingSummarySave();
     if (pendingSave) {
         box.style.display = 'flex';
-        messageEl.textContent = '第 ' + pendingSave.roundRange + ' 轮' + (pendingSave.kind === 'state' ? '状态' : '摘要') + '已生成，但尚未写入存档。重试只保存已有结果，不调用总结 API；刷新页面前请先保存成功。';
+        messageEl.textContent = pendingSaveDescription(pendingSave) + '已生成，但尚未写入存档。重试只保存已有结果，不调用 API；刷新页面前请先保存成功。';
         if (recoverBtn) { recoverBtn.textContent = '重试保存（不调用 API）'; recoverBtn.disabled = recoveryBusy; recoverBtn.style.display = 'inline-flex'; }
         const dismiss = document.getElementById('tiandao_story_dismiss_error_btn');
         if (dismiss) dismiss.style.display = 'none';
@@ -2383,6 +2412,20 @@ function renderStoryRecoveryState(memoryData = getChatMemory(), pendingOverride 
         ? (pendingOverride || getPendingBacklog(getSTContext().chat || [], memoryData))
         : [];
     const error = activeChat ? memoryData.lastSummaryError : null;
+    const mergeError = activeChat ? memoryData.lastMergeError : null;
+    if (mergeError && !error) {
+        box.style.display = 'flex';
+        const target = mergeError.level === 4 ? '远史' : 'L' + mergeError.level;
+        messageEl.textContent = 'L0 已保存，' + target + '（第 ' + mergeError.roundRange + ' 轮）合并待重试：' + String(mergeError.message || '合并未完成').slice(0, 120);
+        if (recoverBtn) {
+            recoverBtn.textContent = '重试合并';
+            recoverBtn.disabled = memoryOperationBusy();
+            recoverBtn.style.display = 'inline-flex';
+        }
+        const dismiss = document.getElementById('tiandao_story_dismiss_error_btn');
+        if (dismiss) dismiss.style.display = 'none';
+        return;
+    }
     const settings = getSettings();
     const l0Chunk = resolveL0RoundsPerSummary(settings);
     const hasHistoricalGaps = pending.some(turn => turn.idx <= memoryData.lastProcessedMessageId);
@@ -2414,11 +2457,93 @@ function renderStoryRecoveryState(memoryData = getChatMemory(), pendingOverride 
     }
 }
 
+function retryHierarchyMerges() {
+    if (getPendingSummarySave()) return retryPendingSummarySave();
+    const ctx = getSTContext();
+    if (!isActiveChatContext(ctx) || memoryOperationBusy()) return null;
+    const metadata = ctx.chatMetadata || window.chat_metadata;
+    const memoryData = getChatMemory();
+    if (!memoryData.lastMergeError) return null;
+    const chat = ctx.chat || [];
+    const chatKey = getChatKey(ctx);
+    const saveKey = getStateSaveKey(ctx);
+    const epoch = summaryEpoch;
+    const originalIsActive = captureChatSaveIdentity(ctx, metadata);
+    const before = clonePlainData(memoryData);
+    const baseline = buildMemoryUpdateBaseline(before);
+    const endMessageId = Math.max(memoryData.lastProcessedMessageId, getStateLedgerCursor(memoryData).endMessageId);
+    const signature = recoveryChatSignature(chat.slice(0, endMessageId + 1));
+    const valid = () => originalIsActive() && epoch === summaryEpoch
+        && buildMemoryUpdateBaseline(memoryData) === baseline
+        && recoveryChatSignature(chat.slice(0, endMessageId + 1)) === signature;
+    const pendingToken = Symbol('merge-retry');
+    pendingHierarchyEdits.set(chatKey, pendingToken);
+    updateFloatingWidgetUI();
+    const job = enqueueBackgroundSummary(async () => {
+        if (!valid()) return false;
+        const task = await acquireSummaryTask({ label: '重试高层合并', total: 1, canCancel: true }, valid);
+        if (!task) return false;
+        const signal = task.controller.signal;
+        const token = markSummaryChat(chatKey);
+        const working = clonePlainData(before);
+        let saving = false;
+        let draft = null;
+        try {
+            updateSummaryTask(task, { current: 1, detail: '从现有层级继续合并，不重新生成 L0' });
+            const result = await checkAndCascadeMerge(getSettings(), working, {
+                signal, recoverMergeErrors: true, shouldCommit: () => valid() && !signal.aborted,
+            });
+            if (!valid() || signal.aborted) return false;
+            draft = clonePlainData(working);
+            overwriteMemoryData(memoryData, draft);
+            saving = true;
+            await saveChatMemory();
+            saving = false;
+            if (!originalIsActive() || epoch !== summaryEpoch) return false;
+            await refreshPromptInjection('', { skipRetrieval: true }).catch(() => {});
+            if (!originalIsActive() || epoch !== summaryEpoch) return false;
+            syncHiddenMessagesState();
+            updateStatusBar(result.status === 'failed'
+                ? '⚠️ 已保存合并进度，高层合并仍待重试'
+                : result.status === 'blocked'
+                    ? '⚠️ 当前归档不满足连续合并条件，已保留源条目'
+                    : '✅ 高层合并完成；已有 L0 未重新生成');
+            return result.status !== 'failed';
+        } catch (error) {
+            if (saving && metadata?.tiandao_memory === memoryData
+                && buildMemoryUpdateBaseline(memoryData) === buildMemoryUpdateBaseline(draft)) {
+                overwriteMemoryData(memoryData, before);
+                if (recoveryChatSignature(chat.slice(0, endMessageId + 1)) === signature || !originalIsActive()) {
+                    retainPendingSummarySave(saveKey, memoryData, { before, draft, signature, endMessageId,
+                        kind: 'merge', roundNumber: before.lastProcessedRound, roundRange: before.lastMergeError.roundRange });
+                }
+                if (originalIsActive()) updateStatusBar('❌ 高层合并结果已生成但保存未确认；请重试保存，不会重新调用 API', true);
+                return false;
+            }
+            if (originalIsActive() && epoch === summaryEpoch) {
+                updateStatusBar(signal.aborted || error?.name === 'AbortError'
+                    ? '⏸️ 已停止合并，原记忆已保留'
+                    : '❌ 重试合并失败：' + memoryOperationError(error), !signal.aborted && error?.name !== 'AbortError');
+            }
+            return false;
+        } finally {
+            unmarkSummaryChat(chatKey, token);
+            finishSummaryTask(task);
+            if (originalIsActive()) updateFloatingWidgetUI();
+        }
+    }, '重试高层合并');
+    return job.finally(() => {
+        if (pendingHierarchyEdits.get(chatKey) === pendingToken) pendingHierarchyEdits.delete(chatKey);
+        if (originalIsActive()) updateFloatingWidgetUI();
+    });
+}
+
 function recoverPendingSummaries() {
     if (getPendingSummarySave()) return retryPendingSummarySave();
     const ctx = getSTContext();
     const chat = ctx.chat || [];
     const memoryData = getChatMemory();
+    if (memoryData.lastMergeError && !memoryData.lastSummaryError) return retryHierarchyMerges();
     const pending = getPendingBacklog(chat, memoryData);
     if (pending.length === 0) {
         updateStatusBar("✅ 当前没有待补的历史轮次");
@@ -4104,6 +4229,7 @@ function renderFloatingWidgetUI({ forceLedger = false } = {}) {
     const pendingBacklog = getPendingBacklog(getSTContext().chat || [], memoryData);
     const pendingBacklogCount = pendingBacklog.length;
     const summaryError = isActiveChatContext(getSTContext()) ? memoryData.lastSummaryError : null;
+    const mergeError = isActiveChatContext(getSTContext()) ? memoryData.lastMergeError : null;
     const l0Chunk = resolveL0RoundsPerSummary(settings);
 
     if (badge) {
@@ -4115,16 +4241,18 @@ function renderFloatingWidgetUI({ forceLedger = false } = {}) {
         const badgeText = getPendingSummarySave()
             ? "待保存"
             : !settings.enabled
-            ? "已暂停"
-            : (isBackfilling && activeBackfillChatKey === getChatKey()
-                ? "回溯中"
-                : (activeSummaryChats.has(getChatKey())
-                    ? "整理中"
-                    : (summaryError
-                        ? (pendingBacklogCount > 0 ? `重试 ${pendingBacklogCount}/${l0Chunk}` : "需检查")
-                        : (pendingBacklogCount > 0
-                            ? pendingLabel
-                            : (memoryData.lastProcessedRound > 0 ? `第${memoryData.lastProcessedRound}轮` : "就绪")))));
+                ? "已暂停"
+                : isBackfilling && activeBackfillChatKey === getChatKey()
+                    ? "回溯中"
+                    : activeSummaryChats.has(getChatKey())
+                        ? "整理中"
+                        : summaryError
+                            ? (pendingBacklogCount > 0 ? `重试 ${pendingBacklogCount}/${l0Chunk}` : "需检查")
+                            : mergeError
+                                ? "待合并"
+                                : pendingBacklogCount > 0
+                                    ? pendingLabel
+                                    : memoryData.lastProcessedRound > 0 ? `第${memoryData.lastProcessedRound}轮` : "就绪";
         badge.textContent = badgeText;
     }
     if (pill) {
@@ -4788,7 +4916,7 @@ function findHierarchyEditSource(levels, level, item) {
     return null;
 }
 
-async function rebuildHierarchyLevelsFromL0(settings, memoryData, textOverrides, signal) {
+async function rebuildHierarchyLevelsFromL0(settings, memoryData, textOverrides, signal, shouldCommit = null) {
     const l0Entries = (memoryData.archivePool || [])
         .filter(entry => entry && entry.level === 0)
         .sort((a, b) =>
@@ -4807,9 +4935,10 @@ async function rebuildHierarchyLevelsFromL0(settings, memoryData, textOverrides,
 
     const working = createEmptyMemoryData();
     working.stateLedger = clonePlainData(memoryData.stateLedger);
-    working.levels = { 0: l0Entries };
+    working.levels = { 0: l0Entries.slice() };
     working.archivePool = l0Entries;
-    await checkAndCascadeMerge(settings, working, { signal });
+    const result = await checkAndCascadeMerge(settings, working, { signal, shouldCommit, recoverMergeErrors: false });
+    if (result.status !== 'complete') throw new Error(result.error?.message || '归档不满足连续重建条件，已保留原摘要');
 
     const rebuilt = {};
     const maxLevel = Math.max(
@@ -4837,8 +4966,20 @@ async function rebuildHierarchyLevelsFromL0(settings, memoryData, textOverrides,
 function startHierarchyRebuildTransaction({
     draft, memoryData, chatKey, metadata, epoch, stageCheckpoint, textOverrides, targetLevel, roundRange,
 }) {
-    const isActive = () => matchesMemoryOperation(chatKey, metadata);
-    const isCurrent = () => isActive() && epoch === summaryEpoch && currentMemoryReference() === memoryData;
+    const ctx = getSTContext();
+    const chat = ctx.chat || [];
+    const saveKey = getStateSaveKey(ctx);
+    const before = clonePlainData(memoryData);
+    const baseline = buildMemoryUpdateBaseline(before);
+    const recoveryBefore = captureRecoveryMetadata(metadata);
+    const endMessageId = Math.max(memoryData.lastProcessedMessageId, getStateLedgerCursor(memoryData).endMessageId);
+    const signature = recoveryChatSignature(chat.slice(0, endMessageId + 1));
+    const loadEpoch = chatLoadEpoch;
+    const isActive = () => loadEpoch === chatLoadEpoch && matchesMemoryOperation(chatKey, metadata)
+        && getSTContext().chat === chat;
+    const isCurrent = () => isActive() && epoch === summaryEpoch && currentMemoryReference() === memoryData
+        && buildMemoryUpdateBaseline(memoryData) === baseline
+        && recoveryChatSignature(chat.slice(0, endMessageId + 1)) === signature;
     const token = Symbol();
     pendingHierarchyEdits.set(chatKey, token);
     updateFloatingWidgetUI();
@@ -4853,7 +4994,7 @@ function startHierarchyRebuildTransaction({
             updateSummaryTask(task, { current: 0, detail: "正在从 L0 摘要重建 L1～L3 与远史" });
             let rebuiltLevels;
             try {
-                rebuiltLevels = await rebuildHierarchyLevelsFromL0(getSettings(), draft, textOverrides, signal);
+                rebuiltLevels = await rebuildHierarchyLevelsFromL0(getSettings(), draft, textOverrides, signal, isCurrent);
             } catch (error) {
                 if (!isActive()) return;
                 if (signal.aborted || error?.name === "AbortError") {
@@ -4883,13 +5024,31 @@ function startHierarchyRebuildTransaction({
                 }
             }
 
+            if (rawVectorSyncBusy) {
+                let stopWaiting;
+                const stopped = new Promise(resolve => {
+                    stopWaiting = resolve;
+                    signal.addEventListener('abort', stopWaiting, { once: true });
+                });
+                try { await Promise.race([rawVectorSyncCompletion, stopped]); }
+                finally { signal.removeEventListener('abort', stopWaiting); }
+            }
+            if (!isCurrent() || signal.aborted) return;
             Object.assign(draft, rebuiltLevels);
+            draft.lastMergeError = null;
+            draft.rawVectors = clonePlainData(memoryData.rawVectors);
             const checkpoint = stageCheckpoint();
             if (!checkpoint) return;
+            const recoveryDraft = captureRecoveryMetadata(metadata);
             try {
                 await saveReplacementMemory(checkpoint, draft);
             } catch (error) {
-                if (isActive()) updateStatusBar("❌ 保存重建结果失败，已在当前页面保留原摘要：" + memoryOperationError(error), true);
+                if (metadata?.tiandao_memory === memoryData && buildMemoryUpdateBaseline(memoryData) === baseline
+                    && (recoveryChatSignature(chat.slice(0, endMessageId + 1)) === signature || !isActive())) {
+                    retainPendingSummarySave(saveKey, memoryData, { before, draft, signature, endMessageId,
+                        kind: 'merge', roundNumber: before.lastProcessedRound, roundRange, recoveryBefore, recoveryDraft });
+                }
+                if (isActive()) updateStatusBar("❌ 保存重建结果未确认；原摘要已保留，请重试保存，不会重新调用 API：" + memoryOperationError(error), true);
                 return;
             }
             await reportSavedMemoryChange(isActive, checkpoint, `已修改第 ${roundRange} 轮，并重建高层摘要`);
@@ -4910,9 +5069,13 @@ window.tiandaoSaveStoryEntry = async (lvl, idx) => {
         window.tiandaoCancelStoryEntry();
         return;
     }
-    const newText = ta.value.trim();
-    if (!newText) {
+    const newText = ta.value;
+    if (!newText.trim()) {
         updateStatusBar("⚠️ 剧情总结内容不能为空", true);
+        return;
+    }
+    if (newText.length > MAX_SUMMARY_SAVE_CHARS) {
+        updateStatusBar(`⚠️ 剧情总结最多 ${MAX_SUMMARY_SAVE_CHARS} 字符，当前 ${newText.length} 字符；内容未保存`, true);
         return;
     }
     const ctx = getSTContext();
@@ -4948,6 +5111,7 @@ window.tiandaoSaveStoryEntry = async (lvl, idx) => {
         if (!entry) continue;
         entry.text = newText;
     }
+    reconcileMergeError(draft);
     const epoch = ++summaryEpoch;
     storyEditingKey = null;
     storyEditingId = null;
@@ -5198,6 +5362,7 @@ async function scanChatHistory(backfillBtn) {
             },
             onChunkSaved: async () => {
                 if (!isCurrentChat(backfillChatKey) || currentMemoryReference() !== memoryData) throw new Error("聊天已切换，进度等待原存档重试保存");
+                memoryData.lastSummaryError = null;
                 await saveChatMemory();
                 await refreshPromptInjection().catch(() => {});
             },
@@ -5227,11 +5392,13 @@ async function scanChatHistory(backfillBtn) {
         syncHiddenMessagesState();
         updateFloatingWidgetUI();
         const unprocessed = Math.max(0, missing.length - result.processedCount);
-        updateStatusBar(result.aborted
-            ? `⏸️ 已暂停，当前已处理 ${result.processedCount} 轮；再次点击可继续。`
-            : (unprocessed > 0 && completeOnly
-                ? `✅ 已扫描 ${result.processedCount} 轮；余下 ${unprocessed} 轮未满 ${l0Chunk} 轮。`
-                : `✅ 存量历史按轮次扫描构建完成！`));
+        updateStatusBar(result.mergeFailed
+            ? `⚠️ 已保存 ${result.processedCount} 轮 L0，高层合并待重试；本次扫描已停止。`
+            : result.aborted
+                ? `⏸️ 已暂停，当前已处理 ${result.processedCount} 轮；再次点击可继续。`
+                : (unprocessed > 0 && completeOnly
+                    ? `✅ 已扫描 ${result.processedCount} 轮；余下 ${unprocessed} 轮未满 ${l0Chunk} 轮。`
+                    : `✅ 存量历史按轮次扫描构建完成！`));
     } catch (e) {
         if (e?.code === "MEMORY_SAVE_FAILED") {
             if (isCurrentChat(backfillChatKey) && currentMemoryReference() === memoryData) {

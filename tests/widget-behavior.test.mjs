@@ -96,7 +96,7 @@ function harness({ renderTimeline = false, nativeSync = false, events = false } 
     scope.messages = messages;
     scope.renderTimeline = renderTimeline;
     scope.nativeSync = nativeSync; scope.registerEvents = events;
-    vm.runInContext(source + '\nconst nativeSyncHidden = syncHiddenMessagesState; updateFloatingWidgetUI = () => { if (renderTimeline) renderStoryTimeline(); }; renderRecoveryPoints = () => {}; if (!renderTimeline) renderStoryTimeline = () => {}; if (!nativeSync) syncHiddenMessagesState = () => {}; updateStatusBar = text => messages.push(text); globalThis.api = { scanChatHistory, runStoryResummarize, resummarizeStoryRange, getPendingBacklog, buildResummarizePlan, resummarizeRoundInPlace, refreshLedgerFromLatestL0, enqueueLiveStateUpdates, processSingleAiTurn, refreshPromptInjection, retryPendingSummarySave, getPendingSummarySave, recoverPendingSummaries, renderStoryRecoveryState, invalidateActiveSummaryWork, syncLegacyHidden: nativeSyncHidden, saveChatMemory, registerMemoryEvents, flushVisibility: () => visibilitySaveQueue, getCachedRoundIndex, interceptor: globalThis.tiandaoMemoryInterceptor, requestSummaryTaskStop, checkpointBeforeChange, importMemoryJsonFile, restoreSelectedRecovery, buildTimelineHtml, buildLedgerHtml, getLedgerFreshness, invalidateRoundIndexCache, updateTodoCompletion, deleteLedgerItem, memoryOperationBusy, clearCurrentChatMemory, saveStoryEntry: window.tiandaoSaveStoryEntry, preview: () => lastInjectionPreview, setScope: value => {storyMemoryScope=value}, setSearch: value => {storySearchQuery=value} }; if (registerEvents) registerMemoryEvents();', scope);
+    vm.runInContext(source + '\nconst nativeSyncHidden = syncHiddenMessagesState; updateFloatingWidgetUI = () => { if (renderTimeline) renderStoryTimeline(); }; renderRecoveryPoints = () => {}; if (!renderTimeline) renderStoryTimeline = () => {}; if (!nativeSync) syncHiddenMessagesState = () => {}; updateStatusBar = text => messages.push(text); globalThis.api = { scanChatHistory, runStoryResummarize, resummarizeStoryRange, getPendingBacklog, buildResummarizePlan, resummarizeRoundInPlace, refreshLedgerFromLatestL0, enqueueLiveStateUpdates, enqueuePendingAiTurns, processSingleAiTurn, refreshPromptInjection, retryPendingSummarySave, retryHierarchyMerges, getPendingSummarySave, recoverPendingSummaries, renderStoryRecoveryState, invalidateActiveSummaryWork, syncLegacyHidden: nativeSyncHidden, saveChatMemory, registerMemoryEvents, flushVisibility: () => visibilitySaveQueue, getCachedRoundIndex, interceptor: globalThis.tiandaoMemoryInterceptor, requestSummaryTaskStop, checkpointBeforeChange, importMemoryJsonFile, restoreSelectedRecovery, buildTimelineHtml, buildLedgerHtml, getLedgerFreshness, invalidateRoundIndexCache, updateTodoCompletion, deleteLedgerItem, memoryOperationBusy, clearCurrentChatMemory, saveStoryEntry: window.tiandaoSaveStoryEntry, preview: () => lastInjectionPreview, setScope: value => {storyMemoryScope=value}, setSearch: value => {storySearchQuery=value} }; if (registerEvents) registerMemoryEvents();', scope);
     return { api: scope.api, nodes, readers, messages, current: () => current, switchTo: value => { installStorage(value); current = value; },
         persist: value => persisted.set(contextKey(current), structuredClone(value || current.chatMetadata)),
         emit: (name, ...args) => eventSource.emit(name, ...args), nativeSaves: () => nativeSaves, swipeRefreshes: () => swipeRefreshes,
@@ -343,6 +343,183 @@ function mockSummary(t, h) {
         return new Response(JSON.stringify({ choices: [{ message: { content: JSON.stringify({ l0_summary: '守卫答应保管铜钥匙。', keywords: [], stateLedger: {} }) } }] }), { headers: { 'Content-Type': 'application/json' } });
     });
     return () => calls;
+}
+
+function mergeJsonResponse(text = '景和三年春，守卫接下铜钥匙。') {
+    return new Response(JSON.stringify({ choices: [{ message: { content: text } }] }), {
+        headers: { 'Content-Type': 'application/json' },
+    });
+}
+function hierarchyRetryFixture(h, count = 8) {
+    const ctx = h.current(), memory = ctx.chatMetadata.tiandao_memory;
+    Object.assign(ctx.extensionSettings['tiandao-memory-engine'], {
+        apiUrl: 'https://merge.test/v1', apiKey: 'test', model: 'merge-model',
+        mergeChunkSize: 2, l0RoundsPerSummary: 1, autoSummarizePerTurn: true,
+        l0MergeMode: 'auto', summarizeTiming: 'after_reply', summaryRetryCount: 0,
+    });
+    ctx.chat = Array.from({ length: count }, (_, index) => [
+        { is_user: true, mes: '问题' + (index + 1) },
+        { is_user: false, mes: '剧情' + (index + 1) },
+    ]).flat();
+    const entries = Array.from({ length: count }, (_, index) => ({
+        id: 'l0-' + (index + 1), level: 0, roundRange: String(index + 1),
+        startMessageId: index * 2, endMessageId: index * 2 + 1,
+        text: '第' + (index + 1) + '轮事实',
+    }));
+    memory.archivePool = entries;
+    memory.levels = { 0: entries.slice(), 1: [], 2: [], 3: [] };
+    memory.lastProcessedMessageId = count * 2 - 1;
+    memory.lastProcessedRound = count;
+    engine.normalizeMemoryData(memory);
+    h.api.invalidateRoundIndexCache(ctx.chat);
+    return { ctx, memory, settings: ctx.extensionSettings['tiandao-memory-engine'] };
+}
+
+test('retryHierarchyMerges retries only the failed hierarchy and keeps the existing L0 set', async t => {
+    const h = harness(), { memory, settings } = hierarchyRetryFixture(h);
+    const requests = [];
+    let fail = true;
+    t.mock.method(globalThis, 'fetch', async (_url, options = {}) => {
+        const body = JSON.parse(options.body || '{}'); requests.push(body);
+        return fail ? new Response('merge failed', { status: 500 }) : mergeJsonResponse();
+    });
+    const archiveBefore = structuredClone(memory.archivePool);
+    const first = await engine.checkAndCascadeMerge(settings, memory, { recoverMergeErrors: true });
+    assert.equal(first.status, 'failed');
+    assert.ok(memory.lastMergeError);
+    fail = false;
+    await h.api.retryHierarchyMerges();
+    assert.equal(requests.length, 2);
+    assert.ok(requests.every(body => !body.messages?.[0]?.content?.includes('l0_summary')));
+    assert.equal(JSON.stringify(memory.archivePool), JSON.stringify(archiveBefore));
+    assert.deepEqual(Array.from(memory.levels[0], item => item.roundRange), ['3', '4', '5', '6', '7', '8']);
+    assert.deepEqual(Array.from(memory.levels[1], item => item.roundRange), ['1-2']);
+    assert.equal(memory.lastMergeError, null);
+    assert.equal(h.api.getPendingSummarySave(), null);
+});
+
+test('a failed hierarchy retry save is retained as kind merge and retries persistence without a model call', async t => {
+    const h = harness(), { ctx, memory, settings } = hierarchyRetryFixture(h);
+    const requests = [];
+    let fail = true;
+    t.mock.method(globalThis, 'fetch', async (_url, options = {}) => {
+        const body = JSON.parse(options.body || '{}'); requests.push(body);
+        return fail ? new Response('merge failed', { status: 500 }) : mergeJsonResponse('高层合并结果');
+    });
+    await engine.checkAndCascadeMerge(settings, memory, { recoverMergeErrors: true });
+    fail = false;
+    ctx.saveMetadata = async () => { throw Error('disk full'); };
+    await h.api.retryHierarchyMerges();
+    const pending = h.api.getPendingSummarySave();
+    assert.ok(pending);
+    assert.equal(pending.kind, 'merge');
+    assert.equal(memory.levels[1].length, 0);
+    assert.equal(memory.lastSummaryError, null);
+    assert.equal(requests.length, 2);
+    const diagnostic = JSON.stringify(memory.lastMergeError);
+    assert.equal(await h.api.retryPendingSummarySave(), false);
+    assert.equal(requests.length, 2, 'a failed persistence retry must also avoid model calls');
+    assert.equal(memory.lastSummaryError, null);
+    assert.equal(JSON.stringify(memory.lastMergeError), diagnostic);
+    assert.equal(h.api.getPendingSummarySave(), pending);
+
+    ctx.saveMetadata = async () => {};
+    assert.equal(await h.api.retryPendingSummarySave(), true);
+    assert.equal(requests.length, 2, 'saving a completed merge must not call the model again');
+    assert.equal(h.api.getPendingSummarySave(), null);
+    assert.equal(memory.levels[1].length, 1);
+    assert.equal(memory.lastSummaryError, null);
+});
+
+for (const level of [1, 4]) {
+    test('the merge recovery banner names ' + (level === 4 ? 'far history' : 'L1') + ' and its failed round range', async t => {
+        const h = harness(), { memory, settings } = hierarchyRetryFixture(h);
+        if (level === 4) {
+            memory.levels[0] = [];
+            memory.pendingFarHistory = [{ level: 3, roundRange: '1-2', text: '需要并入远史的阶段事实。' }];
+        }
+        t.mock.method(globalThis, 'fetch', async () => new Response('merge failed', { status: 500 }));
+        assert.equal((await engine.checkAndCascadeMerge(settings, memory, { recoverMergeErrors: true })).status, 'failed');
+        assert.equal(memory.lastMergeError.level, level);
+        for (const id of ['tiandao_story_error_box', 'tiandao_story_error_message',
+            'tiandao_story_recover_btn', 'tiandao_story_dismiss_error_btn']) {
+            h.nodes.set(id, { style: {}, textContent: '', disabled: false });
+        }
+        h.api.renderStoryRecoveryState(memory);
+        assert.equal(h.nodes.get('tiandao_story_error_box').style.display, 'flex');
+        assert.match(h.nodes.get('tiandao_story_error_message').textContent,
+            new RegExp('L0 已保存，' + (level === 4 ? '远史' : 'L1') + '（第 1-2 轮）合并待重试'));
+        assert.equal(h.nodes.get('tiandao_story_recover_btn').textContent, '重试合并');
+        assert.equal(h.nodes.get('tiandao_story_recover_btn').disabled, false);
+        assert.equal(h.nodes.get('tiandao_story_dismiss_error_btn').style.display, 'none');
+    });
+}
+
+for (const queue of ['automatic archive', 'combined independent state']) {
+    test(queue + ' queue stops after merge failure and the next archive defers merging', async t => {
+        const h = harness(), { ctx, memory, settings } = hierarchyRetryFixture(h, 7);
+        const combined = queue === 'combined independent state';
+        if (combined) {
+            settings.stateUpdateMode = 'independent';
+            memory.stateSync = { version: 1, base: { endMessageId: 13, round: 7,
+                ledger: structuredClone(memory.stateLedger) }, entries: [], lastError: null };
+            engine.normalizeMemoryData(memory);
+        }
+        for (let round = 8; round <= 9; round++) {
+            ctx.chat.push({ is_user: true, mes: '问题' + round }, { is_user: false, mes: '剧情' + round });
+        }
+        h.api.invalidateRoundIndexCache(ctx.chat);
+        const requests = [];
+        t.mock.method(globalThis, 'fetch', async (_url, options = {}) => {
+            const body = JSON.parse(options.body || '{}');
+            const kind = body.messages?.[0]?.content?.includes('l0_summary') ? 'summary' : 'merge';
+            requests.push({ kind, body });
+            if (kind === 'merge') return new Response('merge failed', { status: 500 });
+            const round = 7 + requests.filter(request => request.kind === 'summary').length;
+            return mergeJsonResponse(JSON.stringify({
+                l0_summary: '第' + round + '轮守卫收到信件。', keywords: [], stateLedger: {},
+                ...(combined ? { stateUpdate: { version: 1, baseRound: round - 1,
+                    changes: { time: '时间' + round } } } : {}),
+            }));
+        });
+        let saves = 0;
+        ctx.saveMetadata = async () => { saves++; };
+        const runQueue = () => combined
+            ? h.api.enqueueLiveStateUpdates(ctx.chat, ctx.chat.length - 1)
+            : h.api.enqueuePendingAiTurns(ctx.chat, ctx.chat.length - 1);
+
+        await runQueue();
+        assert.deepEqual(requests.map(request => request.kind), ['summary', 'merge']);
+        assert.equal(saves, 1, 'the failed merge still saves its L0 once and stops this batch');
+        assert.equal(memory.archivePool.length, 8);
+        assert.equal(memory.lastProcessedRound, 8);
+        assert.equal(memory.lastProcessedMessageId, 15);
+        assert.equal(memory.lastSummaryError, null);
+        assert.equal(engine.collectPendingAiTurns(ctx.chat, memory.lastProcessedMessageId).length, 1);
+        assert.equal(memory.lastMergeError.level, 1);
+        assert.equal(memory.lastMergeError.roundRange, '1-2');
+        const diagnostic = JSON.stringify(memory.lastMergeError);
+        if (combined) {
+            assert.equal(engine.getStateLedgerCursor(memory).round, 8);
+            assert.equal(memory.stateLedger.time, '时间8');
+            assert.equal(memory.stateSync.lastError, null);
+        }
+
+        await runQueue();
+        assert.deepEqual(requests.map(request => request.kind), ['summary', 'merge', 'summary']);
+        assert.equal(saves, 2);
+        assert.equal(memory.archivePool.length, 9);
+        assert.equal(memory.lastProcessedRound, 9);
+        assert.equal(memory.lastProcessedMessageId, 17);
+        assert.equal(JSON.stringify(memory.lastMergeError), diagnostic);
+        assert.equal(memory.lastSummaryError, null);
+        assert.ok(memory.archivePool.every(entry => !Object.hasOwn(entry, 'mergeStatus')));
+        if (combined) {
+            assert.equal(engine.getStateLedgerCursor(memory).round, 9);
+            assert.equal(memory.stateLedger.time, '时间9');
+            assert.equal(memory.stateSync.lastError, null);
+        }
+    });
 }
 
 test('failed automatic save restores the cursor and retries the generated result without another API call', async t => {
@@ -1328,6 +1505,142 @@ function storyGapFixture(h, count = 5) {
     const missing = engine.collectMissingAiTurns(ctx.chat, memory);
     return { ctx, memory, missing };
 }
+
+function hierarchyTransactionFixture(h, count = 10) {
+    const fixture = hierarchyRetryFixture(h, count);
+    fixture.memory.levels[0] = fixture.memory.archivePool.slice(2);
+    fixture.memory.levels[1] = [{ id: 'old-l1', level: 1, roundRange: '1-2', text: '原高层事实。' }];
+    engine.normalizeMemoryData(fixture.memory);
+    h.nodes.set('tiandao_story_page_timeline', { querySelector: () => ({ value: '编辑后的高层事实。' }) });
+    for (let index = 0; index < 3; index++) assert.ok(h.api.checkpointBeforeChange('原恢复点' + index));
+    return fixture;
+}
+
+for (const operation of ['manual range', 'edited hierarchy']) {
+    for (const outcome of ['model failure', 'cancel', 'chat switch', 'source edit', 'success']) {
+        test(operation + ' keeps the transaction detached after a successful merge until ' + outcome,
+            { timeout: 5000 }, async t => {
+                const h = harness(), { ctx, memory } = hierarchyTransactionFixture(h);
+                const before = JSON.stringify(memory);
+                const pointsBefore = JSON.stringify(ctx.chatMetadata.suwei_memory_recovery_v1);
+                let saves = 0, summaries = 0, merges = 0, release, start;
+                const ready = new Promise(resolve => { start = resolve; });
+                ctx.saveMetadata = async () => { saves++; };
+                t.mock.method(globalThis, 'fetch', async (_url, options = {}) => {
+                    const body = JSON.parse(options.body || '{}');
+                    if (body.messages[0].content.includes('l0_summary')) {
+                        summaries++;
+                        return mergeJsonResponse(JSON.stringify({ l0_summary: '重新归档事实' + summaries,
+                            keywords: [], stateLedger: {} }));
+                    }
+                    merges++;
+                    if (merges === 1) return mergeJsonResponse('合并后的第1-2轮事实。');
+                    assert.equal(merges, 2, 'the fixture should pause after one successful merge');
+                    return new Promise(resolve => { release = resolve; start(); });
+                });
+                const turns = h.api.getCachedRoundIndex(ctx.chat).aiTurns.slice(0, 2);
+                const work = operation === 'manual range'
+                    ? h.api.runStoryResummarize(turns, { requireConfirm: false })
+                    : h.api.saveStoryEntry(1, 0);
+                await ready;
+                assert.equal(merges, 2);
+                assert.equal(summaries, operation === 'manual range' ? 2 : 0);
+                assert.equal(ctx.chatMetadata.tiandao_memory, memory);
+                assert.equal(JSON.stringify(memory), before);
+                assert.equal(JSON.stringify(ctx.chatMetadata.suwei_memory_recovery_v1), pointsBefore,
+                    'a successful intermediate batch must not stage or evict any recovery point');
+                assert.equal(saves, 0);
+                let next;
+                if (outcome === 'cancel') h.api.requestSummaryTaskStop();
+                if (outcome === 'chat switch') { next = makeContext('next'); h.switchTo(next); }
+                if (outcome === 'source edit') ctx.chat[1].mes = '源回复已被改写';
+                release(outcome === 'model failure' ? new Response('second merge failed', { status: 500 })
+                    : mergeJsonResponse('合并后的第3-4轮事实。'));
+                await work;
+                if (outcome === 'success') {
+                    const saved = ctx.chatMetadata.tiandao_memory;
+                    assert.equal(saves, 1);
+                    assert.equal(saved.archivePool.length, 10);
+                    assert.deepEqual(Array.from(saved.levels[1], item => item.roundRange), ['1-2', '3-4']);
+                    assert.equal(saved.levels[1][0].text,
+                        operation === 'manual range' ? '合并后的第1-2轮事实。' : '编辑后的高层事实。');
+                    assert.ok(saved.archivePool.every(entry => !Object.hasOwn(entry, 'mergeStatus')));
+                    const points = ctx.chatMetadata.suwei_memory_recovery_v1;
+                    assert.equal(points.length, 3);
+                    assert.notEqual(JSON.stringify(points), pointsBefore);
+                    assert.equal(JSON.stringify(points.at(-1).memory), before);
+                    assert.equal(saved.lastMergeError, null);
+                } else {
+                    assert.equal(saves, 0);
+                    assert.equal(ctx.chatMetadata.tiandao_memory, memory);
+                    assert.equal(JSON.stringify(memory), before);
+                    assert.equal(JSON.stringify(ctx.chatMetadata.suwei_memory_recovery_v1), pointsBefore);
+                    if (next) {
+                        assert.equal(next.chatMetadata.tiandao_memory.archivePool.length, 0);
+                        assert.equal(next.chatMetadata.suwei_memory_recovery_v1, undefined);
+                        h.switchTo(ctx);
+                    }
+                }
+                assert.equal(h.api.getPendingSummarySave(), null);
+                assert.equal(h.api.memoryOperationBusy(), false);
+            });
+    }
+}
+
+test('a blocked edited hierarchy leaves the original memory and recovery points untouched', async t => {
+    const h = harness(), { ctx, memory } = hierarchyTransactionFixture(h, 9);
+    memory.archivePool = memory.archivePool.filter(entry => entry.roundRange !== '2');
+    engine.normalizeMemoryData(memory);
+    const before = JSON.stringify(memory), points = JSON.stringify(ctx.chatMetadata.suwei_memory_recovery_v1);
+    let saves = 0;
+    ctx.saveMetadata = async () => { saves++; };
+    const fetch = t.mock.method(globalThis, 'fetch', async () => assert.fail('a source gap must not call a model'));
+    await h.api.saveStoryEntry(1, 0);
+    assert.equal(fetch.mock.callCount(), 0);
+    assert.equal(saves, 0);
+    assert.equal(ctx.chatMetadata.tiandao_memory, memory);
+    assert.equal(JSON.stringify(memory), before);
+    assert.equal(JSON.stringify(ctx.chatMetadata.suwei_memory_recovery_v1), points);
+    assert.equal(h.api.getPendingSummarySave(), null);
+    assert.equal(h.api.memoryOperationBusy(), false);
+});
+
+test('readback-confirmed hierarchy edits immediately enter the preview and generation prompt', async t => {
+    const h = harness(), { ctx, memory, settings } = hierarchyTransactionFixture(h);
+    settings.autoHideOldMessages = true;
+    settings.keepRecentRoundsCount = 3;
+    await h.api.refreshPromptInjection('', { skipRetrieval: true });
+    assert.doesNotMatch(h.api.preview().text, /编辑后的高层事实/);
+
+    const model = t.mock.method(globalThis, 'fetch', async () => mergeJsonResponse('重新合并的阶段事实。'));
+    let saves = 0;
+    ctx.saveMetadata = async () => { saves++; throw Error('confirmation unavailable'); };
+    await h.api.saveStoryEntry(1, 0);
+    const pending = h.api.getPendingSummarySave();
+    assert.ok(pending);
+    assert.equal(pending.kind, 'merge');
+    assert.equal(saves, 1);
+    assert.equal(model.mock.callCount(), 2);
+    assert.equal(memory.levels[1][0].text, '原高层事实。');
+    h.persist({ tiandao_memory: structuredClone(pending.draft),
+        suwei_memory_recovery_v1: structuredClone(pending.recoveryDraft.value) });
+    ctx.saveMetadata = async () => { saves++; throw Error('must not save twice'); };
+
+    assert.equal(await h.api.retryPendingSummarySave(), true);
+    assert.equal(saves, 1, 'readback confirmation must not repeat the metadata save');
+    assert.equal(model.mock.callCount(), 2, 'confirmation must not regenerate hierarchy summaries');
+    assert.equal(h.api.getPendingSummarySave(), null);
+    assert.equal(memory.levels[1][0].text, '编辑后的高层事实。');
+    assert.match(h.api.preview().text, /编辑后的高层事实/);
+    assert.match(h.nodes.get('tiandao_injection_text').value, /编辑后的高层事实/);
+
+    const core = hostPrompt.preparePromptHistory(ctx.chat, text => text);
+    await h.api.interceptor(core, 32768, () => assert.fail('unexpected generation abort'), 'normal');
+    assert.ok(core.some(message => message.mes?.includes('编辑后的高层事实')),
+        'the next generation must consume the confirmed hierarchy edit');
+    assert.equal(saves, 1);
+    assert.equal(model.mock.callCount(), 2);
+});
 
 test('a middle-gap repair keeps later archives and the newer independent state', async t => {
     const h = harness(), calls = mockSummary(t, h);

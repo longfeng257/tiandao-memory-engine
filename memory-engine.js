@@ -108,8 +108,9 @@ export const DEFAULT_SETTINGS = {
 };
 
 const MAX_MEMORY_LEVEL = 3;
-const MAX_SUMMARY_SAVE_CHARS = 4000;
+export const MAX_SUMMARY_SAVE_CHARS = 4000;
 const MAX_FAR_HISTORY_SAVE_CHARS = 8000;
+const STORY_TIME_RULE = `每条摘要以有依据的具体剧情时间锚点（日期、时刻或季节）开头；覆盖多轮或多阶段时，有起止时间依据就在开头给出起止锚点。时间锚点只取剧情原文、源摘要或本次归档区间对应账本中的明示信息，不得把当前账本时间套用到早期剧情。不得以“当夜/次日/数日后/那天/那一周里”等无锚点宽泛相对词开头；锚点后的内部叙述可用相对推进。完全没有时间依据时可省略锚点；原文或源摘要明示的天数可保留，但不得自行编造“第一日/第二日”等剧情天数。归档轮次仅用于排序和确定覆盖范围，楼层号和现实发送时间都不是剧情时间，不得编造无依据的日期。`;
 const ACTIVE_LEVEL_MIN_KEEP = { 0: 6, 1: 4, 2: 3 };
 const TOP_LEVEL_ANCHOR_COUNT = 4;
 const TOP_LEVEL_RECENT_COUNT = 12;
@@ -275,6 +276,11 @@ export function buildMemorySaveBaseline(memoryData) {
     return JSON.stringify(normalized);
 }
 
+// Summary work never replaces raw vectors, which may finish embedding in parallel.
+export function buildMemoryUpdateBaseline(memoryData) {
+    return buildMemorySaveBaseline({ ...memoryData, rawVectors: [] });
+}
+
 function createEmptyStateLedger() {
     return {
         time: "未知时间",
@@ -317,6 +323,7 @@ export function createEmptyMemoryData() {
         },
         pendingFarHistory: [],
         lastSummaryError: null,
+        lastMergeError: null,
     };
 }
 
@@ -817,6 +824,7 @@ const MEMORY_DATA_FIELDS = new Set([
     "farHistory",
     "pendingFarHistory",
     "lastSummaryError",
+    "lastMergeError",
 ]);
 
 function sanitizeMemoryEntry(item, expectedLevel = null) {
@@ -893,6 +901,75 @@ function repairInitialStateKeyframe(data) {
     return true;
 }
 
+export function reconcileMergeError(memoryData) {
+    const error = memoryData?.lastMergeError;
+    if (!error) return true;
+    const range = parseRoundRange(error.roundRange);
+    const sources = error.level === 4
+        ? memoryData.pendingFarHistory
+        : memoryData.levels?.[error.level - 1];
+    if (!Array.isArray(sources)) {
+        memoryData.lastMergeError = null;
+        return false;
+    }
+    let batch = null;
+    const ordered = sources.slice().sort((a, b) => parseRoundRange(a.roundRange).start - parseRoundRange(b.roundRange).start);
+    for (let start = 0; start < ordered.length; start++) {
+        if (parseRoundRange(ordered[start].roundRange).start !== range.start) continue;
+        const candidate = [];
+        for (let i = start; i < ordered.length; i++) {
+            candidate.push(ordered[i]);
+            const candidateRange = getContinuousRoundRange(candidate);
+            if (!candidateRange || candidateRange.end > range.end) break;
+            if (candidateRange.end === range.end) {
+                batch = candidate;
+                break;
+            }
+        }
+        if (batch) break;
+    }
+    const farBaselineText = sanitizeSummaryFlourish(memoryData.farHistory?.text, Infinity);
+    const baseline = error.level === 4 && farBaselineText ? {
+        text: farBaselineText,
+        earliestRound: numOr(memoryData.farHistory.earliestRound, 0),
+        latestRound: numOr(memoryData.farHistory.latestRound, 0),
+    } : null;
+    const expected = batch ? mergeSourceSignature(error.level, batch, baseline) : "";
+    if (!expected || expected !== error.sourceSignature) {
+        memoryData.lastMergeError = null;
+        return false;
+    }
+    return true;
+}
+
+function normalizeMergeError(value) {
+    if (!isPlainObject(value)) return null;
+    const level = Number(value.level);
+    const range = String(value.roundRange || "").slice(0, 100);
+    const bounds = /^\s*(\d+)(?:\s*-\s*(\d+))?\s*$/.exec(range);
+    const start = Number(bounds?.[1]), end = Number(bounds?.[2] ?? bounds?.[1]);
+    const validRange = bounds && Number.isSafeInteger(start) && start >= 1
+        && Number.isSafeInteger(end) && end >= start;
+    const sourceSignature = typeof value.sourceSignature === "string" ? value.sourceSignature.slice(0, 100) : "";
+    if (!Number.isInteger(level) || level < 1 || level > 4 || !validRange || !sourceSignature) return null;
+    return {
+        message: String(value.message || "合并失败").slice(0, 300),
+        level,
+        roundRange: range,
+        at: Math.max(0, numOr(value.at, 0)),
+        sourceSignature,
+    };
+}
+
+function mergeSourceSignature(level, items, baseline = null) {
+    const source = JSON.stringify({
+        level,
+        items: items.map(item => ({ roundRange: String(item.roundRange || ""), text: String(item.text || "") })),
+        baseline,
+    });
+    return hashTodoText(source);
+}
+
 export function normalizeMemoryData(memoryData) {
     if (!memoryData || typeof memoryData !== "object") {
         return createEmptyMemoryData();
@@ -920,6 +997,7 @@ export function normalizeMemoryData(memoryData) {
             at: numOr(data.lastSummaryError.at, 0),
         };
     }
+    data.lastMergeError = normalizeMergeError(data.lastMergeError);
 
     data.stateLedger = normalizeStateLedger(data.stateLedger);
 
@@ -1050,6 +1128,7 @@ export function normalizeMemoryData(memoryData) {
     repairInitialStateKeyframe(data);
     capTopLevelEntries(data);
     data.stateSync = normalizeLiveStateStorage(data.stateSync);
+    reconcileMergeError(data);
     return data;
 }
 
@@ -1146,6 +1225,8 @@ function cloneMemoryForUpdate(memoryData, skipNormalize = false) {
         fadedHistory: { ...source.fadedHistory },
         farHistory: { ...source.farHistory },
         pendingFarHistory: source.pendingFarHistory.map(item => ({ ...item })),
+        lastMergeError: source.lastMergeError ? { ...source.lastMergeError } : null,
+        lastSummaryError: source.lastSummaryError ? { ...source.lastSummaryError } : null,
     };
 }
 
@@ -1158,6 +1239,8 @@ function commitMemoryUpdate(target, working) {
     target.fadedHistory = working.fadedHistory;
     target.farHistory = working.farHistory;
     target.pendingFarHistory = working.pendingFarHistory;
+    target.lastMergeError = working.lastMergeError ? { ...working.lastMergeError } : null;
+    target.lastSummaryError = working.lastSummaryError ? { ...working.lastSummaryError } : null;
 }
 
 function selectTopLevelEntries(list) {
@@ -1215,20 +1298,21 @@ function capTopLevelEntries(memoryData) {
     ];
 }
 
-async function flushFarHistory(settings, memoryData, { signal = null } = {}) {
+async function flushFarHistory(settings, memoryData, { signal = null, shouldCommit = () => true } = {}) {
     if (!Array.isArray(memoryData.pendingFarHistory) || memoryData.pendingFarHistory.length === 0) {
-        return true;
+        return { status: "complete" };
     }
 
     while (memoryData.pendingFarHistory.length > 0) {
         throwIfAborted(signal);
+        if (!shouldCommit()) return { status: "blocked" };
         memoryData.pendingFarHistory.sort((a, b) => parseRoundRange(a.roundRange).start - parseRoundRange(b.roundRange).start);
         const batch = [];
         for (const item of memoryData.pendingFarHistory.slice(0, 8)) {
             if (!getContinuousRoundRange([...batch, item])) break;
             batch.push(item);
         }
-        if (batch.length === 0) return false;
+        if (batch.length === 0) return { status: "blocked" };
         const batchRange = getContinuousRoundRange(batch);
         // 与注入/缺失检测保持同一有效性口径：清理后全为空的 L0 不算覆盖。
         const coverage = getL0CoverageRanges(memoryData.archivePool.filter(hasSummaryFacts));
@@ -1238,11 +1322,19 @@ async function flushFarHistory(settings, memoryData, { signal = null } = {}) {
             start: Math.min(numOr(existing.earliestRound, 1), batchRange.start),
             end: Math.max(numOr(existing.latestRound, 0), batchRange.end),
         } : batchRange;
-        if (coverage.length > 0 && !isRoundRangeCovered(combinedRange, coverage)) return false;
+        if (coverage.length > 0 && !isRoundRangeCovered(combinedRange, coverage)) return { status: "blocked" };
         if (previous && !isRoundRangeCovered(combinedRange, [
             { start: numOr(existing.earliestRound, 1), end: numOr(existing.latestRound, 0) },
             batchRange,
-        ])) return false;
+        ])) return { status: "blocked" };
+        const baseline = previous ? {
+            text: previous,
+            earliestRound: numOr(existing.earliestRound, 0),
+            latestRound: numOr(existing.latestRound, 0),
+        } : null;
+        const mergeContext = { level: 4,
+            roundRange: batchRange.start === batchRange.end ? String(batchRange.start) : `${batchRange.start}-${batchRange.end}`,
+            items: batch, baseline };
         const source = batch
             .map(item => `[第 ${item.roundRange} 轮，仅用于排序] ${String(item.text || "")}`)
             .join("\n");
@@ -1251,12 +1343,10 @@ async function flushFarHistory(settings, memoryData, { signal = null } = {}) {
 
 要求：
 ${SUMMARY_FACTS_ONLY_RULE}
-1. 按剧情中的实际时间顺序叙述，每个阶段以该段具体的剧情内时间锚点开头（原文或账本中明确出现的日期、时刻、季节）。
-2. 锚点之后的叙述内部才可用相对推进；禁止用宽泛词作为阶段开头；整份对话都没有明确时间时，用“第一日/第二日”这类天数表达限定时间，严禁编造精确日期。
-3. 严禁把楼层编号、现实发送时间戳当作剧情时间。
-4. 只留长期仍成立的变化：世界背景、重要转折结果、人物关系定局、长期伏笔和仍未解决的历史约定；省去中间过程。
-5. 只做事实压缩，不做主题升华、抒情、氛围渲染或心理猜测；不得添加比喻、隐喻和空泛评价。
-6. 直接输出纯叙事文本（建议控制在 700 字以内，不设最低字数，事实少可更短），不要 JSON、标题、列表或格式说明。`;
+1. ${STORY_TIME_RULE}
+2. 只留长期仍成立的变化：世界背景、重要转折结果、人物关系定局、长期伏笔和仍未解决的历史约定；省去中间过程。
+3. 只做事实压缩，不做主题升华、抒情、氛围渲染或心理猜测；不得添加比喻、隐喻和空泛评价。
+4. 直接输出纯叙事文本（建议控制在 700 字以内，不设最低字数，事实少可更短），不要 JSON、标题、列表或格式说明。`;
         const userPrompt = `${previous ? `【已有远史摘要】\n${previous}\n\n` : ""}【需要并入远史的旧阶段】\n${source}\n\n请输出整合后的远史摘要：`;
 
         let merged = "";
@@ -1267,13 +1357,26 @@ ${SUMMARY_FACTS_ONLY_RULE}
             ], { jsonMode: false, signal });
         } catch (error) {
             if (signal?.aborted || error?.name === "AbortError") throw createAbortError();
-            return false;
+            const failure = error instanceof Error ? error : new Error(String(error));
+            failure.mergeContext = mergeContext;
+            throw failure;
         }
+        throwIfAborted(signal);
+        if (!shouldCommit()) return { status: "blocked" };
         merged = sanitizeSummaryFlourish(String(merged || "")
             .replace(/^```[\s\S]*?\n/, "")
             .replace(/```$/, "")
             .trim());
-        if (!merged || merged.length > MAX_FAR_HISTORY_SAVE_CHARS) return false;
+        if (!merged) {
+            const error = new Error("远史合并返回为空，已保留待合并来源");
+            error.mergeContext = mergeContext;
+            throw error;
+        }
+        if (merged.length > MAX_FAR_HISTORY_SAVE_CHARS) {
+            const error = new Error(`远史合并结果长度（${merged.length} 字）超过可保存上限（${MAX_FAR_HISTORY_SAVE_CHARS} 字），已保留待合并来源`);
+            error.mergeContext = mergeContext;
+            throw error;
+        }
 
         memoryData.farHistory = {
             text: merged,
@@ -1283,7 +1386,7 @@ ${SUMMARY_FACTS_ONLY_RULE}
         };
         memoryData.pendingFarHistory.splice(0, batch.length);
     }
-    return true;
+    return { status: "complete" };
 }
 
 /**
@@ -1461,6 +1564,7 @@ export function replaceL0EntryInMemory(memoryData, target, replacement) {
             - numOr(b.startMessageId, parseRoundRange(b.roundRange).start)
         );
     }
+    reconcileMergeError(memoryData);
     return true;
 }
 
@@ -1677,6 +1781,7 @@ export function rollbackMemoryFromMessageIndex(memoryData, cutoffMessageId, opti
         memoryData.lastProcessedRound = 0;
         clearDerivedHistoryFromRound(memoryData, 1);
         if (memoryData.stateSync) memoryData.stateLedger = resolveLiveState(memoryData).ledger;
+        reconcileMergeError(memoryData);
         return true;
     }
     const removedFromArchive = archiveList
@@ -1741,6 +1846,7 @@ export function rollbackMemoryFromMessageIndex(memoryData, cutoffMessageId, opti
     const remainingRounds = l0Entries.map(item => parseRoundRange(item.roundRange).end);
     memoryData.lastProcessedRound = remainingRounds.length > 0 ? Math.max(...remainingRounds) : 0;
     if (memoryData.stateSync) memoryData.stateLedger = resolveLiveState(memoryData).ledger;
+    reconcileMergeError(memoryData);
     return true;
 }
 
@@ -2010,6 +2116,7 @@ export function reconcileMemoryAfterMessageDeletion(
     memoryData.lastProcessedMessageId = nextProcessedMessageId;
     memoryData.lastProcessedRound = nextProcessedRound;
     if (memoryData.stateSync) memoryData.stateLedger = resolveLiveState(memoryData).ledger;
+    if (!reconcileMergeError(memoryData)) changed = true;
     return changed || removedL0.length > 0;
 }
 
@@ -2115,24 +2222,48 @@ function sanitizeStateDelta(delta, depth = 0, path = []) {
 // Physical identity excludes mutable location/wearing annotations; latest state wins.
 // Parenthetical or colon-suffixed placement text ("挂于衣架"/"已脱下放在沙发上") is an
 // annotation, not a new object; colors, numbers and real names still distinguish items.
-const ITEM_STATE_CLAUSE = /(?:(?:已|尚未|未|现|先|仍|刚|正在)?(?:穿|戴|脱|摘|卸|佩|取|拿|捧|挂|搭|放|置|拎|握|夹|塞|叠|摆|搁|收|存|锁|转|交|归|洗|穿戴|佩戴)|当前未|挂进|放回|放在|挂在|挂于|搭在|搭于)/;
-const ITEM_STATE_PREFIX = /^(?:(?:已|尚未|未|刚|正在)?(?:穿在|穿着|戴在|戴着|脱下|摘下|卸下|挂在|挂于|挂进|搭在|搭于|放在|放于|置于|拎在|拿在|捧在|握在|夹在|携带|塞进|叠在|摆在|搁在|收起|存放|锁在|转移至|转移到|交给|归还给|放回)[^，,。；;：:]{0,40}?的(?=[^，,。；;：:]))/;
-const ITEM_INLINE_STATE_SUFFIX = /(?:(?:已|尚未|未|先|现|仍)?(?:穿在|穿着|戴在|戴着|脱下|摘下|卸下|挂(?:在|于|到|进)|搭(?:在|于)|放(?:在|于|到)|置于|拎在|拿在|捧在|握在|夹在|携带|塞进|叠在|摆在|搁在|收起|存放|锁在|转移(?:至|到)|交给|归还给|放回|取下|由.+?(?:取下|拿|捧|持|保管)).*)$/;
+const ITEM_PLACEMENT_ACTION = /(?:拎在|拿在|捧在|握在|夹在|塞进|叠在|摆在|搁在)/;
+const ITEM_STATE_CLAUSE = new RegExp('^(?:' + ITEM_PLACEMENT_ACTION.source + '|' + /(?:(?:已|尚未|未|现|先|仍|刚|正在)?(?:穿在|穿戴|佩戴|穿着|穿上|戴在|戴着|戴上|脱下|摘下|卸下|解下|解开|褪下|褪去|取下|抽出|未穿戴|未佩戴|未系|不在身上|当前未穿戴|当前未佩戴|挂在|挂于|挂进|搭在|搭于|放在|放于|放到|放回|置于|扔在|扔到|丢在|掉在|留在|落在|收起|存放|锁在|转移至|转移到|交给|递给|归还给|系在|系着|拿着|拎着|捧着|握着|保管)|(?:在|位于)[^，,。；;]{1,25}(?:上|下|里|内|中|旁|边|侧|处)$|(?:从|自)[^，,。；;]{1,15}(?:抽出|解下|取下|脱下|摘下|卸下)|(?:由|被).+(?:保管|持有|拿着|带走)|(?:交给|递给|转移(?:至|到)|归还给).+)/.source + ')');
+const ITEM_INLINE_STATE = new RegExp(ITEM_PLACEMENT_ACTION.source + '|' + /(?:穿在|穿着|戴在|戴着|脱下|摘下|卸下|解下|解开|抽出|褪下|系在|系着|挂在|挂于|挂进|搭在|搭于|放在|放于|放到|放回|置于|扔在|扔到|丢在|掉在|留在|落在|收起|存放|锁在|转移至|转移到|交给|递给|归还给|(?:由|被)[^，,。；;]+(?:保管|持有|拿着|带走|取下|脱下|摘下|卸下|解下|解开|抽出))/.source);
+const ITEM_STATE_PREFIX = /^(?:(?:(?:(?:已|尚未|未|现|先|仍|刚|正在)[：:\s]*)*(?:穿在|穿着|戴在|戴着|脱下|摘下|卸下|解下|解开|挂在|挂于|挂进|搭在|搭于|放在|放于|放到|置于|扔在|扔到|丢在|掉在|留在|落在|拎在|拿在|捧在|握在|握着|夹在|携带|塞进|叠在|摆在|搁在|收起|存放|锁在|转移至|转移到|交给|归还给|放回)[^，,。；;：:]{0,40}?的)|(?:(?:已|尚未|未|现|先|仍|刚|正在)[：:\s]*)*(?:脱下|摘下|卸下|解下|解开|褪下|取下|抽出|穿着|戴着|放在|挂在|搭在|系在)[^，,。；;：:]{0,30}?的)[：:\s]*/;
 
 function stripItemStateFromClause(clause) {
     const trimmed = String(clause || '').trim();
     if (!trimmed) return '';
-    // Keep identity tokens (e.g. "编号1", "红色", "主卧") that precede an inline placement/state phrase.
-    const stripped = trimmed
-        .replace(/^(?:已摘下|已脱下|已卸下|未穿戴|未佩戴|当前未穿戴|当前未佩戴|先|现|仍)[：:\s]*/, '')
-        .replace(ITEM_INLINE_STATE_SUFFIX, '')
-        .replace(/[，,；;、\s]+$/, '')
-        .trim();
-    if (!stripped) return '';
-    if (stripped.length !== trimmed.length) {
-        return ITEM_STATE_CLAUSE.test(stripped) ? '' : stripped;
+    // State actions need an explicit verb phrase; isolated characters such as 归、锁、洗、收
+    // are valid identity text in organization names and must never be treated as state.
+    const withoutTimeLead = trimmed.replace(/^(?:此前|原本|原先|本来|刚刚|方才|当时|起初|先是|随后|接着|然后|之后)[：:\s]*/, '');
+    const stateText = withoutTimeLead.replace(/^(?:(?:已|尚未|未|现|先|仍|刚|正在)[：:\s]*)+/, '');
+    // State may precede identity only when the grammar clearly marks the identity with 的.
+    const stateBeforeIdentity = stateText.match(/^(?:(?:已|尚未|未|现|先|仍|刚|正在))?(脱下|摘下|卸下|解下|解开|褪下|取下|抽出|穿着|戴着|放在|放于|挂在|搭在|系在)([^，,；;]{0,30}?)的(.+)$/);
+    if (stateBeforeIdentity?.[3]) {
+        if (/^(?:放在|放于|挂在|搭在|系在)$/.test(stateBeforeIdentity[1])
+            && !/(?:上|下|里|内|中|旁|边|侧|处|面|口袋|衣架|床头|柜|盒)$/.test(stateBeforeIdentity[2])) return trimmed;
+        return stateBeforeIdentity[3].trim();
     }
-    return ITEM_STATE_CLAUSE.test(trimmed) ? '' : trimmed;
+    if (ITEM_STATE_CLAUSE.test(withoutTimeLead)) return '';
+
+    const leadingState = /^(?:当前)?(?:由|被).*(?:取下|脱下|摘下|卸下|解下|解开|抽出|扔|丢|放|挂|搭|拿|捧|持|保管|收|带走|手中|身上)/.test(stateText)
+        || /^(?:交给|递给|转移(?:至|到)|归还给).+$/.test(stateText)
+        || /(?:当前)?未(?:穿戴|佩戴|系)$/.test(stateText);
+    if (leadingState || ITEM_STATE_CLAUSE.test(stateText)) return '';
+
+    // Keep identity to the left of a clear inline state; discard the entire state-side
+    // location/transfer phrase, including any organization, color or temporary holder.
+    const stateAt = stateText.search(ITEM_INLINE_STATE);
+    if (stateAt > 0) {
+        const prefix = stateText.slice(0, stateAt).trim();
+        const remainder = stateText.slice(stateAt);
+        const stateWithIdentity = remainder.match(/^(放在|放于|挂在|挂于|挂进|搭在|搭于|系在)([^，,；;]{0,30}?)的(.+)$/);
+        if (stateWithIdentity) {
+            if (!/(?:上|下|里|内|中|旁|边|侧|处|面|口袋|衣架|床头|柜|盒|背)$/.test(stateWithIdentity[2])) return trimmed;
+            return [prefix, stateWithIdentity[3]].filter(Boolean).join(',');
+        }
+        return prefix && !ITEM_STATE_CLAUSE.test(prefix) ? prefix : '';
+    }
+    // A time word alone is not enough to split a fragment confidently.
+    return trimmed;
+
 }
 
 export function ledgerItemIdentity(value) {
@@ -2141,17 +2272,20 @@ export function ledgerItemIdentity(value) {
     const cached = itemIdentityCache.get(text);
     if (cached !== undefined) return cached;
     const identity = text.normalize('NFKC').trim()
-        .replace(/^(?:已摘下|已脱下|已卸下|未穿戴|未佩戴)[：:\s]*/, '')
-        .replace(ITEM_STATE_PREFIX, '')
+        .replace(/^(?:(?:已摘下|已脱下|已卸下|已解下|已解开|未穿戴|未佩戴|未系|当前未穿戴|当前未佩戴|不在身上))[：:\s]*(?:的)?/, '')
+        .replace(ITEM_STATE_PREFIX, prefix => {
+            const placement = prefix.match(/^(?:已|尚未|未|现|先|仍|刚|正在)*(?:放在|放于|挂在|挂于|挂进|搭在|搭于|系在)([^，,。；;：:]*?)的[：:\s]*$/);
+            return placement && !/(?:上|下|里|内|中|旁|边|侧|处|面|口袋|衣架|架|床头|柜|盒|背)$/.test(placement[1]) ? prefix : '';
+        })
         .replace(/\(([^()]*)\)/g, (match, detail) => {
-            const clauses = detail.split(/[，,；;]/).map(stripItemStateFromClause).filter(Boolean);
-            return clauses.length ? '(' + clauses.join(',') + ')' : '';
+            const clauses = detail.split(/[，,；;]/).flatMap(clause => stripItemStateFromClause(clause).split(/[，,；;]/)).filter(Boolean).sort();
+            return clauses.length ? '(' + clauses.map(clause => clause.replace(/,/g, '\uE000')).join('\uE000') + ')' : '';
         })
         .replace(/[：:]([^：:]+)$/, (match, tail) => {
-            const kept = tail.split(/[，,；;]/).map(stripItemStateFromClause).filter(Boolean);
-            return kept.length ? ':' + kept.join(',') : '';
+            const kept = tail.split(/[，,；;]/).flatMap(clause => stripItemStateFromClause(clause).split(/[，,；;]/)).filter(Boolean).sort();
+            return kept.length ? '(' + kept.map(clause => clause.replace(/,/g, '\uE000')).join('\uE000') + ')' : '';
         })
-        .replace(/[\s，,。；;：:]+/g, '').toLowerCase();
+        .replace(/[\s，,。；;：:]+/g, '').replace(/\uE000/g, ',').toLowerCase();
     if (text.length <= 1000) {
         if (itemIdentityCache.size >= MAX_ITEM_IDENTITY_CACHE) itemIdentityCache.delete(itemIdentityCache.keys().next().value);
         itemIdentityCache.set(text, identity);
@@ -2218,7 +2352,7 @@ export function normalizeCharacterItems(info = {}) {
 }
 
 // Wear clauses such as "大衣挂在衣帽架" or "手里拿着外套" mention items that are not worn.
-const WEAR_OFF_CLAUSE = /(?:脱|摘|卸|褪下|褪去|解下|取下|未穿|未戴|没穿|没戴|不穿|不戴|不在身|(?:仍|还|依旧|依然)(?:在|留在|放在|挂在)|(?:挂|搭|放|置|搁|摆|叠|堆|晾|留|落|忘|扔|丢|收|塞|锁)(?:在|于|到|进|入|起|好|下)|交给|递给|拿着|拎着|抱着|握着|捧着|提着|攥着|手里|手中|怀里|臂弯)/;
+const WEAR_OFF_CLAUSE = /(?:脱|摘|卸|褪下|褪去|解下|取下|抽出|未穿|未戴|未系|没穿|没戴|没系|不穿|不戴|不系|不在身|解开(?:未系|放在|搭在|扔在|丢在|留在|落在|在)|(?:仍|还|依旧|依然)(?:在|留在|放在|挂在)|(?:挂|搭|放|置|搁|摆|叠|堆|晾|留|落|忘|扔|丢|收|塞|锁)(?:在|于|到|进|入|起|好|下)|交给|递给|拿着|拎着|抱着|握着|捧着|提着|攥着|手里|手中|怀里|臂弯)/;
 // Clothing is superseded by a new outfit; glasses, jewellery and similar accessories are not.
 const GARMENT_ITEM = /(?:衣|衫|裤|裙|袍|服|装(?!饰)|外套|手套|夹克|马甲|背心|斗篷|披风|披肩|大氅|胸罩|文胸|肚兜|袜|鞋|靴|履|屐|帽|巾|领带|领结|腰带|皮带|腰封|铠|盔|甲胄|护甲|shirt|coat|jacket|dress|skirt|pants|trousers|jeans|sweater|hoodie|robe|suit|sock|shoe|boot|glove|scarf)/;
 const UNSPECIFIED_WEAR = /^(?:日常衣着|常规穿戴|未记录|未知|无|同上|不变|未变|无变化|照旧|沿用.*|保持.*)$/;
@@ -2236,13 +2370,27 @@ function wornWearClauses(wear) {
 
 // Re-wearing unlocks an item only when both the item's base name and any distinguishing
 // parenthetical attributes (e.g. "红宝石" vs "蓝宝石") are present in the wear clause.
+function wearContainsExactAttribute(clause, detail) {
+    const text = String(clause || '').normalize('NFKC');
+    const value = String(detail || '').normalize('NFKC');
+    if (/^编号\d+$/.test(value)) {
+        return new RegExp(value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '(?![0-9])').test(text);
+    }
+    // A color must not match as a substring of a more specific color (红色 != 深红色).
+    if (/(?:色|黑|白|红|蓝|绿|黄|紫|灰|棕)$/.test(value)) {
+        const escaped = value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        return new RegExp('(?<![深浅暗淡亮鲜浓墨绛橘粉])' + escaped).test(text);
+    }
+    return text.includes(value);
+}
+
 function isNamedInWear(identity, clauses) {
-    const name = identity.replace(/\([^()]*\)/g, "");
+    const name = identity.replace(/\([^()]*\)/g, '');
     if (name.length < 2) return false;
-    const details = [...identity.matchAll(/\(([^()]*)\)/g)].map(match => match[1]).filter(Boolean);
+    const details = [...identity.matchAll(/\(([^()]*)\)/g)].flatMap(match => match[1].split(',')).filter(Boolean);
     return clauses.some(clause => {
-        const piece = clause.replace(/\([^()]*\)/g, "").replace(WEAR_ON_PREFIX, "");
-        if (!details.every(detail => clause.includes(detail))) return false;
+        const piece = clause.replace(/\([^()]*\)/g, '').replace(WEAR_ON_PREFIX, '');
+        if (!details.every(detail => wearContainsExactAttribute(clause, detail))) return false;
         if (clause.includes(name)) return true;
         // Only allow short-name matching (e.g. "羊绒大衣" -> "炭黑色双排扣羊绒大衣") when
         // the worn piece is a specific multi-character garment/item name, never a generic tail
@@ -2719,7 +2867,11 @@ export async function summarizeSingleTurn(settings, memoryData, turnInfo) {
     }
     if (!turnInfo.shouldCommit()) return null;
     if (!turnInfo.memoryAlreadyNormalized) normalizeMemoryData(memoryData);
+    const memoryBaseline = buildMemoryUpdateBaseline(memoryData);
+    const canCommit = () => !signal?.aborted && turnInfo.shouldCommit()
+        && buildMemoryUpdateBaseline(memoryData) === memoryBaseline;
     const working = cloneMemoryForUpdate(memoryData, true);
+    reconcileMergeError(working);
 
     if (working.lastProcessedMessageId >= startMessageId) {
         const live = working.stateSync ? { ledger: deepClone(working.stateLedger), sync: deepClone(working.stateSync) } : null;
@@ -2734,6 +2886,12 @@ export async function summarizeSingleTurn(settings, memoryData, turnInfo) {
     const stateBaseRound = getStateLedgerCursor(working).round;
     const stateInputLedger = incrementalState ? working.stateLedger
         : (splitState ? getStateLedgerAtMessage(working, startMessageId - 1).ledger : working.stateLedger);
+    const timeIntervalState = getStateLedgerAtMessage(working, startMessageId - 1);
+    const intervalTime = timeIntervalState?.endMessageId >= 0 ? asString(timeIntervalState?.ledger?.time, "") : "";
+    const timeAnchorHint = intervalTime && intervalTime !== "未知时间"
+        ? `\n【归档区间起点对应账本时间参考】${intervalTime}`
+        : "";
+    const archiveTimeSource = `【归档区间时间依据】第 ${roundRange} 轮；时间锚点仅取原文、对应摘要或该区间对应账本中的明示信息，无依据时可省略。${timeAnchorHint}`;
     working.stateLedger.todosAndPromises = pruneExpiredCompletedTodos(
         working.stateLedger.todosAndPromises,
         currentRound,
@@ -2766,7 +2924,7 @@ ${CHARACTER_MEMORY_RULES}
    - 必须采用清楚的事实型时间线口吻（拒绝任何代码感或“第X楼”等机械字眼）。
    - 范例：“十月十四日上午，在客厅里，甲将密信交给乙，乙答应周五前送达并当场收好火漆封条。”
    - 用剧情中的实际人物称呼叙述，不要套用“Char/User”占位名。
-   - **每条摘要必须以具体的剧情内时间锚点开头**：使用原文或账本中明确出现的日期、时刻、季节等具体表达。严禁用“当夜/次日/数日后/那天”等宽泛词开头。时间锚点之后的叙述内部才可以用相对推进。整份对话都没有明确时间时，用“第一日/第二日”这类从剧情开头数起的天数表达，并以上一段账本的时间为基准继续推进。严禁把楼层显示时间戳当作剧情时间，严禁编造原文和账本都没有依据的精确日期。
+   - ${STORY_TIME_RULE}
 ${l0SelectionAndLengthRule}
    - 提取 3~5 个关键词 (keywords)。
    - 尚未公开的私密视角只写入对应角色的 viewTarget，不要写进 l0_summary、公共时间线或其他角色条目。
@@ -2796,10 +2954,10 @@ ${l0SelectionAndLengthRule}
 
 请严格按以下 JSON 结构返回：
 {
-  "l0_summary": "[具体时间] 剧情纯叙事...",
+  "l0_summary": "有依据的具体剧情时间锚点或起止时间 + 剧情事实；无时间依据可省略锚点",
   "keywords": ["关键词1", "关键词2"],
   "stateLedger": {
-    "time": "具体日期与时间段（例：春季某日上午）",
+    "time": "原文或归档区间对应账本有依据的剧情时间；无依据时为未知时间",
     "characters": {
       "剧情内实际称呼": {
         "canonicalName": "该个体最稳定的本名",
@@ -2832,13 +2990,14 @@ ${l0SelectionAndLengthRule}
   }
 }`;
 
-    if (summaryOnly) systemPrompt = "你是剧情事实归档器。仅总结提供的连续剧情，返回 JSON {\"l0_summary\":\"剧情事实\",\"keywords\":[\"关键词\"]}。不要返回或更新人物状态账本。署名只用于区分发言，不能据此虚构剧情身份。尚未公开的私密视角、密信或偷听内容不写入公共剧情时间线。l0_summary 必须以具体的剧情内时间锚点开头（原文或与归档区间对应的账本锚点中明确出现的日期/时刻/季节），严禁用“当夜/次日/数日后”等宽泛词开头；覆盖多轮时开头给出起止锚点，锚点之后的内部推进才可用相对表达；整份对话都没有明确时间时，用“第一日/第二日”这类天数表达。严禁编造没有依据的精确日期，严禁把楼层时间戳当剧情时间。\n" + l0SelectionAndLengthRule + "\n关键词不超过 5 个。\n" + SUMMARY_FACTS_ONLY_RULE;
+    if (summaryOnly) systemPrompt = "你是剧情事实归档器。仅总结提供的连续剧情，返回 JSON {\"l0_summary\":\"有依据的具体剧情时间锚点或起止时间 + 剧情事实；无时间依据可省略锚点\",\"keywords\":[\"关键词\"]}。不要返回或更新人物状态账本。署名只用于区分发言，不能据此虚构剧情身份。尚未公开的私密视角、密信或偷听内容不写入公共剧情时间线。" + STORY_TIME_RULE + "\n" + l0SelectionAndLengthRule + "\n关键词不超过 5 个。\n" + SUMMARY_FACTS_ONLY_RULE;
 
-    if (incrementalState) systemPrompt = "同时完成两项任务：l0_summary 以具体的剧情内时间锚点开头（原文或账本中明确出现的日期/时刻/季节；严禁“当夜/次日/数日后”等宽泛词开头，锚点之后的内部推进才可用相对表达；整份对话都没有明确时间时用“第一日/第二日”这类天数表达），总结本次归档范围的全部剧情，keywords 返回不超过 5 个关键词；stateUpdate 仅返回状态基准第 " + stateBaseRound + " 轮之后的新变化。禁止重新执行基准之前的转交、消耗或穿脱。不要返回完整 stateLedger 或完整物品清单。尚未公开的私密视角不写入公共总结。\n" + l0SelectionAndLengthRule + "\n根对象格式：" + JSON.stringify({ l0_summary: "剧情事实", keywords: [], stateUpdate: { version: 1, baseRound: stateBaseRound, changes: {} } }) + "\n以下状态协议的完整 JSON 应放在 stateUpdate 字段内：\n" + buildStateUpdateInstruction(stateBaseRound) + "\n" + SUMMARY_FACTS_ONLY_RULE;
+    if (incrementalState) systemPrompt = "同时完成两项任务：" + STORY_TIME_RULE + "\n总结本次归档范围的全部剧情，keywords 返回不超过 5 个关键词；stateUpdate 仅返回状态基准第 " + stateBaseRound + " 轮之后的新变化。禁止重新执行基准之前的转交、消耗或穿脱。不要返回完整 stateLedger 或完整物品清单。尚未公开的私密视角不写入公共总结。\n" + l0SelectionAndLengthRule + "\n根对象格式：" + JSON.stringify({ l0_summary: "有依据的具体剧情时间锚点或起止时间 + 剧情事实；无时间依据可省略锚点", keywords: [], stateUpdate: { version: 1, baseRound: stateBaseRound, changes: {} } }) + "\n以下状态协议的完整 JSON 应放在 stateUpdate 字段内：\n" + buildStateUpdateInstruction(stateBaseRound) + "\n" + SUMMARY_FACTS_ONLY_RULE;
 
     const safeUserName = String(userName || "").slice(0, 200);
     const safeCharName = String(charName || "").slice(0, 200);
     let userPrompt = `【本次归档范围】：第 ${roundRange} 轮（连续 ${roundCount} 轮）
+${archiveTimeSource}
 【发言标识，仅用于区分输入与回复，不代表剧情身份】：
 - 玩家输入署名：${safeUserName || "未设置"}
 - 本条回复的发言者/角色卡名：${safeCharName || "未设置"}
@@ -2851,11 +3010,7 @@ ${dialogueText}
 
 请先根据剧情本身判断实际出场个体，输出覆盖这段连续剧情的 L0 摘要，并更新到第 ${currentRound} 轮结束后的状态：`;
     if (summaryOnly) {
-        // Only pass a time anchor that corresponds to the archived span (never later live ledger time).
-        const intervalState = getStateLedgerAtMessage(working, startMessageId - 1);
-        const intervalTime = intervalState?.endMessageId >= 0 ? asString(intervalState?.ledger?.time, "") : "";
-        const timeAnchorHint = intervalTime && intervalTime !== "未知时间" ? `\n【归档前对应剧情时间参考】${intervalTime}` : "";
-        userPrompt = "【本次归档范围】第 " + roundRange + " 轮（连续 " + roundCount + " 轮）" + timeAnchorHint + "\n【玩家署名】" + safeUserName + "\n【回复署名】" + safeCharName + "\n【剧情原文】\n" + stripStateUpdateBlocks(dialogueText);
+        userPrompt = `【本次归档范围】第 ${roundRange} 轮（连续 ${roundCount} 轮）\n${archiveTimeSource}\n【玩家署名】${safeUserName}\n【回复署名】${safeCharName}\n【剧情原文】\n${stripStateUpdateBlocks(dialogueText)}`;
     }
 
     if (incrementalState) userPrompt += "\n【状态基准】第 " + stateBaseRound + " 轮结束；状态只提取该基准之后的新变化，剧情总结仍覆盖第 " + roundRange + " 轮全部事实。";
@@ -2871,6 +3026,8 @@ ${dialogueText}
 
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
         try {
+            throwIfAborted(signal);
+            if (!canCommit()) return null;
             if (attempt > 1) {
                 diagnostics.summaryRetries++;
                 const backoffMs = Math.min(4000, 500 * 2 ** (attempt - 2));
@@ -2880,6 +3037,7 @@ ${dialogueText}
                     turnInfo.onRetry(attempt, maxAttempts, lastError);
                 }
                 await sleepWithAbort(delayMs, signal);
+                if (!canCommit()) return null;
             }
 
             const retryInstruction = compressRetryRequested
@@ -2955,7 +3113,8 @@ ${dialogueText}
     }
 
     // Avoid paid embedding/merge work when the chat or epoch is already stale.
-    if (!turnInfo.shouldCommit()) return null;
+    throwIfAborted(signal);
+    if (!canCommit()) return null;
     const summaryText = sanitizeSummaryFlourish(parsed.l0_summary);
     if (!summaryText || summaryText.length > summaryMaxChars) {
         throw new Error(`摘要长度（${summaryText.length} 字）超过可保存上限（${summaryMaxChars} 字），拒绝静默截断`);
@@ -3000,15 +3159,17 @@ ${dialogueText}
     working.levels[0].push(l0Entry);
     working.archivePool.push(l0Entry);
 
-    if (!turnInfo.shouldCommit()) return null;
-    await checkAndCascadeMerge(settings, working, { signal });
+    if (!canCommit()) return null;
+    reconcileMergeError(working);
+    const recoverMergeErrors = turnInfo.recoverMergeErrors !== false;
+    const mergeResult = recoverMergeErrors && working.lastMergeError
+        ? { status: "deferred" }
+        : await checkAndCascadeMerge(settings, working, { signal, shouldCommit: canCommit, recoverMergeErrors });
 
     throwIfAborted(signal);
-    if (!turnInfo.shouldCommit()) {
-        return null;
-    }
+    if (!canCommit()) return null;
     commitMemoryUpdate(memoryData, working);
-    return l0Entry;
+    return { ...l0Entry, mergeStatus: mergeResult.status };
 }
 
 /**
@@ -3016,58 +3177,84 @@ ${dialogueText}
  */
 export async function checkAndCascadeMerge(settings, memoryData, options = {}) {
     const signal = options.signal || null;
+    const shouldCommit = typeof options.shouldCommit === "function" ? options.shouldCommit : () => true;
     throwIfAborted(signal);
-    if (!memoryData.levels || typeof memoryData.levels !== "object") {
-        memoryData.levels = { 0: [] };
-    }
+    if (!memoryData || typeof memoryData !== "object") throw new TypeError("checkAndCascadeMerge requires memory data");
+    if (!shouldCommit()) return { status: "blocked" };
+    const memoryBaseline = buildMemoryUpdateBaseline(memoryData);
+    const canCommit = () => !signal?.aborted && shouldCommit()
+        && buildMemoryUpdateBaseline(memoryData) === memoryBaseline;
+    const working = normalizeMemoryData(deepClone(memoryData));
+    const recover = options.recoverMergeErrors === true;
+    reconcileMergeError(working);
     const chunkSize = Math.min(20, Math.max(2, numOr(settings.mergeChunkSize, 5)));
-    // 与注入/缺失检测保持同一有效性口径：清理后全为空的 L0 不算覆盖，避免在无效摘要之上合并。
-    const coverage = getL0CoverageRanges(memoryData.archivePool.filter(hasSummaryFacts));
+    const coverage = getL0CoverageRanges(working.archivePool.filter(hasSummaryFacts));
+    let status = "complete";
+    let activeContext = null;
 
-    for (let lvl = 0; lvl < MAX_MEMORY_LEVEL; lvl++) {
-        if (!Array.isArray(memoryData.levels[lvl])) {
-            memoryData.levels[lvl] = [];
-        }
-        const keepRecent = ACTIVE_LEVEL_MIN_KEEP[lvl] ?? chunkSize - 1;
-        const mergeThreshold = keepRecent + chunkSize;
-        while (memoryData.levels[lvl].length >= mergeThreshold) {
-            throwIfAborted(signal);
-            const itemsToMerge = memoryData.levels[lvl].slice(0, chunkSize);
-            const range = getContinuousRoundRange(itemsToMerge);
-            if (!range || (lvl > 0 && coverage.length > 0 && !isRoundRangeCovered(range, coverage))) break;
-            const mergedRoundRange = `${range.start}-${range.end}`;
+    try {
+        for (let lvl = 0; lvl < MAX_MEMORY_LEVEL; lvl++) {
+            if (!Array.isArray(working.levels[lvl])) working.levels[lvl] = [];
+            const keepRecent = ACTIVE_LEVEL_MIN_KEEP[lvl] ?? chunkSize - 1;
+            const mergeThreshold = keepRecent + chunkSize;
+            while (working.levels[lvl].length >= mergeThreshold) {
+                throwIfAborted(signal);
+                if (!canCommit()) return { status: "blocked" };
+                const itemsToMerge = working.levels[lvl].slice(0, chunkSize);
+                const range = getContinuousRoundRange(itemsToMerge);
+                if (!range || (lvl > 0 && coverage.length > 0 && !isRoundRangeCovered(range, coverage))) {
+                    status = "blocked";
+                    break;
+                }
+                const mergedRoundRange = `${range.start}-${range.end}`;
+                activeContext = { level: lvl + 1, roundRange: mergedRoundRange, items: itemsToMerge, baseline: null };
+                const mergedText = await mergeSummariesAtLevel(settings, lvl, itemsToMerge, mergedRoundRange, signal);
+                throwIfAborted(signal);
+                if (!canCommit()) return { status: "blocked" };
+                if (!mergedText) throw new Error(`L${lvl + 1} 合并返回为空，已保留原 L${lvl} 条目`);
 
-            const mergedText = await mergeSummariesAtLevel(
-                settings,
-                lvl,
-                itemsToMerge,
-                mergedRoundRange,
-                signal,
-            );
-            if (!mergedText) {
-                throw new Error(`L${lvl + 1} 合并返回为空，已保留原 L${lvl} 条目`);
+                working.levels[lvl].splice(0, chunkSize);
+                if (!Array.isArray(working.levels[lvl + 1])) working.levels[lvl + 1] = [];
+                working.levels[lvl + 1].push({
+                    id: `L${lvl + 1}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+                    level: lvl + 1,
+                    roundRange: mergedRoundRange,
+                    text: mergedText,
+                    timestamp: Date.now(),
+                });
+                activeContext = null;
+                if (lvl + 1 === MAX_MEMORY_LEVEL) capTopLevelEntries(working);
             }
-
-            memoryData.levels[lvl].splice(0, chunkSize);
-            if (!Array.isArray(memoryData.levels[lvl + 1])) {
-                memoryData.levels[lvl + 1] = [];
-            }
-            memoryData.levels[lvl + 1].push({
-                id: `L${lvl + 1}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-                level: lvl + 1,
-                roundRange: mergedRoundRange,
-                text: mergedText,
-                timestamp: Date.now(),
-            });
-            if (lvl + 1 === MAX_MEMORY_LEVEL) capTopLevelEntries(memoryData);
         }
+
+        if (!Array.isArray(working.levels[MAX_MEMORY_LEVEL])) working.levels[MAX_MEMORY_LEVEL] = [];
+        capTopLevelEntries(working);
+        if (canCommit()) {
+            const farStatus = await flushFarHistory(settings, working, { signal, shouldCommit: canCommit });
+            if (farStatus.status === "blocked" && status === "complete") status = "blocked";
+        }
+    } catch (error) {
+        if (signal?.aborted || error?.name === "AbortError") throw createAbortError();
+        if (!canCommit()) return { status: "blocked" };
+        if (!recover) throw error;
+        activeContext = activeContext || error?.mergeContext || null;
+        if (!activeContext) throw error;
+        working.lastMergeError = {
+            message: String(error?.message || error).slice(0, 300),
+            level: activeContext.level,
+            roundRange: activeContext.roundRange,
+            at: Date.now(),
+            sourceSignature: mergeSourceSignature(activeContext.level, activeContext.items, activeContext.baseline),
+        };
+        status = "failed";
     }
 
-    if (!Array.isArray(memoryData.levels[MAX_MEMORY_LEVEL])) {
-        memoryData.levels[MAX_MEMORY_LEVEL] = [];
-    }
-    capTopLevelEntries(memoryData);
-    await flushFarHistory(settings, memoryData, { signal });
+    throwIfAborted(signal);
+    if (!canCommit()) return { status: "blocked" };
+    if (status === "complete") working.lastMergeError = null;
+    else reconcileMergeError(working);
+    commitMemoryUpdate(memoryData, working);
+    return { status, ...(status === "failed" ? { error: working.lastMergeError } : {}) };
 }
 
 /**
@@ -3079,8 +3266,10 @@ export async function rebuildMemoryHierarchy(settings, memoryData, shouldCommit 
     if (!shouldCommit()) return false;
     const signal = options.signal || null;
     throwIfAborted(signal);
-    normalizeMemoryData(memoryData);
-    const working = cloneMemoryForUpdate(memoryData, true);
+    const memoryBaseline = buildMemoryUpdateBaseline(memoryData);
+    const canCommit = () => !signal?.aborted && shouldCommit()
+        && buildMemoryUpdateBaseline(memoryData) === memoryBaseline;
+    const working = normalizeMemoryData(deepClone(memoryData));
     const l0Entries = working.archivePool
         .filter(item => item && item.level === 0)
         .sort((a, b) =>
@@ -3092,9 +3281,13 @@ export async function rebuildMemoryHierarchy(settings, memoryData, shouldCommit 
     working.farHistory = { text: "", earliestRound: 0, latestRound: 0, updatedAt: 0 };
     working.pendingFarHistory = [];
     for (const item of l0Entries) item.level = 0;
-    await checkAndCascadeMerge(settings, working, { signal });
+    const result = await checkAndCascadeMerge(settings, working, {
+        signal,
+        shouldCommit: canCommit,
+        recoverMergeErrors: options.recoverMergeErrors === true,
+    });
     throwIfAborted(signal);
-    if (!shouldCommit()) return false;
+    if (result.status !== "complete" || !canCommit()) return false;
     commitMemoryUpdate(memoryData, working);
     return true;
 }
@@ -3120,8 +3313,8 @@ async function mergeSummariesAtLevel(settings, currentLevel, items, mergedRoundR
 合并要求：
 ${SUMMARY_FACTS_ONLY_RULE}
 ${levelPromptSpec.focus}
-2. 只做去重和压缩，不续写、不推测心理、不渲染气氛，也不添加原文没有的比喻、隐喻或结尾抒情段。
-3. 禁止使用“两人之间热烈的情感张力缓慢升腾”“空气中弥漫着暧昧的氛围”等空泛套话；段首以本段起止的具体剧情内时间锚点开头，禁止用“那一周里/数日间/近日”等宽泛词开头；段内保留各事件自带的时间标记，锚点之后才可用相对推进；整段都没有明确时间锚点时，用“第一日/第二日”这类天数表达限定时间。严禁把楼层编号或现实时间戳当作剧情时间，也不得为了“起承转合”编造过渡。
+2. ${STORY_TIME_RULE}
+3. 只做去重和压缩，不续写、不推测心理、不渲染气氛，也不添加原文没有的比喻、隐喻或结尾抒情段。
 4. **直接输出合并后的纯叙事文本**，严禁包含任何代码或格式说明。`;
 
     const listText = items
@@ -3593,6 +3786,7 @@ export function invalidateDerivedSummariesInRange(memoryData, fromRound, toRound
         memoryData.fadedHistory = { earliestRound: 0, latestRound: 0, count: 0 };
         changed = true;
     }
+    if (!reconcileMergeError(memoryData)) changed = true;
     return changed;
 }
 
@@ -3691,8 +3885,9 @@ export async function backfillExistingChatHistory(
     normalizeMemoryData(memoryData);
     const sourceSignature = end => buildChatMessageFingerprint(chatMessages.slice(0, end + 1), true).join("\n");
     const restore = snapshot => {
+        const rawVectors = memoryData.rawVectors;
         for (const key of Object.keys(memoryData)) delete memoryData[key];
-        Object.assign(memoryData, deepClone(snapshot));
+        Object.assign(memoryData, deepClone(snapshot), { rawVectors });
     };
     let processedCount = 0;
     // A standalone caller can retry on the same memory object. The widget takes ownership
@@ -3703,7 +3898,7 @@ export async function backfillExistingChatHistory(
             if (result === false || result?.ok === false) throw new Error("聊天元数据保存接口返回失败");
             pendingBackfillSaves.delete(memoryData);
         } catch (cause) {
-            if (buildMemorySaveBaseline(memoryData) === buildMemorySaveBaseline(pending.draft)) {
+            if (buildMemoryUpdateBaseline(memoryData) === buildMemoryUpdateBaseline(pending.draft)) {
                 restore(pending.before);
                 if (typeof onSaveFailed === "function") onSaveFailed(pending);
                 else pendingBackfillSaves.set(memoryData, pending);
@@ -3716,7 +3911,7 @@ export async function backfillExistingChatHistory(
     const previousPending = pendingBackfillSaves.get(memoryData);
     if (previousPending) {
         if (sourceSignature(previousPending.endMessageId) !== previousPending.signature
-            || buildMemorySaveBaseline(memoryData) !== previousPending.baseMemory) {
+            || buildMemoryUpdateBaseline(memoryData) !== previousPending.baseMemory) {
             pendingBackfillSaves.delete(memoryData);
         } else {
             if (typeof onChunkSaved !== "function") throw new Error("有历史记忆等待保存，请提供保存回调后重试");
@@ -3741,17 +3936,22 @@ export async function backfillExistingChatHistory(
         settings.l0MergeMode !== "manual",
     );
     let beforeBatch = typeof onChunkSaved === 'function' ? deepClone(memoryData) : null;
-    let batchCount = 0, batchEndMessageId = -1, batchSignature = '';
+    let batchCount = 0, batchEndMessageId = -1, batchSignature = '', batchMemoryBaseline = '';
     let firstBatchRound = l0Groups[0]?.[0]?.round;
     const flushBatch = async () => {
         if (!batchCount || typeof onChunkSaved !== "function") return;
         const count = batchCount;
         batchCount = 0; // A failed save is retained once, never retried by finally.
         // Native edits can already have rolled back this batch while a later request awaited.
-        if (memoryData.lastProcessedMessageId !== batchEndMessageId) return;
+        if (memoryData.lastProcessedMessageId !== batchEndMessageId
+            || buildMemoryUpdateBaseline(memoryData) !== batchMemoryBaseline) return;
+        if (sourceSignature(batchEndMessageId) !== batchSignature) {
+            restore(beforeBatch);
+            return;
+        }
         const roundNumber = memoryData.lastProcessedRound;
         const pending = { before: beforeBatch, draft: deepClone(memoryData),
-            baseMemory: buildMemorySaveBaseline(beforeBatch), signature: batchSignature,
+            baseMemory: buildMemoryUpdateBaseline(beforeBatch), signature: batchSignature,
             endMessageId: memoryData.lastProcessedMessageId, roundNumber,
             roundRange: firstBatchRound === roundNumber ? String(roundNumber) : firstBatchRound + '-' + roundNumber,
             processedCount: count };
@@ -3765,6 +3965,8 @@ export async function backfillExistingChatHistory(
             if (typeof shouldAbort === "function" && shouldAbort()) return { processedCount, aborted: true };
             const group = l0Groups[i], firstTurn = group[0], lastTurn = group.at(-1);
             const msgIdx = lastTurn.idx, roundNumber = lastTurn.round;
+            const turnSourceSignature = sourceSignature(msgIdx);
+            let mergeFailed = false;
             const batchMsgs = [];
             for (const turn of group) {
                 const turnWindow = turn.window, turnParts = [];
@@ -3797,17 +3999,26 @@ export async function backfillExistingChatHistory(
                     onRetry: typeof onRetry === "function" ? (attempt, total, error) => onRetry(attempt, total, error, roundNumber) : null,
                     shouldCommit: () => !signal?.aborted && !(typeof shouldAbort === "function" && shouldAbort())
                         && (typeof shouldCommitTurn !== "function" || shouldCommitTurn())
-                        && group.every(turn => chatMessages[turn.idx] === turn.msg),
+                        && group.every(turn => chatMessages[turn.idx] === turn.msg)
+                        && sourceSignature(msgIdx) === turnSourceSignature,
                     memoryAlreadyNormalized: true, signal,
                 });
                 if (!result) return { processedCount, aborted: true };
+                mergeFailed = result.mergeStatus === "failed";
             }
             memoryData.lastProcessedMessageId = msgIdx;
             memoryData.lastProcessedRound = roundNumber;
             processedCount += group.length;
             batchCount += group.length;
             batchEndMessageId = msgIdx;
-            if (typeof onChunkSaved === 'function') batchSignature = sourceSignature(msgIdx);
+            if (typeof onChunkSaved === 'function') {
+                batchSignature = sourceSignature(msgIdx);
+                batchMemoryBaseline = buildMemoryUpdateBaseline(memoryData);
+            }
+            if (mergeFailed) {
+                await flushBatch();
+                return { processedCount, aborted: false, mergeFailed: true };
+            }
             if ((i + 1) % batchSaveSize === 0) await flushBatch();
         }
         return { processedCount, aborted: false };
