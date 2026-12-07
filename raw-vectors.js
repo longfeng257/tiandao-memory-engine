@@ -1,5 +1,4 @@
-import { isStoryMessage } from "./host-prompt.js";
-import { stripStateUpdateBlocks } from "./state-protocol.js";
+import { cleanMessageText, isStoryMessage } from "./host-prompt.js";
 import {
     diagnostics,
     createAbortError,
@@ -200,21 +199,71 @@ export function rawVectorMemoryActive(settings = {}) {
         && String(settings.embeddingApiUrl || "").trim() && String(settings.embeddingApiKey || "").trim());
 }
 
-function buildRawChunkText(msg) {
-    return stripStateUpdateBlocks(String(msg?.mes || ""));
+function rawFilterKey(settings) {
+    return JSON.stringify([String(settings.targetContentTags || ""),
+        String(settings.customStripTags || ""), Boolean(settings.includeNativeHidden)]);
 }
 
-// 原文块数据（签名、文本、分词）按消息对象缓存：字符串不可变，mes 引用相同即内容未变。
-// 召回与同步每轮都会扫描全部已归档楼层，避免对同一楼层反复做状态块剥离和全量分词。
-function rawChunkData(msg) {
+// 宿主正则可能随配置或消息深度改变结果，每次都读取当前过滤后的输入。
+// 仅在输入与正文过滤配置均未变时复用清理结果、签名及分词。
+function rawChunkData(msg, settings, index, readText) {
     if (!msg || typeof msg !== "object") return null;
+    const source = readText ? readText(index) : msg.mes;
+    const filters = rawFilterKey(settings);
     const cached = rawChunkDataCache.get(msg);
-    if (cached && cached.mes === msg.mes) return cached;
-    const text = buildRawChunkText(msg);
-    const data = { mes: msg.mes, text, sig: `${text.length}:${hashText(text)}`,
+    if (cached && cached.source === source && cached.filters === filters) return cached;
+    const text = cleanMessageText(source, settings.targetContentTags, settings.customStripTags);
+    const data = { source, filters, text, sig: `${text.length}:${hashText(text)}`,
         tokens: extractBigramsAndTokens(text) };
     rawChunkDataCache.set(msg, data);
     return data;
+}
+
+function validEmbeddingVector(value) {
+    if (!Array.isArray(value) || !value.length || value.length > 4096) return false;
+    for (let index = 0; index < value.length; index++) {
+        if (!Number.isFinite(value[index])) return false;
+    }
+    return true;
+}
+
+function rawVectorStatus(entry, chunk, scope, model) {
+    if (!entry) return 'pending';
+    if (entry.sig !== chunk.sig || entry.scope !== scope) return 'stale';
+    if (entry.embedding == null) return 'sampled';
+    return entry.model === model && validEmbeddingVector(entry.embedding)
+        && entry.dim === entry.embedding.length ? 'usable' : 'stale';
+}
+
+function indexBound(value, fallback) {
+    const number = Number(value ?? fallback);
+    return Number.isNaN(number) ? fallback : number;
+}
+
+function archivedRawUpper(memoryData, chat, maxMessageIndex = Infinity) {
+    return Math.min(numOr(memoryData?.lastProcessedMessageId, -1), chat.length - 1,
+        indexBound(maxMessageIndex, Infinity));
+}
+
+/** 当前原文索引的只读统计；不修复索引，也不请求向量服务。 */
+export function getRawVectorStats(settings, memoryData, chat, { readText } = {}) {
+    const list = Array.isArray(memoryData?.rawVectors) ? memoryData.rawVectors : [];
+    const stats = { stored: list.filter(entry => validEmbeddingVector(entry?.embedding)).length,
+        usable: 0, pending: 0, stale: 0, sampled: 0, total: 0 };
+    if (!Array.isArray(chat)) return stats;
+    const byIndex = new Map(list.filter(entry => Number.isInteger(entry?.index))
+        .map(entry => [entry.index, entry]));
+    const scope = rawVectorScope(settings), model = resolveEmbeddingModelName(settings);
+    const upper = archivedRawUpper(memoryData, chat);
+    for (let index = 0; index <= upper; index++) {
+        const msg = chat[index];
+        if (!isStoryMessage(msg, settings.includeNativeHidden)) continue;
+        const chunk = rawChunkData(msg, settings, index, readText);
+        if (!chunk?.text) continue;
+        stats.total++;
+        stats[rawVectorStatus(byIndex.get(index), chunk, scope, model)]++;
+    }
+    return stats;
 }
 
 function normalizeRawVectorEntry(entry) {
@@ -294,14 +343,15 @@ function recordEmbeddingFailure(failureKey, status = 0) {
  * 批量嵌入：一次 /embeddings 请求携带多段原文，按返回的 index 对齐。
  * 需要渠道支持 OpenAI /embeddings 批量格式（data 数组带 index）；仅支持单个文本的端点不适用。
  */
-export async function getEmbeddingVectors(settings, texts, timeoutMs = EMBEDDING_REQUEST_TIMEOUT_MS, signal = null, { maxInputChars = 1000 } = {}) {
+export async function getEmbeddingVectors(settings, texts, timeoutMs = EMBEDDING_REQUEST_TIMEOUT_MS, signal = null,
+    { maxInputChars = 1000, bypassCooldown = false } = {}) {
     throwIfAborted(signal);
     if (!settings.useEmbeddingApi || !String(settings.embeddingApiUrl || '').trim()
         || !String(settings.embeddingApiKey || '').trim() || !Array.isArray(texts) || texts.length === 0) return null;
     if (!Number.isInteger(maxInputChars) || maxInputChars < 1 || maxInputChars > 10000) throw new Error('无效的向量输入长度');
     const config = snapshotEmbeddingSettings(settings);
     const failureKey = rawBatchFailureKey(config);
-    if (Date.now() < (embeddingFailures.get(failureKey)?.until || 0)) return null;
+    if (!bypassCooldown && Date.now() < (embeddingFailures.get(failureKey)?.until || 0)) return null;
     const input = texts.map(text => String(text ?? '').slice(0, maxInputChars));
     try {
         diagnostics.embeddingRequests++;
@@ -321,17 +371,15 @@ export async function getEmbeddingVectors(settings, texts, timeoutMs = EMBEDDING
         const maxChars = Math.max(1_000_000, Math.min(16_000_000, input.length * 4096 * 32 + 4096));
         const data = JSON.parse(await readResponseText(res, timeoutMs, signal, { maxChars }));
         const rows = Array.isArray(data?.data) ? data.data.slice()
-            .sort((a, b) => numOr(a?.index, 0) - numOr(b?.index, 0)) : [];
-        const strict = maxInputChars !== 1000;
-        const validRows = !strict || rows.every((row, index) => row?.index === index
-            && Array.isArray(row.embedding) && row.embedding.length > 0 && row.embedding.length <= 4096
-            && row.embedding.every(Number.isFinite));
-        const vectors = rows.map(row => normalizeEmbeddingVector(row?.embedding));
-        if (!validRows || vectors.length !== input.length || vectors.some(vec => !vec?.length)
-            || (strict && vectors.some(vec => vec.length !== vectors[0]?.length))) {
+            .sort((a, b) => a?.index - b?.index) : [];
+        // 所有批量调用都必须完整、唯一、连续地覆盖输入；不修补或强制转换损坏数据。
+        if (rows.length !== input.length || rows.some((row, index) => row?.index !== index
+            || !validEmbeddingVector(row.embedding)
+            || row.embedding.length !== rows[0]?.embedding?.length)) {
             recordEmbeddingFailure(failureKey);
             return null;
         }
+        const vectors = rows.map(row => row.embedding);
         embeddingFailures.delete(failureKey);
         diagnostics.lastEmbeddingFailure = null;
         return vectors;
@@ -362,65 +410,82 @@ function waitForRawVectorSync(completion, signal) {
  * 补齐已归档原文楼层的向量索引（增量、可中止）。
  * 同一 memory 的后台同步和手动回填串行选取缺失项，等待者取消不影响正在请求的任务。
  */
-export async function embedArchivedRawVectors(settings, memoryData, chat, { signal = null, maxMessages = 48 } = {}) {
+export async function embedArchivedRawVectors(settings, memoryData, chat, {
+    signal = null, maxMessages = 48, minMessageIndex = 0, maxMessageIndex = Infinity,
+    readText, onBatch, canCommit = () => true,
+} = {}) {
     throwIfAborted(signal);
-    if (!rawVectorMemoryActive(settings) || !memoryData || typeof memoryData !== 'object' || !Array.isArray(chat)) return 0;
+    if (!rawVectorMemoryActive(settings) || !memoryData || typeof memoryData !== 'object'
+        || !Array.isArray(chat) || !canCommit()) return 0;
     while (rawVectorSyncTasks.has(memoryData)) {
         await waitForRawVectorSync(rawVectorSyncTasks.get(memoryData), signal);
         throwIfAborted(signal);
+        if (!canCommit()) return 0;
     }
     let release;
     const completion = new Promise(resolve => { release = resolve; });
     rawVectorSyncTasks.set(memoryData, completion);
     try {
-        return await embedArchivedRawVectorsNow(settings, memoryData, chat, signal, maxMessages);
+        return await embedArchivedRawVectorsNow(settings, memoryData, chat, {
+            signal, maxMessages, minMessageIndex, maxMessageIndex, readText, onBatch, canCommit,
+        });
     } finally {
         rawVectorSyncTasks.delete(memoryData);
         release();
     }
 }
 
-async function embedArchivedRawVectorsNow(settings, memoryData, chat, signal, maxMessages) {
-    if (!rawVectorMemoryActive(settings) || settings.enabled === false) return 0;
+async function embedArchivedRawVectorsNow(settings, memoryData, chat, {
+    signal, maxMessages, minMessageIndex, maxMessageIndex, readText, onBatch, canCommit,
+}) {
+    if (!rawVectorMemoryActive(settings) || settings.enabled === false || !canCommit()) return 0;
     const config = snapshotEmbeddingSettings(settings);
     const serviceKey = embeddingServiceKey(config);
     const currentModel = config.embeddingModel;
     const scope = rawVectorScope(config);
+    const filters = rawFilterKey(settings);
     const configIsCurrent = () => rawVectorMemoryActive(settings) && settings.enabled !== false
-        && embeddingServiceKey(settings) === serviceKey;
-    const upper = Math.min(numOr(memoryData.lastProcessedMessageId, -1), chat.length - 1);
-    if (upper < 0) return 0;
+        && embeddingServiceKey(settings) === serviceKey && rawFilterKey(settings) === filters && canCommit();
+    const lower = Math.max(0, Math.ceil(indexBound(minMessageIndex, 0)));
+    const upper = archivedRawUpper(memoryData, chat, maxMessageIndex);
+    if (upper < lower) return 0;
     if (!Array.isArray(memoryData.rawVectors)) memoryData.rawVectors = [];
-    const byIndex = new Map(memoryData.rawVectors.map(entry => [entry.index, entry]));
+    const byIndex = new Map(memoryData.rawVectors.filter(entry => entry && typeof entry === 'object')
+        .map(entry => [entry.index, entry]));
     const jobs = [];
-    for (let index = 0; index <= upper && jobs.length < maxMessages; index++) {
+    for (let index = lower; index <= upper && jobs.length < maxMessages; index++) {
         const msg = chat[index];
-        if (!msg || !isStoryMessage(msg, settings.includeNativeHidden)) continue;
-        const chunk = rawChunkData(msg);
+        if (!isStoryMessage(msg, settings.includeNativeHidden)) continue;
+        const chunk = rawChunkData(msg, settings, index, readText);
         // 空文本（纯状态块、空楼层）不建向量，避免单条空 input 卡住整批。
-        if (!chunk || !chunk.text) continue;
-        const existing = byIndex.get(index);
+        if (!chunk?.text) continue;
+        const status = rawVectorStatus(byIndex.get(index), chunk, scope, currentModel);
         // Scoped sampling placeholders skip repeat work; legacy/unscoped indexes rebuild once.
-        if (existing && existing.sig === chunk.sig && existing.scope === scope
-            && (!Array.isArray(existing.embedding) || existing.model === currentModel)) continue;
+        if (status === 'usable' || status === 'sampled') continue;
         jobs.push({ index, sig: chunk.sig, text: chunk.text, message: msg });
     }
+    const jobIsCurrent = job => {
+        const msg = chat[job.index];
+        return job.index >= lower && job.index <= archivedRawUpper(memoryData, chat, maxMessageIndex)
+            && msg === job.message && isStoryMessage(msg, settings.includeNativeHidden)
+            && rawChunkData(msg, settings, job.index, readText)?.sig === job.sig;
+    };
     let embedded = 0;
     for (let offset = 0; offset < jobs.length; offset += RAW_VECTOR_BATCH_SIZE) {
         throwIfAborted(signal);
         if (!configIsCurrent()) break;
-        const batch = jobs.slice(offset, offset + RAW_VECTOR_BATCH_SIZE);
+        const batch = jobs.slice(offset, offset + RAW_VECTOR_BATCH_SIZE).filter(jobIsCurrent);
+        if (!batch.length) continue;
+        if (!configIsCurrent()) break;
         const vectorStore = memoryData.rawVectors;
         const batchTimeout = Math.max(EMBEDDING_REQUEST_TIMEOUT_MS, batch.length * RAW_VECTOR_TIMEOUT_PER_ITEM_MS);
         const vectors = await getEmbeddingVectors(config, batch.map(job => job.text), batchTimeout, signal);
         throwIfAborted(signal);
         if (!vectors || !configIsCurrent() || memoryData.rawVectors !== vectorStore) break;
-        const liveUpper = Math.min(numOr(memoryData.lastProcessedMessageId, -1), chat.length - 1);
         const updates = [];
         for (let i = 0; i < batch.length; i++) {
-            const job = batch[i], msg = chat[job.index];
-            if (job.index > liveUpper || msg !== job.message || !isStoryMessage(msg, settings.includeNativeHidden)
-                || rawChunkData(msg)?.sig !== job.sig) continue;
+            const job = batch[i];
+            if (!jobIsCurrent(job)) continue;
             const entry = {
                 index: job.index,
                 sig: job.sig,
@@ -433,12 +498,18 @@ async function embedArchivedRawVectorsNow(settings, memoryData, chat, signal, ma
             validatedRawVectorEntries.add(entry);
         }
         if (!updates.length) continue;
+        if (!configIsCurrent() || memoryData.rawVectors !== vectorStore) break;
         // Only replace this successfully verified batch, preserving other completed indexes.
         const updated = new Set(updates.map(entry => entry.index));
         memoryData.rawVectors = vectorStore.filter(entry => !updated.has(entry.index)).concat(updates);
         memoryData.rawVectors.sort((a, b) => a.index - b.index);
         sampleRawVectorEmbeddings(memoryData);
         embedded += updates.length;
+        if (typeof onBatch === 'function') {
+            if (!configIsCurrent()) break;
+            await onBatch(updates.length);
+            throwIfAborted(signal);
+        }
     }
     return embedded;
 }
@@ -591,33 +662,51 @@ export async function retrieveRawExcerpts(settings, memoryData, queryText, optio
     const expanded = [focus, ...new Set(names)].join(' ');
     const config = snapshotEmbeddingSettings(settings);
     const serviceKey = embeddingServiceKey(config);
-    const queryEmbedding = await getQueryEmbedding(config, expanded, options.allowNetwork !== false);
-    if (Boolean(settings.useEmbeddingApi) !== config.useEmbeddingApi
-        || embeddingServiceKey(settings) !== serviceKey) return [];
+    const filters = rawFilterKey(settings);
+    const rawEnabled = Boolean(settings.vectorRawMemory);
+    const enabled = settings.enabled !== false;
+    const configIsCurrent = () => Boolean(settings.useEmbeddingApi) === config.useEmbeddingApi
+        && embeddingServiceKey(settings) === serviceKey && rawFilterKey(settings) === filters
+        && Boolean(settings.vectorRawMemory) === rawEnabled && (settings.enabled !== false) === enabled;
     const embeddingModel = config.embeddingModel;
     const scope = rawVectorScope(config);
+    const collectCandidates = () => {
+        const upper = archivedRawUpper(memoryData, chat, options.generationEnd);
+        const rawStart = indexBound(options.rawStart, Infinity);
+        const candidates = [];
+        for (const entry of Array.isArray(memoryData.rawVectors) ? memoryData.rawVectors : []) {
+            if (!Number.isInteger(entry?.index) || entry.index < 0 || entry.index > upper
+                || entry.index >= rawStart || options.excludedIndexes?.has(entry.index)) continue;
+            const msg = chat[entry.index];
+            if (!isStoryMessage(msg, settings.includeNativeHidden)) continue;
+            const chunk = rawChunkData(msg, settings, entry.index, options.readText);
+            if (!chunk?.text || rawVectorStatus(entry, chunk, scope, embeddingModel) !== 'usable') continue;
+            const entryRound = roundForMessageIndex(options.roundIndex, entry.index);
+            const textLower = chunk.text.toLowerCase();
+            // For a current-state/usage question, a newer source-backed ledger value supersedes older raw wording.
+            if (intent.current && entryRound > 0 && stateMatchChecks.some(check =>
+                check.factRound > entryRound && check.aliases.some(alias => textLower.includes(alias))
+            )) continue;
+            candidates.push({ entry, message: msg, chunk, textLower });
+        }
+        return candidates;
+    };
+    // 先排除无效、近期及本轮保留的原文，避免空候选仍计费或占满 Top-K。
+    const candidates = collectCandidates();
+    if (!candidates.length || !configIsCurrent()) return [];
+    const queryEmbedding = await getQueryEmbedding(config, expanded, options.allowNetwork !== false);
+    if (!configIsCurrent()) return [];
+    const original = new Map(candidates.map(candidate => [candidate.entry, candidate]));
     const queryBigrams = extractBigramsAndTokens(expanded);
-    const upper = Math.min(numOr(memoryData.lastProcessedMessageId, -1), chat.length - 1);
+    const upper = archivedRawUpper(memoryData, chat, options.generationEnd);
     const scored = [];
-    for (const entry of memoryData.rawVectors || []) {
-        if (!Array.isArray(entry.embedding) || !Number.isInteger(entry.index)) continue;
-        if (entry.index > upper) continue;
-        const msg = chat[entry.index];
-        if (!isStoryMessage(msg, settings.includeNativeHidden)) continue;
-        const chunk = rawChunkData(msg);
-        if (!chunk || entry.sig !== chunk.sig) continue;
-        // 查询向量不可用（超时/熔断/断网）时退化为纯词法召回，而不是零召回；
-        // 词法打分不依赖向量维度与模型，此时对全部条目放行。
-        if (queryEmbedding && (entry.dim !== queryEmbedding.length || entry.model !== embeddingModel
-            || entry.scope !== scope)) continue;
+    // 请求期间内容、可见性、过滤结果、排除集合或索引可能变化，返回前全部复核。
+    for (const { entry, message, chunk, textLower } of collectCandidates()) {
+        const previous = original.get(entry);
+        if (!previous || message !== previous.message || chunk.sig !== previous.chunk.sig) continue;
+        // 查询失败时只在当前有效原文索引内进行词法召回。
+        if (queryEmbedding && entry.dim !== queryEmbedding.length) continue;
         const text = chunk.text;
-        if (!text) continue;
-        const entryRound = roundForMessageIndex(options.roundIndex, entry.index);
-        const textLower = text.toLowerCase();
-        // For a current-state/usage question, a newer source-backed ledger value supersedes older raw wording.
-        if (intent.current && entryRound > 0 && stateMatchChecks.some(check =>
-            check.factRound > entryRound && check.aliases.some(alias => textLower.includes(alias))
-        )) continue;
         let score = 0;
         const reasons = [];
         const aliasPair = namePairs.find(([, lower]) => textLower.includes(lower));
@@ -636,7 +725,9 @@ export async function retrieveRawExcerpts(settings, memoryData, queryText, optio
         scored.push({ entry, text, score, reason: reasons.join('；') || '话题词语相关' });
     }
     scored.sort((a, b) => b.score - a.score || (intent.current ? b.entry.index - a.entry.index : a.entry.index - b.entry.index));
-    const topK = Math.min(20, Math.max(1, numOr(settings.retrievalTopK, 3)));
+    const topKValue = settings.retrievalTopK;
+    const topK = Math.min(20, Math.max(1, topKValue == null
+        || (typeof topKValue === 'string' && !topKValue.trim()) ? 3 : numOr(topKValue, 3)));
     const selected = [];
     const seenTexts = new Set();
     for (const result of scored) {

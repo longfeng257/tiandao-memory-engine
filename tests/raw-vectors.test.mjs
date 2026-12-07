@@ -1,7 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { DEFAULT_SETTINGS, createEmptyMemoryData, normalizeMemoryData, buildRoundMessageIndex } from '../memory-engine.js';
-import { embedArchivedRawVectors, retrieveRawExcerpts, getEmbeddingVector, getEmbeddingVectors } from '../raw-vectors.js';
+import { DEFAULT_SETTINGS, createEmptyMemoryData, normalizeMemoryData, buildRoundMessageIndex,
+    cleanMessageText as engineCleanMessageText, getRawVectorStats as engineRawVectorStats,
+    retrieveRelevantArchivedMemories } from '../memory-engine.js';
+import { cleanMessageText, createPromptTextReader } from '../host-prompt.js';
+import { embedArchivedRawVectors, retrieveRawExcerpts, getEmbeddingVector, getEmbeddingVectors,
+    getRawVectorStats } from '../raw-vectors.js';
 import { buildChatHistoryReplacement } from '../history-builder.js';
 import { applyFactChanges, normalizeFactVectors } from '../long-term-memory.js';
 import { embedLongTermFactVectors } from '../fact-vectors.js';
@@ -69,7 +73,7 @@ test('legacy unscoped raw indexes rebuild once before contributing semantic scor
     assert.deepEqual(await retrieveRawExcerpts(settings, memory, '星际航线', { chat }), []);
     assert.equal(await embedArchivedRawVectors(settings, memory, chat), 2);
     assert.equal(await embedArchivedRawVectors(settings, memory, chat), 0);
-    assert.equal(mock.mock.callCount(), 3);
+    assert.equal(mock.mock.callCount(), 2, 'invalid legacy candidates must not request query embeddings');
 });
 
 for (const setting of ['embeddingModel', 'embeddingApiUrl', 'embeddingApiKey', 'vectorRawMemory']) {
@@ -239,3 +243,433 @@ for (const kind of ['raw', 'facts']) {
         assert.equal(mock.mock.callCount(), 1);
     });
 }
+
+test('host-prompt owns the unchanged cleaner and memory-engine preserves both public exports', () => {
+    assert.equal(engineCleanMessageText, cleanMessageText);
+    assert.equal(engineRawVectorStats, getRawVectorStats);
+    const source = '前文<thinking>排除内容</thinking><body> 铜钥匙正文 </body>'
+        + '<suwei_state>{"hidden":"机器状态"}</suwei_state>';
+    assert.equal(cleanMessageText(source, 'missing,body', 'thinking'), '铜钥匙正文');
+    assert.equal(cleanMessageText(source, '', 'thinking'), '前文<body> 铜钥匙正文 </body>');
+    assert.equal(cleanMessageText(source, '', ''), '前文<thinking>排除内容</thinking><body> 铜钥匙正文 </body>');
+});
+
+for (const mode of ['target', 'strip']) {
+    test('raw signatures, embeddings, lexical tokens and excerpts share host filtering: ' + mode, async t => {
+        const { settings, memory, chat } = fixture('filtered-' + mode);
+        settings.targetContentTags = mode === 'target' ? 'body' : '';
+        settings.customStripTags = 'aside';
+        chat.forEach((message, index) => {
+            const story = '铜钥匙正文' + index + '在渡口。';
+            message.mes = '<host-only>宿主秘密</host-only>'
+                + (mode === 'target' ? '<body>' + story + '</body>' : story)
+                + '<aside>排除秘密</aside><suwei_state>{"secret":"状态秘密"}</suwei_state>';
+        });
+        const before = JSON.stringify(chat);
+        const readText = createPromptTextReader(chat, text => text.replace(/<host-only>.*?<\/host-only>/g, ''));
+        const expected = chat.map((_, index) => '铜钥匙正文' + index + '在渡口。');
+        const mock = mockVectors(t, body => assert.deepEqual(body.input, expected));
+        assert.equal(await embedArchivedRawVectors(settings, memory, chat, { readText }), 2);
+        const recalled = await retrieveRawExcerpts(settings, memory, '铜钥匙', { chat, readText, allowNetwork: false });
+        assert.deepEqual(new Set(recalled.map(item => item.text)), new Set(expected));
+        assert.deepEqual(await retrieveRawExcerpts(settings, memory, '宿主秘密排除秘密状态秘密',
+            { chat, readText, allowNetwork: false }), []);
+        assert.equal(JSON.stringify(chat), before);
+        assert.deepEqual(getRawVectorStats(settings, memory, chat, { readText }),
+            { stored: 2, usable: 2, pending: 0, stale: 0, sampled: 0, total: 2 });
+        assert.equal(mock.mock.callCount(), 1);
+    });
+}
+
+test('a changed host reader invalidates cached text, tokens and signatures without editing msg.mes', async t => {
+    const { settings, memory, chat } = fixture('reader-invalidation');
+    const outputs = chat.map(message => message.mes);
+    const readText = index => outputs[index];
+    const mock = mockVectors(t);
+    assert.equal(await embedArchivedRawVectors(settings, memory, chat, { readText }), 2);
+    const oldSig = memory.rawVectors[0].sig, oldMes = chat[0].mes;
+    outputs[0] = '银铃藏在南岸的木箱。';
+    assert.equal(getRawVectorStats(settings, memory, chat, { readText }).stale, 1);
+    assert.ok(!(await retrieveRawExcerpts(settings, memory, '铜钥匙', { chat, readText, allowNetwork: false }))
+        .some(item => item.messageId === 0));
+    assert.equal(await embedArchivedRawVectors(settings, memory, chat, { readText }), 1);
+    assert.notEqual(memory.rawVectors[0].sig, oldSig);
+    assert.equal(chat[0].mes, oldMes);
+    assert.deepEqual((await retrieveRawExcerpts(settings, memory, '银铃藏在南岸的木箱',
+        { chat, readText, allowNetwork: false })).map(item => item.messageId), [0]);
+    assert.equal(mock.mock.callCount(), 2);
+});
+
+for (const setting of ['targetContentTags', 'customStripTags']) {
+    test('changing ' + setting + ' invalidates an old unfiltered index and rebuilds it once', async t => {
+        const { settings, memory, chat } = fixture('filter-invalidation-' + setting);
+        chat.forEach((message, index) => { message.mes = '<aside>旧的隐藏词' + index + '</aside><body>铜钥匙正文' + index + '</body>'; });
+        const mock = mockVectors(t);
+        assert.equal(await embedArchivedRawVectors(settings, memory, chat), 2);
+        const signatures = memory.rawVectors.map(entry => entry.sig);
+        settings[setting] = setting === 'targetContentTags' ? 'body' : 'aside';
+        assert.deepEqual(await retrieveRawExcerpts(settings, memory, '旧的隐藏词', { chat }), []);
+        assert.equal(mock.mock.callCount(), 1, 'stale filtered candidates cannot trigger a query');
+        assert.equal(getRawVectorStats(settings, memory, chat).stale, 2);
+        assert.equal(await embedArchivedRawVectors(settings, memory, chat), 2);
+        assert.ok(memory.rawVectors.every((entry, index) => entry.sig !== signatures[index]));
+        assert.equal(await embedArchivedRawVectors(settings, memory, chat), 0);
+        assert.equal(mock.mock.callCount(), 2);
+    });
+}
+
+for (const change of ['targetContentTags', 'customStripTags', 'includeNativeHidden', 'readText', 'cutoff', 'store', 'canCommit']) {
+    test('late raw batches are discarded after ' + change + ' changes', async t => {
+        const { settings, memory, chat } = fixture('late-filter-' + change);
+        const started = deferred(), release = deferred();
+        let valid = true, stripped = false, callbacks = 0;
+        const readText = index => stripped ? '' : chat[index].mes;
+        mockVectors(t, async () => { started.resolve(); await release.promise; });
+        const work = embedArchivedRawVectors(settings, memory, chat, {
+            readText, canCommit: () => valid, onBatch: () => { callbacks++; },
+        });
+        await started.promise;
+        if (change === 'targetContentTags') settings.targetContentTags = 'not-present';
+        if (change === 'customStripTags') settings.customStripTags = 'not-present';
+        if (change === 'includeNativeHidden') settings.includeNativeHidden = true;
+        if (change === 'readText') stripped = true;
+        if (change === 'cutoff') memory.lastProcessedMessageId = -1;
+        if (change === 'store') memory.rawVectors = [];
+        if (change === 'canCommit') valid = false;
+        release.resolve();
+        assert.equal(await work, 0);
+        assert.deepEqual(memory.rawVectors, []);
+        assert.equal(callbacks, 0);
+    });
+}
+
+for (const change of ['targetContentTags', 'customStripTags', 'includeNativeHidden', 'readText', 'source', 'visibility',
+    'cutoff', 'rawStart', 'generationEnd', 'excludedIndexes', 'store']) {
+    test('raw retrieval rechecks live candidates after a query: ' + change, async t => {
+        const { settings, memory, chat } = fixture('late-query-filter-' + change);
+        const started = deferred(), release = deferred();
+        let stripped = false;
+        const readText = index => stripped ? '' : chat[index].mes;
+        mockVectors(t, async body => {
+            if (!Array.isArray(body.input)) { started.resolve(); await release.promise; }
+        });
+        await embedArchivedRawVectors(settings, memory, chat, { readText });
+        const options = { chat, readText, excludedIndexes: new Set() };
+        const work = retrieveRawExcerpts(settings, memory, '星际航线', options);
+        await started.promise;
+        if (change === 'targetContentTags') settings.targetContentTags = 'not-present';
+        if (change === 'customStripTags') settings.customStripTags = 'not-present';
+        if (change === 'includeNativeHidden') settings.includeNativeHidden = true;
+        if (change === 'readText') stripped = true;
+        if (change === 'source') chat.forEach(message => { message.mes = '实时编辑后的其他正文。'; });
+        if (change === 'visibility') chat.forEach(message => { message.is_system = true; });
+        if (change === 'cutoff') memory.lastProcessedMessageId = -1;
+        if (change === 'rawStart') options.rawStart = 0;
+        if (change === 'generationEnd') options.generationEnd = -1;
+        if (change === 'excludedIndexes') { options.excludedIndexes.add(0); options.excludedIndexes.add(1); }
+        if (change === 'store') memory.rawVectors = [];
+        release.resolve();
+        assert.deepEqual(await work, []);
+    });
+}
+
+const rawIndexRanges = [
+    { name: 'strict interval', lower: 2, upper: 4, archived: 7, indexes: [2, 3, 4] },
+    { name: 'archive ceiling', lower: 2, upper: 20, archived: 5, indexes: [2, 3, 4, 5] },
+    { name: 'chat ceiling', lower: 6, upper: 99, archived: 99, indexes: [6, 7] },
+    { name: 'no newly archived messages', lower: 8, upper: 9, archived: 7, indexes: [] },
+    { name: 'reversed interval', lower: 5, upper: 4, archived: 7, indexes: [] },
+    { name: 'inclusive zero ceiling', lower: 0, upper: 0, archived: 7, indexes: [0] },
+    { name: 'negative infinity ceiling', lower: 0, upper: -Infinity, archived: 7, indexes: [] },
+    { name: 'infinite lower bound', lower: Infinity, upper: Infinity, archived: 7, indexes: [] },
+];
+for (const range of rawIndexRanges) {
+    test('raw background indexing respects ' + range.name + ' without repairing older gaps', async t => {
+        const { settings, memory, chat } = fixture('range-' + range.name, 4);
+        memory.lastProcessedMessageId = range.archived;
+        const older = { index: 0, sig: 'old-gap' };
+        memory.rawVectors = [older];
+        const reads = [];
+        const mock = mockVectors(t, body => assert.deepEqual(body.input, range.indexes.map(index => '过滤后' + chat[index].mes)));
+        const count = await embedArchivedRawVectors(settings, memory, chat, {
+            minMessageIndex: range.lower, maxMessageIndex: range.upper,
+            readText: index => { reads.push(index); return '过滤后' + chat[index].mes; },
+        });
+        assert.equal(count, range.indexes.length);
+        assert.equal(mock.mock.callCount(), range.indexes.length ? 1 : 0);
+        assert.ok(reads.every(index => range.indexes.includes(index)));
+        assert.deepEqual(memory.rawVectors.filter(entry => entry !== older).map(entry => entry.index), range.indexes);
+        if (!range.indexes.includes(0)) assert.equal(memory.rawVectors[0], older);
+        assert.equal(await embedArchivedRawVectors(settings, memory, chat, {
+            minMessageIndex: range.lower, maxMessageIndex: range.upper, readText: index => '过滤后' + chat[index].mes,
+        }), 0);
+    });
+}
+
+test('the live archive ceiling is checked again before a bounded batch commits', async t => {
+    const { settings, memory, chat } = fixture('range-live-ceiling', 4);
+    mockVectors(t, () => { memory.lastProcessedMessageId = 3; });
+    const batches = [];
+    assert.equal(await embedArchivedRawVectors(settings, memory, chat, {
+        minMessageIndex: 2, maxMessageIndex: 5, onBatch: count => { batches.push(count); },
+    }), 2);
+    assert.deepEqual(memory.rawVectors.map(entry => entry.index), [2, 3]);
+    assert.deepEqual(batches, [2]);
+});
+
+test('canCommit blocks selection and rechecks a queued request before it reads or fetches', async t => {
+    const { settings, memory, chat } = fixture('queued-commit-guard');
+    const started = deferred(), release = deferred();
+    const mock = mockVectors(t, async () => { started.resolve(); await release.promise; });
+    const denied = { readText: () => assert.fail('stale tasks must not read source'), canCommit: () => false };
+    assert.equal(await embedArchivedRawVectors(settings, memory, chat, denied), 0);
+    assert.equal(mock.mock.callCount(), 0);
+    const active = embedArchivedRawVectors(settings, memory, chat, { maxMessageIndex: 0 });
+    await started.promise;
+    let current = true;
+    const queued = embedArchivedRawVectors(settings, memory, chat, {
+        minMessageIndex: 1, maxMessageIndex: 1, readText: denied.readText, canCommit: () => current,
+    });
+    current = false;
+    release.resolve();
+    assert.deepEqual(await Promise.all([active, queued]), [1, 0]);
+    assert.equal(mock.mock.callCount(), 1);
+    assert.deepEqual(memory.rawVectors.map(entry => entry.index), [0]);
+});
+
+test('onBatch awaits each verified write before requesting the next batch', async t => {
+    const { settings, memory, chat } = fixture('batch-save', 13);
+    const saved = [], started = deferred(), release = deferred();
+    const readText = index => '宿主处理后' + chat[index].mes;
+    const mock = mockVectors(t);
+    const work = embedArchivedRawVectors(settings, memory, chat, {
+        maxMessages: 26, readText,
+        onBatch: async count => {
+            saved.push({ count, stored: memory.rawVectors.length });
+            if (saved.length === 1) { started.resolve(); await release.promise; }
+        },
+    });
+    await started.promise;
+    assert.equal(mock.mock.callCount(), 1);
+    assert.deepEqual(saved, [{ count: 24, stored: 24 }]);
+    assert.equal(memory.rawVectors.length, 24);
+    release.resolve();
+    assert.equal(await work, 26);
+    assert.deepEqual(saved, [{ count: 24, stored: 24 }, { count: 2, stored: 26 }]);
+    assert.deepEqual(mock.mock.calls.map(call => JSON.parse(call.arguments[1].body).input),
+        [chat.slice(0, 24).map((_, index) => readText(index)), chat.slice(24).map((_, index) => readText(index + 24))]);
+});
+
+test('onBatch failure preserves its verified batch and releases the sync lock for a retry', async t => {
+    const { settings, memory, chat } = fixture('batch-save-failure', 13);
+    const mock = mockVectors(t);
+    await assert.rejects(embedArchivedRawVectors(settings, memory, chat, {
+        maxMessages: 26, onBatch: async count => { assert.equal(count, 24); throw new Error('save failed'); },
+    }), /save failed/);
+    assert.equal(memory.rawVectors.length, 24);
+    assert.equal(mock.mock.callCount(), 1);
+    assert.equal(await embedArchivedRawVectors(settings, memory, chat), 2);
+    assert.equal(mock.mock.callCount(), 2);
+});
+
+test('a chat switch while onBatch saves stops the next raw batch', async t => {
+    const { settings, memory, chat } = fixture('batch-switch', 13);
+    let current = true;
+    const saved = [], mock = mockVectors(t);
+    assert.equal(await embedArchivedRawVectors(settings, memory, chat, {
+        maxMessages: 26, canCommit: () => current,
+        onBatch: async count => { saved.push(count); current = false; },
+    }), 24);
+    assert.deepEqual(saved, [24]);
+    assert.equal(memory.rawVectors.length, 24);
+    assert.equal(mock.mock.callCount(), 1);
+});
+
+test('raw recall removes retained, future and excluded messages before ranking Top-K', async t => {
+    const { settings, memory, chat } = fixture('candidate-bounds', 3);
+    settings.retrievalTopK = 2;
+    const mock = t.mock.method(globalThis, 'fetch', async (_url, options) => {
+        const body = JSON.parse(options.body);
+        if (!Array.isArray(body.input)) return vectorResponse(body);
+        return new Response(JSON.stringify({ data: body.input.map((_, index) => ({ index,
+            embedding: index === 1 || index === 2 ? [0.5, 0.866] : [1, 0] })) }));
+    });
+    await embedArchivedRawVectors(settings, memory, chat);
+    const details = [];
+    const recalled = await retrieveRawExcerpts(settings, memory, '星际航线', {
+        chat, rawStart: 4, generationEnd: 2, excludedIndexes: new Set([0]), details,
+    });
+    assert.deepEqual(recalled.map(item => item.messageId), [1, 2]);
+    assert.deepEqual(details.map(item => item.id), ['raw-1', 'raw-2']);
+    assert.equal(mock.mock.callCount(), 2);
+});
+
+for (const reason of ['empty', 'signature', 'scope', 'model', 'dimension', 'invalid-vector', 'sampled', 'hidden',
+    'filtered-empty', 'rawStart', 'generationEnd', 'excludedIndexes', 'unarchived']) {
+    test('no query embedding is requested when all raw candidates are excluded: ' + reason, async t => {
+        const { settings, memory, chat } = fixture('empty-candidates-' + reason);
+        const mock = mockVectors(t);
+        await embedArchivedRawVectors(settings, memory, chat);
+        const options = { chat };
+        if (reason === 'empty') memory.rawVectors = [];
+        if (reason === 'signature') chat.forEach(message => { message.mes += '编辑'; });
+        if (reason === 'scope') memory.rawVectors.forEach(entry => { delete entry.scope; });
+        if (reason === 'model') memory.rawVectors.forEach(entry => { entry.model = 'old-model'; });
+        if (reason === 'dimension') memory.rawVectors.forEach(entry => { entry.dim = 9; });
+        if (reason === 'invalid-vector') memory.rawVectors.forEach(entry => { entry.embedding = [NaN, 0]; });
+        if (reason === 'sampled') memory.rawVectors.forEach(entry => { delete entry.embedding; });
+        if (reason === 'hidden') chat.forEach(message => { message.is_system = true; });
+        if (reason === 'filtered-empty') options.readText = () => '';
+        if (reason === 'rawStart') options.rawStart = 0;
+        if (reason === 'generationEnd') options.generationEnd = -1;
+        if (reason === 'excludedIndexes') options.excludedIndexes = new Set([0, 1]);
+        if (reason === 'unarchived') memory.lastProcessedMessageId = -1;
+        assert.deepEqual(await retrieveRawExcerpts(settings, memory, '铜钥匙', options), []);
+        assert.equal(mock.mock.callCount(), 1);
+    });
+}
+
+for (const [name, topK] of [['empty', ''], ['whitespace', '  '], ['null', null], ['undefined', undefined]]) {
+    test('blank raw Top-K defaults to three: ' + name, async t => {
+        const { settings, memory, chat } = fixture('topk-' + name, 3);
+        settings.retrievalTopK = topK;
+        mockVectors(t);
+        await embedArchivedRawVectors(settings, memory, chat);
+        assert.equal((await retrieveRawExcerpts(settings, memory, '星际航线', { chat })).length, 3);
+    });
+}
+
+test('an unavailable query vector retains lexical recall within valid raw indexes', async t => {
+    const { settings, memory, chat } = fixture('raw-local-fallback');
+    let calls = 0;
+    t.mock.method(globalThis, 'fetch', async (_url, options) => {
+        calls++;
+        const body = JSON.parse(options.body);
+        return Array.isArray(body.input) ? vectorResponse(body) : new Response('offline', { status: 503 });
+    });
+    await embedArchivedRawVectors(settings, memory, chat);
+    const recalled = await retrieveRawExcerpts(settings, memory, '铜钥匙', { chat });
+    assert.ok(recalled.length > 0);
+    assert.ok(recalled.every(item => item.isRaw && item.text.includes('铜钥匙')));
+    assert.equal(calls, 2);
+});
+
+test('raw mode with no candidates does not fall back across sources to L0 summaries', async t => {
+    const { settings, memory, chat } = fixture('no-summary-fallback');
+    memory.archivePool[0].text = '铜钥匙在旧码头。';
+    const mock = t.mock.method(globalThis, 'fetch', () => assert.fail('an empty raw index cannot request a query'));
+    assert.deepEqual(await retrieveRelevantArchivedMemories(settings, memory, '铜钥匙', { chat }), []);
+    assert.equal(mock.mock.callCount(), 0);
+});
+
+test('raw stats classify current sources without mutating data or requesting the network', async t => {
+    const { settings, memory, chat } = fixture('stats', 6);
+    const readText = index => chat[index].mes.replace(/<host-only>.*?<\/host-only>/g, '');
+    const mock = mockVectors(t);
+    await embedArchivedRawVectors(settings, memory, chat, { readText });
+    delete memory.rawVectors[1].embedding;
+    delete memory.rawVectors[1].model;
+    delete memory.rawVectors[1].dim;
+    chat[2].mes = '宿主过滤后的新正文。';
+    memory.rawVectors[3].scope = 'raw-v1:0000000000000000';
+    memory.rawVectors[4].model = 'old-model';
+    memory.rawVectors[5].dim = 99;
+    memory.rawVectors[6].embedding = [NaN, 0];
+    memory.rawVectors = memory.rawVectors.filter(entry => entry.index !== 7);
+    delete memory.rawVectors.find(entry => entry.index === 8).scope;
+    chat[9].is_system = true;
+    chat[10].mes = '<host-only>宿主秘密</host-only><suwei_state>{"state":1}</suwei_state>';
+    memory.lastProcessedMessageId = 10;
+    const before = structuredClone({ settings, memory, chat });
+    memory.rawVectors.forEach(entry => { if (entry.embedding) Object.freeze(entry.embedding); Object.freeze(entry); });
+    Object.freeze(memory.rawVectors);
+    Object.freeze(memory);
+    chat.forEach(Object.freeze);
+    Object.freeze(chat);
+    Object.freeze(settings);
+    assert.deepEqual(getRawVectorStats(settings, memory, chat, { readText }),
+        { stored: 9, usable: 1, pending: 1, stale: 6, sampled: 1, total: 9 });
+    assert.deepEqual(engineRawVectorStats(settings, memory, chat, { readText }),
+        { stored: 9, usable: 1, pending: 1, stale: 6, sampled: 1, total: 9 });
+    assert.deepEqual({ settings, memory, chat }, before);
+    assert.equal(mock.mock.callCount(), 1);
+});
+
+test('real raw sampling placeholders count as sampled and are not re-embedded', async t => {
+    const { settings, memory, chat } = fixture('stats-sampling', 251);
+    const mock = mockVectors(t);
+    assert.equal(await embedArchivedRawVectors(settings, memory, chat, { maxMessages: chat.length }), 502);
+    assert.deepEqual(getRawVectorStats(settings, memory, chat),
+        { stored: 500, usable: 500, pending: 0, stale: 0, sampled: 2, total: 502 });
+    const calls = mock.mock.callCount();
+    assert.equal(await embedArchivedRawVectors(settings, memory, chat, { maxMessages: chat.length }), 0);
+    assert.equal(mock.mock.callCount(), calls);
+    settings.embeddingApiUrl += '-changed';
+    assert.deepEqual(getRawVectorStats(settings, memory, chat),
+        { stored: 500, usable: 0, pending: 0, stale: 502, sampled: 0, total: 502 });
+});
+
+for (const invalid of ['duplicate-index', 'missing-row', 'missing-index', 'string-index', 'negative-index', 'gap',
+    'extra-row', 'fractional-index', 'bad-dimension', 'null-number', 'string-number', 'overflow-number',
+    'empty-vector', 'oversize-vector', 'null-row', 'non-array-data']) {
+    test('raw batches reject malformed responses with default input length: ' + invalid, async t => {
+        const { settings, memory, chat } = fixture('strict-batch-' + invalid);
+        let rows = [{ index: 0, embedding: [1, 0] }, { index: 1, embedding: [0, 1] }];
+        if (invalid === 'duplicate-index') rows[1].index = 0;
+        if (invalid === 'missing-row') rows.pop();
+        if (invalid === 'missing-index') delete rows[0].index;
+        if (invalid === 'string-index') rows[1].index = '1';
+        if (invalid === 'negative-index') rows[0].index = -1;
+        if (invalid === 'gap') rows[1].index = 2;
+        if (invalid === 'extra-row') rows.push({ index: 2, embedding: [0, 1] });
+        if (invalid === 'fractional-index') rows[1].index = 1.5;
+        if (invalid === 'bad-dimension') rows[1].embedding = [1];
+        if (invalid === 'null-number') rows[1].embedding = [1, null];
+        if (invalid === 'string-number') rows[1].embedding = [1, '2'];
+        if (invalid === 'overflow-number') rows[1].embedding = [1, 'overflow'];
+        if (invalid === 'empty-vector') rows[1].embedding = [];
+        if (invalid === 'oversize-vector') rows[1].embedding = Array(4097).fill(0);
+        if (invalid === 'null-row') rows[1] = null;
+        if (invalid === 'non-array-data') rows = {};
+        const payload = JSON.stringify({ data: rows }).replace('"overflow"', '1e400');
+        const mock = t.mock.method(globalThis, 'fetch', async () => new Response(payload));
+        assert.equal(await embedArchivedRawVectors(settings, memory, chat, {
+            onBatch: () => assert.fail('invalid vectors cannot be persisted'),
+        }), 0);
+        assert.deepEqual(memory.rawVectors, []);
+        assert.equal(mock.mock.callCount(), 1);
+    });
+}
+
+for (const maxInputChars of [1000, 5000]) {
+    test('valid out-of-order batch indexes realign independently of maxInputChars=' + maxInputChars, async t => {
+        const { settings } = fixture('strict-order-' + maxInputChars);
+        t.mock.method(globalThis, 'fetch', async (_url, options) => {
+            assert.deepEqual(JSON.parse(options.body).input.map(text => text.length), [maxInputChars, 1]);
+            return new Response(JSON.stringify({ data: [{ index: 1, embedding: [0, 1] }, { index: 0, embedding: [1, 0] }] }));
+        });
+        assert.deepEqual(await getEmbeddingVectors(settings, ['长'.repeat(6000), '短'], 15000, null, { maxInputChars }),
+            [[1, 0], [0, 1]]);
+    });
+}
+
+test('an explicit connection test bypasses cooldown while normal batch callers keep it', async t => {
+    const { settings } = fixture('bypass-cooldown');
+    let calls = 0;
+    t.mock.method(globalThis, 'fetch', async (_url, options) => {
+        calls++;
+        if (calls === 1) return new Response('offline', { status: 503 });
+        if (calls === 2) return new Response(JSON.stringify({ data: [{ index: 0, embedding: [1, 0] }] }));
+        return vectorResponse(JSON.parse(options.body));
+    });
+    const request = options => getEmbeddingVectors(settings, ['虚构测试文本甲', '虚构测试文本乙'], 15000, null, options);
+    assert.equal(await request(), null);
+    assert.equal(await request(), null);
+    assert.equal(calls, 1);
+    assert.equal(await request({ bypassCooldown: true }), null, 'bypassing cooldown still validates the current response');
+    assert.equal(await request(), null);
+    assert.equal(calls, 2);
+    assert.deepEqual(await request({ bypassCooldown: true }), [[1, 0], [1, 0]]);
+    assert.deepEqual(await request(), [[1, 0], [1, 0]]);
+    assert.equal(calls, 4);
+});

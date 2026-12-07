@@ -4202,9 +4202,9 @@ test("query vector cache coalesces requests and expires while ranking live memor
     await retrieveRelevantArchivedMemories(settings, data, "铜钥匙", { chat, skipNormalize: true });
     assert.equal(calls, 3);
     await retrieveRelevantArchivedMemories({ ...settings, embeddingApiUrl: "https://other-cache.test/v1" }, data, "铜钥匙", { chat, skipNormalize: true });
-    assert.equal(calls, 4);
+    assert.equal(calls, 3, 'a different service has no valid candidates and must not request a query vector');
     await retrieveRelevantArchivedMemories({ ...settings, embeddingApiKey: "new-key" }, data, "铜钥匙", { chat, skipNormalize: true });
-    assert.equal(calls, 5);
+    assert.equal(calls, 4);
 });
 
 test("embedding auth failure is visible and does not disable a different provider", async t => {

@@ -49,10 +49,10 @@ import {
     sanitizeSummaryFlourish,
     resolveStateUpdateMode, getStateLedgerCursor, getStateLedgerAtMessage, ensureLiveStateStorage,
     recordStateLedger, applyStateChanges, extractStateChanges, formatCharacterGrowth, characterDisplayName,
-    embedArchivedRawVectors, rawVectorMemoryActive, extractLongTermFacts,
+    embedArchivedRawVectors, rawVectorMemoryActive, getRawVectorStats, getEmbeddingVectors, extractLongTermFacts,
 } from "./memory-engine.js";
 import { getActiveFacts, editFact, deleteFact, buildFactSource } from "./long-term-memory.js";
-import { retrieveLongTermFacts, embedLongTermFactVectors, pruneFactVectors } from "./fact-vectors.js";
+import { retrieveLongTermFacts, embedLongTermFactVectors, pruneFactVectors, getFactVectorStats } from "./fact-vectors.js";
 import { readMainResponseState, stripStateUpdateMessage } from "./state-protocol.js";
 import { loadHostPromptProcessor, createPromptTextReader, preparePromptHistory } from "./host-prompt.js";
 import { bindCoreHistory, buildChatHistoryReplacement, buildHistoryCoverage } from "./history-builder.js";
@@ -79,6 +79,7 @@ let summaryQueue = Promise.resolve();
 let summaryEpoch = 0;
 let chatLoadEpoch = 0;
 let visibilitySaveQueue = Promise.resolve();
+let metadataSaveQueue = Promise.resolve();
 const pendingVisibilitySaves = new Map();
 const confirmedMemories = new WeakMap();
 const metadataSaveVersions = new WeakMap();
@@ -245,59 +246,77 @@ async function retryPendingSummarySave() {
     const target = pending.target;
     const originalIsActive = captureChatSaveIdentity(ctx, metadata);
     const stateOnly = pending.kind === 'state';
-    const before = clonePlainData(stateOnly ? savedStateFields(target) : target);
-    const recoveryBefore = captureRecoveryMetadata(metadata);
-    const apply = source => stateOnly ? Object.assign(target, clonePlainData(source)) : overwriteMemoryData(target, source);
+    let rawSyncRange = null;
     recoveryBusy = true;
-    stagedPendingSave = { pending, metadata, target };
-    apply(pending.draft);
-    if (pending.recoveryDraft) applyRecoveryMetadata(metadata, pending.recoveryDraft);
     try {
-        const expectedFields = { tiandao_memory: clonePlainData(target),
-            [RECOVERY_KEY]: Object.prototype.hasOwnProperty.call(metadata, RECOVERY_KEY) ? clonePlainData(metadata[RECOVERY_KEY]) : undefined };
-        const saveVersion = (metadataSaveVersions.get(metadata) || 0) + 1;
-        metadataSaveVersions.set(metadata, saveVersion);
-        const result = await readPersistedFields(ctx, expectedFields, globalThis.fetch, null, originalIsActive);
-        if (!originalIsActive() || recoveryChatSignature(chat.slice(0, pending.endMessageId + 1)) !== pending.signature) {
-            throw new Error("聊天内容或存档已切换，已取消本次重试保存");
-        }
-        if (result.status === CHAT_PERSISTENCE_STATUS.confirmed) {
-            if (metadataSaveVersions.get(metadata) === saveVersion) {
-                confirmedMemories.set(metadata, clonePlainData(expectedFields.tiandao_memory));
+        const saved = await queueChatMetadataSave(ctx, metadata, async () => {
+            const currentPending = getPendingSummarySave(ctx);
+            if (currentPending !== pending) return false;
+            const before = clonePlainData(stateOnly ? savedStateFields(target) : target);
+            const rawSyncStart = target.lastProcessedMessageId + 1;
+            const recoveryBefore = captureRecoveryMetadata(metadata);
+            const apply = source => stateOnly ? Object.assign(target, clonePlainData(source)) : overwriteMemoryData(target, source);
+            stagedPendingSave = { pending, metadata, target };
+            apply(pending.draft);
+            if (pending.recoveryDraft) applyRecoveryMetadata(metadata, pending.recoveryDraft);
+            try {
+                const expectedFields = { tiandao_memory: clonePlainData(target),
+                    [RECOVERY_KEY]: Object.prototype.hasOwnProperty.call(metadata, RECOVERY_KEY) ? clonePlainData(metadata[RECOVERY_KEY]) : undefined };
+                const saveVersion = (metadataSaveVersions.get(metadata) || 0) + 1;
+                metadataSaveVersions.set(metadata, saveVersion);
+                const result = await readPersistedFields(ctx, expectedFields, globalThis.fetch, null, originalIsActive);
+                if (!originalIsActive() || recoveryChatSignature(chat.slice(0, pending.endMessageId + 1)) !== pending.signature) {
+                    throw new Error("聊天内容或存档已切换，已取消本次重试保存");
+                }
+                if (result.status === CHAT_PERSISTENCE_STATUS.confirmed) {
+                    if (metadataSaveVersions.get(metadata) === saveVersion) {
+                        confirmedMemories.set(metadata, clonePlainData(expectedFields.tiandao_memory));
+                    }
+                } else {
+                    await persistChatMemory(ctx, metadata, originalIsActive, false);
+                }
+                if (!originalIsActive()) {
+                    const error = new Error("聊天已切换，无法确认原聊天的保存结果");
+                    error.persistenceStatus = CHAT_PERSISTENCE_STATUS.unknown;
+                    throw error;
+                }
+                deletePendingSave(metadata, pending);
+                if (pending.kind === 'summary' && target.lastProcessedMessageId >= rawSyncStart) {
+                    rawSyncRange = { minMessageIndex: rawSyncStart, maxMessageIndex: target.lastProcessedMessageId };
+                }
+                return true;
+            } catch (error) {
+                // Roll back before releasing the save queue so later saves never capture this draft.
+                const sourceMatches = recoveryChatSignature(chat.slice(0, pending.endMessageId + 1)) === pending.signature;
+                const stillPending = stateOnly
+                    ? pendingStateSaves.get(pending.key) === pending && getStateLedgerCursor(target).endMessageId === pending.endMessageId
+                    : pendingSummarySaves.get(pending.key) === pending && buildMemoryUpdateBaseline(target) === buildMemoryUpdateBaseline(pending.draft);
+                const canRetry = stillPending && (sourceMatches || !originalIsActive());
+                if (stillPending) apply(before);
+                if (pending.recoveryDraft && JSON.stringify(captureRecoveryMetadata(metadata)) === JSON.stringify(pending.recoveryDraft)) {
+                    applyRecoveryMetadata(metadata, recoveryBefore);
+                }
+                if (!stateOnly && pending.kind !== 'merge' && canRetry) {
+                    target.lastSummaryError = { message: '摘要已生成，等待重试保存：' + String(error.message || error), roundNumber: pending.roundNumber, at: Date.now() };
+                } else if (!canRetry) deletePendingSave(metadata, pending);
+                if (originalIsActive() && canRetry) updateStatusBar('❌ 保存仍未成功，生成结果已保留；可再次重试保存', true);
+                return false;
+            } finally {
+                if (stagedPendingSave?.pending === pending) stagedPendingSave = null;
             }
-        } else {
-            await saveChatMemory();
-        }
-        if (!originalIsActive()) {
-            const error = new Error("聊天已切换，无法确认原聊天的保存结果");
-            error.persistenceStatus = CHAT_PERSISTENCE_STATUS.unknown;
-            throw error;
-        }
-        deletePendingSave(metadata, pending);
-        scheduleFactVectorSync(ctx, target);
-        if (originalIsActive()) {
-            updateStatusBar('✅ ' + pendingSaveDescription(pending) + '已保存；本次没有调用 API');
+        });
+        recoveryBusy = false;
+        if (saved && originalIsActive()) {
+            scheduleFactVectorSync(ctx, target);
+            if (rawSyncRange) runRawVectorSync(chat, target, rawSyncRange);
+            updateStatusBar('✅ ' + pendingSaveDescription(pending) + '已保存；本次没有调用总结 API');
             await refreshPromptInjection('', { skipRetrieval: true }).catch(() => {});
         }
-        return true;
+        return saved;
     } catch (error) {
-        // Native edits may already have invalidated the draft while readback or save awaited.
-        const sourceMatches = recoveryChatSignature(chat.slice(0, pending.endMessageId + 1)) === pending.signature;
-        const stillPending = stateOnly
-            ? pendingStateSaves.get(pending.key) === pending && getStateLedgerCursor(target).endMessageId === pending.endMessageId
-            : pendingSummarySaves.get(pending.key) === pending && buildMemoryUpdateBaseline(target) === buildMemoryUpdateBaseline(pending.draft);
-        const canRetry = stillPending && (sourceMatches || !originalIsActive());
-        if (stillPending) apply(before);
-        if (pending.recoveryDraft && JSON.stringify(captureRecoveryMetadata(metadata)) === JSON.stringify(pending.recoveryDraft)) {
-            applyRecoveryMetadata(metadata, recoveryBefore);
-        }
-        if (!stateOnly && pending.kind !== 'merge' && canRetry) {
-            target.lastSummaryError = { message: '摘要已生成，等待重试保存：' + String(error.message || error), roundNumber: pending.roundNumber, at: Date.now() };
-        } else if (!canRetry) deletePendingSave(metadata, pending);
-        if (originalIsActive() && canRetry) updateStatusBar('❌ 保存仍未成功，生成结果已保留；可再次重试保存', true);
+        if (originalIsActive()) updateStatusBar('❌ 保存仍未成功：' + memoryOperationError(error), true);
         return false;
     } finally {
-        if (stagedPendingSave?.pending === pending) stagedPendingSave = null;
         recoveryBusy = false;
         if (isCurrentChat(chatKey)) updateFloatingWidgetUI({ forceLedger: true });
     }
@@ -351,6 +370,7 @@ function prepareRecoveryCheckpoint(label, memoryData) {
         return {
             metadata,
             created: true,
+            recoveryDraft: { present: true, value: stagedPoints },
             rollback() {
                 if (metadata[RECOVERY_KEY] !== stagedPoints) return;
                 if (hadPoints) metadata[RECOVERY_KEY] = previousPoints;
@@ -362,7 +382,25 @@ function prepareRecoveryCheckpoint(label, memoryData) {
 
 function checkpointBeforeChange(label, memoryData) {
     const stage = prepareRecoveryCheckpoint(label, memoryData);
-    return stage ? stage() : false;
+    return stage ? deferRecoveryCheckpoint(stage) : false;
+}
+
+function deferRecoveryCheckpoint(stage) {
+    const ctx = getSTContext();
+    let staged = null;
+    return {
+        metadata: ctx.chatMetadata || window.chat_metadata,
+        created: false,
+        get recoveryDraft() { return staged?.recoveryDraft; },
+        stage() {
+            if (staged) return true;
+            staged = stage();
+            if (!staged) return false;
+            this.created = staged.created;
+            return true;
+        },
+        rollback() { staged?.rollback(); },
+    };
 }
 
 function recoveryBackupStatus(checkpoint) {
@@ -403,19 +441,27 @@ function captureMemoryRollbackGuard(metadata) {
 }
 
 async function saveCheckpointedEdit(checkpoint, apply, rollback) {
+    const ctx = getSTContext(), metadata = checkpoint.metadata;
+    const isUnchanged = captureMemoryRollbackGuard(metadata);
     recoveryBusy = true;
-    let canRollback = () => true;
     try {
-        apply();
-        // A later native edit must survive an older save failure, even after an empty replacement.
-        canRollback = captureMemoryRollbackGuard(checkpoint.metadata);
-        await saveChatMemory();
+        await queueChatMetadataSave(ctx, metadata, async () => {
+            if (!isUnchanged()) throw new Error('聊天内容或记忆已变化，已取消本次修改');
+            let canRollback = () => true;
+            try {
+                if (checkpoint.stage && !checkpoint.stage()) throw new Error('无法建立当前聊天的恢复点，本次修改未保存');
+                apply();
+                // A later native edit must survive an older save failure, even after an empty replacement.
+                canRollback = captureMemoryRollbackGuard(metadata);
+                await persistChatMemory(ctx, metadata, captureChatSaveIdentity(ctx, metadata));
+            } catch (error) {
+                try { if (canRollback()) rollback(); }
+                finally { checkpoint.rollback(); }
+                throw error;
+            }
+        });
     } catch (error) {
-        try {
-            if (canRollback()) rollback();
-        } finally {
-            checkpoint.rollback();
-        }
+        checkpoint.rollback();
         throw error;
     } finally {
         recoveryBusy = false;
@@ -908,11 +954,28 @@ function getChatMemory() {
     return memoryData;
 }
 
-async function saveChatMemory() {
+function queueChatMetadataSave(ctx, metadata, operation) {
+    const isCurrent = captureChatSaveIdentity(ctx, metadata);
+    const result = metadataSaveQueue.then(() => {
+        if (!isCurrent()) {
+            const error = new Error("聊天已切换，已取消排队的保存");
+            error.persistenceStatus = CHAT_PERSISTENCE_STATUS.unknown;
+            throw error;
+        }
+        return operation(isCurrent);
+    });
+    metadataSaveQueue = result.catch(() => {});
+    return result;
+}
+
+async function saveChatMemory({ syncFactVectors = true } = {}) {
     const ctx = getSTContext();
     const metadata = ctx.chatMetadata || window.chat_metadata;
     if (!metadata) throw new Error("当前聊天没有可保存的元数据");
-    const isCurrent = captureChatSaveIdentity(ctx, metadata);
+    return queueChatMetadataSave(ctx, metadata, isCurrent => persistChatMemory(ctx, metadata, isCurrent, syncFactVectors));
+}
+
+async function persistChatMemory(ctx, metadata, isCurrent, syncFactVectors = true) {
     const savers = [];
     if (typeof ctx.saveMetadata === "function") {
         savers.push(() => ctx.saveMetadata());
@@ -951,7 +1014,7 @@ async function saveChatMemory() {
     }
     if (metadataSaveVersions.get(metadata) === saveVersion) {
         confirmedMemories.set(metadata, clonePlainData(expectedFields.tiandao_memory));
-        scheduleFactVectorSync(ctx, metadata.tiandao_memory);
+        if (syncFactVectors) scheduleFactVectorSync(ctx, metadata.tiandao_memory);
     }
 }
 
@@ -985,12 +1048,16 @@ async function runFactVectorSync(ctx, memory) {
         const draft = clonePlainData(getPlanningMemory(ctx, memory));
         const count = await embedLongTermFactVectors(settings, draft, { signal: controller.signal, maxFacts: 24, canCommit });
         if (!count || !canCommit()) return;
-        const before = memory.factVectors;
         memory.factVectors = draft.factVectors;
         pruneFactVectors(memory);
-        const committedCache = memory.factVectors;
-        try { await saveChatMemory(); }
-        catch (_) { if (isActive() && memory.factVectors === committedCache) memory.factVectors = before; }
+        try {
+            await saveVectorIndexes(memory);
+            if (count >= 24) factVectorSyncQueued = true;
+        } catch (_) {
+            if (isActive() && pendingVectorSaves.has(memory)) {
+                updateStatusBar('事实索引已生成，但保存未确认；请在数据页重试保存索引', true);
+            }
+        }
     } finally {
         factVectorSync = null;
         if (factVectorSyncQueued) {
@@ -1081,7 +1148,7 @@ function finishSummaryTask(task) {
     summaryTaskGate.release(task.slot);
     renderSummaryProgress();
     const ctx = getSTContext();
-    scheduleFactVectorSync(ctx, currentMemoryReference(ctx));
+    if (!task.skipFactVectorSync) scheduleFactVectorSync(ctx, currentMemoryReference(ctx));
 }
 
 function requestSummaryTaskStop() {
@@ -1251,21 +1318,36 @@ async function refreshPromptInjection(customQuery = "", options = {}) {
     if (!options.coreChat) syncHiddenMessagesState({ generationType: options.generationType, restoreOnly: Boolean(options.rawOnly) });
     const coreChat = options.coreChat || preparePromptHistory(fullChat, await loadHostPromptProcessor(ctx), options.generationType, canUseTools);
     if (!isCurrentChat(chatKey) || requestEpoch !== summaryEpoch || loadEpoch !== chatLoadEpoch || scopeKey !== getStateSaveKey(getSTContext()) || currentMemoryReference(ctx) !== memoryData) return null;
+    const bound = options.bound || bindCoreHistory(coreChat, fullChat, canUseTools);
+    const generationEnd = bound.reduce((end, item) => Number.isInteger(item.sourceIndex) ? Math.max(end, item.sourceIndex) : end, -1);
+    const planningMemory = getPlanningMemory(ctx, memoryData);
+    const historySettings = options.rawOnly ? { ...settings, autoHideOldMessages: false } : settings;
+    const roundIndex = getCachedRoundIndex(fullChat, settings.includeNativeHidden);
+    const coverage = buildHistoryCoverage(planningMemory, fullChat, historySettings, { generationEnd, canUseTools, roundIndex });
     // Query exactly the host's outgoing source, including swipe removal and other extensions' filtering.
     const queryText = customQuery || (needsRetrieval ? buildRecentContextQuery(coreChat, settings.targetContentTags, settings.customStripTags) : '');
     const retrievalDetails = [];
     let retrieved = [];
+    const rawMode = Boolean(settings.vectorRawMemory);
     if (settings.enableRetrieval && queryText && !options.skipRetrieval
-        // 向量召回的原文片段只注入被记忆替换的旧区域；关闭「自动隐藏旧消息」时全文仍在
-        // 提示词里，召回只会重复内容并白付 Embedding 调用，直接跳过。
-        && !(rawVectorMemoryActive(settings) && !settings.autoHideOldMessages)) {
+        && (!rawMode || (rawVectorMemoryActive(settings) && coverage.rawStart > 0))) {
+        let readText;
+        const excludedIndexes = new Set();
+        if (rawMode) {
+            const readSource = createPromptTextReader(fullChat.slice(0, generationEnd + 1), await loadHostPromptProcessor(ctx),
+                options.generationType === 'continue' ? 'continue' : '', settings.includeNativeHidden, canUseTools);
+            const outgoing = new Map(bound.filter(item => Number.isInteger(item.sourceIndex))
+                .map(item => [item.sourceIndex, String(item.message.mes || '')]));
+            readText = index => outgoing.has(index) ? outgoing.get(index) : readSource(index);
+            for (let index = 0; index < coverage.rawStart; index++) {
+                const message = fullChat[index];
+                if (message?.extra?.suwei_auto_hide_opt_out || (canUseTools && Array.isArray(message?.extra?.tool_invocations))) excludedIndexes.add(index);
+            }
+        }
         retrieved = await retrieveRelevantArchivedMemories(settings, memoryData, queryText,
             { skipNormalize: true, allowNetwork: Boolean(options.coreChat) && options.allowNetwork !== false, details: retrievalDetails, focusQuery: buildLatestUserQuery(coreChat, settings),
-              chat: fullChat, roundIndex: getCachedRoundIndex(fullChat, settings.includeNativeHidden) });
+              chat: fullChat, roundIndex, readText, rawStart: coverage.rawStart, generationEnd, excludedIndexes });
     }
-    const bound = options.bound || bindCoreHistory(coreChat, fullChat, canUseTools);
-    const generationEnd = bound.reduce((end, item) => Number.isInteger(item.sourceIndex) ? Math.max(end, item.sourceIndex) : end, -1);
-    const planningMemory = getPlanningMemory(ctx, memoryData);
     const facts = settings.longTermMemory && queryText
         ? await retrieveScopedFacts(settings, planningMemory, queryText, { generationEnd,
             allowEmbedding: Boolean(options.coreChat) && options.allowNetwork !== false && !options.skipRetrieval }) : [];
@@ -1671,7 +1753,10 @@ function runStoryResummarize(turns, {
         if (!valid()) return;
         updateFloatingWidgetUI();
         renderStoryTimeline();
-        runRawVectorSync(chat, memoryData);
+        runRawVectorSync(chat, memoryData, {
+            minMessageIndex: resummarizeTurns[0].window.startMessageId,
+            maxMessageIndex: resummarizeTurns.at(-1).idx,
+        });
         updateStatusBar((previewError ? "⚠️ " : "✅ ") + `已重新总结第 ${fromRound}-${toRound} 轮`
             + (previewError ? "；存档已保存，但预览刷新失败" : ""), Boolean(previewError));
     }, title);
@@ -1799,7 +1884,8 @@ function visibilityMatchesExpected(chat, expected) {
 
 function queueVisibilitySave(ctx, changes) {
     const key = getStateSaveKey(ctx), chat = ctx.chat;
-    const isActive = captureChatSaveIdentity(ctx, ctx.chatMetadata || window.chat_metadata);
+    const metadata = ctx.chatMetadata || window.chat_metadata;
+    const isActive = captureChatSaveIdentity(ctx, metadata);
     const expected = chat.map(visibilitySnapshot);
     const prior = pendingVisibilitySaves.get(key);
     if (prior?.isActive()) {
@@ -1815,8 +1901,14 @@ function queueVisibilitySave(ctx, changes) {
     pendingVisibilitySaves.set(key, job);
     const valid = () => pendingVisibilitySaves.get(key) === job && isActive()
         && visibilityMatchesExpected(chat, expected);
-    visibilitySaveQueue = visibilitySaveQueue.then(async () => {
+    visibilitySaveQueue = visibilitySaveQueue.then(() => queueChatMetadataSave(ctx, metadata, async () => {
         if (!valid()) return;
+        const saved = confirmedMemories.get(metadata);
+        if (getPendingSummarySave(ctx) || (saved
+            && buildMemoryUpdateBaseline(metadata.tiandao_memory) !== buildMemoryUpdateBaseline(saved))) {
+            job.status = CHAT_PERSISTENCE_STATUS.unknown;
+            return;
+        }
         let hideRange = ctx.hideChatMessageRange;
         if (typeof hideRange !== "function" && typeof window !== "undefined") {
             hostVisibilityModule ||= import("../../../../scripts/chats.js").catch(() => null);
@@ -1851,7 +1943,7 @@ function queueVisibilitySave(ctx, changes) {
             }
             updateStatusBar("⚠️ 隐藏状态" + (result.status === CHAT_PERSISTENCE_STATUS.unknown ? "保存未确认：" : "保存失败：") + result.reason, true);
         }
-    }).catch(error => {
+    })).catch(error => {
         if (isActive()) updateStatusBar("⚠️ 隐藏状态保存未确认：" + String(error?.message || error), true);
     });
 }
@@ -1905,107 +1997,175 @@ function scheduleRestoredSwipePreview() {
 }
 
 /**
- * 向量记忆（原文细节召回）：归档保存成功后静默补齐新原文的向量，不阻塞发送。
+ * 仅为本次已确认归档的区间建索引；旧历史由数据页显式补齐。
  */
 let rawVectorSyncBusy = false;
-let rawVectorSyncPending = false;
 let rawVectorSyncCompletion = Promise.resolve();
-async function runRawVectorSync(chat, memoryData, { maxMessages = 24 } = {}) {
-    let settings = getSettings();
-    if (!settings.enabled || !rawVectorMemoryActive(settings)) return;
-    // 同步进行中又有归档登记时不丢弃请求：结束后用当前聊天状态补跑一轮。
-    if (rawVectorSyncBusy) { rawVectorSyncPending = true; return; }
+const rawVectorSyncQueue = [];
+const pendingVectorSaves = new WeakSet();
+
+function vectorSettingsSignature(settings = getSettings()) {
+    return JSON.stringify([settings.enabled, settings.enableRetrieval, settings.vectorRawMemory, settings.longTermMemory,
+        settings.autoHideOldMessages, settings.useEmbeddingApi, settings.embeddingApiUrl, settings.embeddingApiKey,
+        settings.embeddingModel, settings.includeNativeHidden, settings.targetContentTags, settings.customStripTags]);
+}
+
+async function saveVectorIndexes(memory) {
+    pendingVectorSaves.add(memory);
+    const ctx = getSTContext(), metadata = ctx.chatMetadata || window.chat_metadata;
+    const raw = memory.rawVectors, facts = memory.factVectors;
+    await queueChatMetadataSave(ctx, metadata, async isCurrent => {
+        const saved = confirmedMemories.get(metadata);
+        if (metadata?.tiandao_memory !== memory || getPendingSummarySave(ctx)
+            || (saved && buildMemoryUpdateBaseline(memory) !== buildMemoryUpdateBaseline(saved))) {
+            throw new Error('有记忆修改尚未确认保存，索引已保留待重试');
+        }
+        await persistChatMemory(ctx, metadata, isCurrent, false);
+    });
+    if (memory.rawVectors === raw && memory.factVectors === facts) pendingVectorSaves.delete(memory);
+}
+
+async function runRawVectorSync(chat, memoryData, { minMessageIndex = 0, maxMessageIndex = memoryData?.lastProcessedMessageId, maxMessages = 24 } = {}) {
+    const settings = getSettings(), ctx = getSTContext();
+    if (!settings.enabled || !settings.enableRetrieval || !settings.autoHideOldMessages || !rawVectorMemoryActive(settings)
+        || !Array.isArray(chat) || !memoryData || !isActiveChatContext(ctx)) return;
+    const isActive = captureChatSaveIdentity(ctx, ctx.chatMetadata || window.chat_metadata);
+    const epoch = summaryEpoch, signature = vectorSettingsSignature(settings);
+    const canCommit = () => isActive() && epoch === summaryEpoch && currentMemoryReference(ctx) === memoryData
+        && !getPendingSummarySave(ctx) && signature === vectorSettingsSignature();
+    rawVectorSyncQueue.push({ chat, memoryData, settings, ctx, minMessageIndex, maxMessageIndex, maxMessages, canCommit });
+    if (rawVectorSyncBusy) return rawVectorSyncCompletion;
     rawVectorSyncBusy = true;
     let finishSync;
     rawVectorSyncCompletion = new Promise(resolve => { finishSync = resolve; });
     try {
-        for (;;) {
-            rawVectorSyncPending = false;
-            if (!Array.isArray(chat) || !memoryData) break;
-            // 补跑轮次前复查开关：同步进行中用户可能关闭引擎或向量记忆。
-            settings = getSettings();
-            if (!settings.enabled || !rawVectorMemoryActive(settings)) break;
-            const ctx = getSTContext();
-            if (!isActiveChatContext(ctx)) break;
-            const chatKey = getChatKey();
-            const epoch = summaryEpoch;
-            const metadata = ctx.chatMetadata || window.chat_metadata;
-            const embedded = await embedArchivedRawVectors(settings, memoryData, chat, { maxMessages });
-            if (embedded > 0 && epoch === summaryEpoch && isCurrentChat(chatKey)
-                && (ctx.chatMetadata || window.chat_metadata) === metadata && currentMemoryReference(ctx) === memoryData) {
-                scheduleChatSave();
-                updateFloatingWidgetUI();
+        while (rawVectorSyncQueue.length) {
+            const job = rawVectorSyncQueue.shift();
+            if (!job.canCommit()) continue;
+            try {
+                const readText = createPromptTextReader(job.chat, await loadHostPromptProcessor(job.ctx), '', job.settings.includeNativeHidden);
+                let count;
+                do {
+                    count = await embedArchivedRawVectors(job.settings, job.memoryData, job.chat, {
+                        minMessageIndex: job.minMessageIndex, maxMessageIndex: job.maxMessageIndex, maxMessages: job.maxMessages,
+                        readText, canCommit: job.canCommit,
+                        onBatch: async () => {
+                            if (!job.canCommit()) return;
+                            await saveVectorIndexes(job.memoryData);
+                            updateFloatingWidgetUI();
+                        },
+                    });
+                } while (count >= job.maxMessages && job.canCommit());
+            } catch (error) {
+                if (error?.name !== 'AbortError') console.warn('[溯微] 原文索引同步未完成:', error?.name || 'unknown');
+                if (job.canCommit() && pendingVectorSaves.has(job.memoryData)) {
+                    updateStatusBar('原文索引已生成，但保存未确认；请在数据页重试保存索引', true);
+                }
             }
-            if (!rawVectorSyncPending) break;
-            chat = getSTContext().chat || [];
-            memoryData = getChatMemory();
         }
-    } catch (error) {
-        if (error?.name !== "AbortError") console.warn("[溯微] 原文向量同步失败:", error?.name || "unknown");
     } finally {
         rawVectorSyncBusy = false;
         finishSync();
+        updateFloatingWidgetUI();
     }
 }
 
-/**
- * 开启向量记忆后的一次性回填：为全部已归档原文补齐向量，可随时停止。
- */
-async function runRawVectorBackfill() {
-    const ctx = getSTContext();
-    const chatKey = getChatKey();
-    const settings = getSettings();
-    const memoryData = getChatMemory();
-    const chat = ctx.chat || [];
-    if (!rawVectorMemoryActive(settings)) {
-        updateStatusBar("⚠️ 请先勾选「启用外部 Embedding 向量 API」并填写地址与 Key", true);
+async function runVectorBackfill(kind) {
+    flushSettingInputs();
+    const ctx = getSTContext(), settings = getSettings(), memory = getChatMemory(), chat = ctx.chat || [];
+    if (!isActiveChatContext(ctx) || memoryOperationBusy() || rawVectorSyncBusy || factVectorSync || isHostGenerating(ctx)) {
+        updateStatusBar('请等待当前记忆任务或回复结束后再补齐索引', true);
         return;
     }
-    if (!isActiveChatContext(ctx) || !memoryData) return;
-    const epoch = summaryEpoch;
-    const task = await acquireSummaryTask({ label: "向量记忆回填", total: 1, canCancel: true },
-        () => isCurrentChat(chatKey) && epoch === summaryEpoch);
-    if (!task) return;
-    const signal = task.controller?.signal || null;
-    let embeddedTotal = 0;
+    if (!settings.enabled || !settings.useEmbeddingApi || !String(settings.embeddingApiUrl || '').trim()
+        || !String(settings.embeddingApiKey || '').trim()) {
+        updateStatusBar('请先在 API 页启用并配置 Embedding', true);
+        return;
+    }
+    if (kind === 'raw' ? !settings.enableRetrieval || !settings.vectorRawMemory : !settings.longTermMemory) {
+        updateStatusBar(kind === 'raw' ? '请先在运行页选择原文片段召回' : '请先在运行页启用长期事实', true);
+        return;
+    }
+    const isActive = captureChatSaveIdentity(ctx, ctx.chatMetadata || window.chat_metadata);
+    const epoch = summaryEpoch, signature = vectorSettingsSignature(settings);
+    const isCurrent = () => isActive() && currentMemoryReference(ctx) === memory && epoch === summaryEpoch
+        && signature === vectorSettingsSignature();
+    let task;
+    let completed = 0;
+    const label = kind === 'raw' ? '原文' : '事实';
     try {
-        updateSummaryTask(task, { detail: "正在为已归档原文构建向量…" });
-        updateStatusBar("⏳ 向量记忆回填中：正在为已归档原文构建向量…");
-        let failedPasses = 0;
-        while (!signal?.aborted) {
-            const embedded = await embedArchivedRawVectors(settings, memoryData, chat, { signal, maxMessages: 48 });
-            if (!embedded) {
-                // 无待补任务时返回 0 属正常收尾；渠道失败（熔断 60 秒）则等待后重试，
-                // 连续 3 轮仍失败才放弃，避免慢渠道/限流渠道直接终止回填。
-                const failure = getRuntimeDiagnostics().lastEmbeddingFailure;
-                if (!failure || Date.now() - failure.at > 5_000 || ++failedPasses >= 3) break;
-                updateSummaryTask(task, { detail: `向量请求失败（HTTP ${failure.status || "网络/响应格式"}），等待渠道恢复后自动重试…` });
-                updateStatusBar(`⏳ 向量请求失败，等待渠道恢复后自动重试 (${failedPasses}/3)…`, true);
-                await new Promise(resolve => setTimeout(resolve, 3_000));
-                continue;
+        const readText = kind === 'raw'
+            ? createPromptTextReader(chat, await loadHostPromptProcessor(ctx), '', settings.includeNativeHidden) : null;
+        if (!isCurrent()) return;
+        if (pendingVectorSaves.has(memory)) await saveVectorIndexes(memory);
+        const stats = kind === 'raw' ? getRawVectorStats(settings, memory, chat, { readText }) : getFactVectorStats(settings, memory);
+        const needed = stats.pending + stats.stale;
+        if (!needed) {
+            updateStatusBar(`${label}索引已是当前配置，无需补齐`);
+            return;
+        }
+        if (!confirm(`为当前聊天补齐或重建 ${needed} 条${label}索引？\n会将${kind === 'raw' ? '按正文规则过滤后的已归档消息' : '公开长期事实'}发送给 Embedding API，可能产生费用。\n已完成批次会逐批保存，可随时停止。`)) return;
+        if (!isCurrent() || memoryOperationBusy() || rawVectorSyncBusy || factVectorSync) return;
+        task = await acquireSummaryTask({ label: `补齐${label}索引`, total: needed, canCancel: true }, isCurrent);
+        if (!task) return;
+        task.skipFactVectorSync = true;
+        const signal = task.controller.signal;
+        const canCommit = () => isCurrent() && !signal.aborted && !getPendingSummarySave(ctx);
+        const afterBatch = async count => {
+            completed += count;
+            updateSummaryTask(task, { current: completed, detail: `已建立 ${completed} 条${label}索引，正在保存…` });
+            await saveVectorIndexes(memory);
+            updateFloatingWidgetUI();
+        };
+        while (canCommit()) {
+            let count;
+            if (kind === 'raw') {
+                count = await embedArchivedRawVectors(settings, memory, chat, { signal, maxMessages: 24, readText, canCommit, onBatch: afterBatch });
+            } else {
+                const draft = clonePlainData(getPlanningMemory(ctx, memory));
+                count = await embedLongTermFactVectors(settings, draft, { signal, maxFacts: 24, canCommit });
+                if (!canCommit()) break;
+                if (count) {
+                    memory.factVectors = draft.factVectors;
+                    pruneFactVectors(memory);
+                    await afterBatch(count);
+                }
             }
-            failedPasses = 0;
-            embeddedTotal += embedded;
-            updateSummaryTask(task, { detail: `已嵌入 ${embeddedTotal} 条原文…` });
+            if (!count) break;
         }
-        await saveChatMemory();
-        if (!isCurrentChat(chatKey) || epoch !== summaryEpoch) return;
-        const failure = getRuntimeDiagnostics().lastEmbeddingFailure;
-        updateStatusBar(signal?.aborted
-            ? `⏸️ 向量回填已停止，本次共嵌入 ${embeddedTotal} 条原文`
-            : embeddedTotal > 0 && failure
-                ? `⚠️ 已嵌入 ${embeddedTotal} 条原文；末次请求失败（HTTP ${failure.status || "网络/响应格式"}），可稍后再次回填补齐`
-                : embeddedTotal > 0 || !failure
-                    ? `✅ 向量记忆回填完成，共嵌入 ${embeddedTotal} 条原文`
-                    : `❌ 向量记忆回填失败（HTTP ${failure.status || "网络/响应格式"}），请检查 Embedding 地址与 Key`, embeddedTotal === 0 && Boolean(failure));
+        if (!isActive() || currentMemoryReference(ctx) !== memory) return;
+        const remaining = kind === 'raw' ? getRawVectorStats(settings, memory, chat, { readText }) : getFactVectorStats(settings, memory);
+        const unfinished = remaining.pending + remaining.stale;
+        updateStatusBar(signal.aborted || !isCurrent()
+            ? `${label}索引任务已停止，已保存 ${completed} 条`
+            : unfinished ? `已保存 ${completed} 条${label}索引，尚余 ${unfinished} 条；请检查接口后再次补齐`
+                : `${label}索引已补齐，本次保存 ${completed} 条`, Boolean(unfinished && !signal.aborted));
     } catch (error) {
-        if (error?.name !== "AbortError") {
-            if (isCurrentChat(chatKey)) updateStatusBar("❌ 向量回填失败：" + String(error?.message || error), true);
-        }
+        if (!isActive() || currentMemoryReference(ctx) !== memory) return;
+        if (error?.name === 'AbortError') updateStatusBar(`${label}索引任务已停止，已保存 ${completed} 条`);
+        else updateStatusBar(pendingVectorSaves.has(memory)
+            ? `${label}索引已生成，但保存未确认；请在数据页重试保存索引`
+            : `${label}索引未完成：${String(error?.message || error)}`, true);
     } finally {
-        finishSummaryTask(task);
+        if (task) finishSummaryTask(task);
         updateFloatingWidgetUI();
     }
+}
+
+async function runRawVectorBackfill() {
+    return runVectorBackfill('raw');
+}
+
+async function retryVectorIndexSave() {
+    const memory = getChatMemory();
+    if (!pendingVectorSaves.has(memory) || memoryOperationBusy()) return;
+    try {
+        await saveVectorIndexes(memory);
+        updateStatusBar('索引已保存');
+    } catch (_) {
+        updateStatusBar('索引保存仍未确认，请稍后重试', true);
+    }
+    updateFloatingWidgetUI();
 }
 
 /**
@@ -2272,7 +2432,7 @@ async function processSingleAiTurn(targetMessageId, isManual = false, options = 
                 console.warn("[溯微] 归档已保存，但刷新提示词注入失败:", error?.name || "refresh failed");
             });
             syncHiddenMessagesState();
-            runRawVectorSync(chat, memoryData);
+            runRawVectorSync(chat, memoryData, { minMessageIndex: firstTurn.window.startMessageId, maxMessageIndex: msgIdx });
         }
         if (isCurrentChat(chatKey)) {
             updateStatusBar(result.factStatus === 'failed'
@@ -3528,7 +3688,7 @@ function initFloatingWidget() {
                     </details>
                     <details class="tiandao-story-operations" id="tiandao_facts_panel">
                         <summary>长期事实</summary>
-                        <p class="tiandao-field-caption">独立保存已确认事实；私密项不参与注入。</p>
+                        <p class="tiandao-field-caption">独立保存已确认事实；私密仅限制事实通道，不屏蔽原文和摘要。</p>
                         <input id="tiandao_facts_search" type="search" class="tiandao-input" aria-label="搜索长期事实" placeholder="搜索人物或事实" />
                         <div id="tiandao_facts_list"></div>
                         <div class="tiandao-action-grid">
@@ -3657,77 +3817,35 @@ function initFloatingWidget() {
                             <div class="tiandao-field-caption">按轮次由远及近注入，再衔接近期原文；不按 Token 预算裁剪。</div>
                         </div>
 
-                        <!-- 向量与关键词混合检索设置（自「高级」页移入） -->
-                        <div class="tiandao-card-panel">
+                        <div class="tiandao-card-panel" id="tiandao_history_retrieval_panel">
                             <div class="tiandao-panel-title">
-                                <i class="fa-solid fa-brain"></i> 陈年小事按需唤醒 (混合召回)
+                                <i class="fa-solid fa-brain" aria-hidden="true"></i> 历史召回
+                            </div>
+                            <div class="tiandao-input-block">
+                                <label class="tiandao-field-caption" for="tiandao_retrieval_source">召回来源</label>
+                                <select id="tiandao_retrieval_source" class="tiandao-select tiandao-full-width" aria-describedby="tiandao_retrieval_status">
+                                    <option value="off">关闭历史召回</option>
+                                    <option value="summary">微摘要 · 本地词法</option>
+                                    <option value="raw">原文片段 · Embedding</option>
+                                </select>
+                            </div>
+                            <div class="tiandao-form-row">
+                                <label class="tiandao-field-label" for="tiandao_retrieval_topk">每轮最多召回条数</label>
+                                <input id="tiandao_retrieval_topk" type="number" class="tiandao-input tiandao-input-sm" min="1" max="20" placeholder="3" />
+                            </div>
+                            <p id="tiandao_retrieval_status" class="tiandao-field-caption" role="status"></p>
+                            <button type="button" id="tiandao_retrieval_api_btn" class="tiandao-link-btn">配置 Embedding 与索引</button>
+                        </div>
+                        <div class="tiandao-card-panel" id="tiandao_long_term_settings">
+                            <div class="tiandao-panel-title">
+                                <i class="fa-solid fa-book-open" aria-hidden="true"></i> 长期事实
                             </div>
                             <label class="tiandao-toggle-row">
                                 <span class="tiandao-toggle-label">启用独立长期事实</span>
                                 <input id="tiandao_long_term_memory" type="checkbox" class="tiandao-checkbox" />
                             </label>
-                            <p class="tiandao-field-caption">默认关闭。随总结保存事实，按需独立召回；旧历史需手动提取。</p>
-                            <label class="tiandao-toggle-row">
-                                <span class="tiandao-toggle-label">开启微摘要按需唤醒 (聊到旧事自动召回)</span>
-                                <input id="tiandao_enable_retrieval" type="checkbox" class="tiandao-checkbox" />
-                            </label>
-                            <div class="tiandao-form-row">
-                                <label class="tiandao-field-label" for="tiandao_retrieval_topk">最多唤醒小事条数 (Top-K)</label>
-                                <input id="tiandao_retrieval_topk" type="number" class="tiandao-input tiandao-input-sm" min="1" max="10" placeholder="3" />
-                            </div>
-                            <label class="tiandao-toggle-row" style="margin-top:6px;">
-                                <span class="tiandao-toggle-label"><b>向量记忆</b>（召回已归档原文细节）</span>
-                                <input id="tiandao_vector_raw_memory" type="checkbox" class="tiandao-checkbox" />
-                            </label>
-                            <div class="tiandao-field-caption" style="margin:5px 0 0;">
-                                命中时注入归档原文短句；需开启 Embedding API 与原文替换。
-                            </div>
-                            <details class="tiandao-inline-help">
-                                <summary>向量召回说明</summary>
-                                <p>向量随存档保存，最多 500 块；启用后新归档轮次自动建向量，历史内容可在弹窗确认后回填。</p>
-                            </details>
-                            <label class="tiandao-toggle-row" style="margin-top:6px;">
-                                <span class="tiandao-toggle-label">启用外部 Embedding 向量 API (默认本地词法分词)</span>
-                                <input id="tiandao_use_embedding" type="checkbox" class="tiandao-checkbox" aria-controls="tiandao_embedding_box" />
-                            </label>
-                            <div class="tiandao-form-row" id="tiandao_embedding_hint_row">
-                                <span class="tiandao-field-label">└ Embedding URL / Key / 模型</span>
-                                <button type="button" class="tiandao-chip" id="tiandao_emb_expand_chip" aria-controls="tiandao_embedding_box">启用并展开</button>
-                            </div>
-
-                            <div id="tiandao_embedding_box" class="tiandao-embedding-box" hidden>
-                                <div class="tiandao-input-block">
-                                    <label class="tiandao-field-caption" for="tiandao_emb_url">Embedding URL</label>
-                                    <input id="tiandao_emb_url" type="text" class="tiandao-input" placeholder="https://api.siliconflow.cn/v1" aria-describedby="tiandao_emb_url_hint" />
-                                    <div id="tiandao_emb_url_hint" class="tiandao-field-caption" style="margin:5px 0 0;">建议 HTTPS；HTTP 会明文传输 Key。</div>
-                                </div>
-                                <div class="tiandao-input-block">
-                                    <label class="tiandao-field-caption" for="tiandao_emb_key">Embedding API Key</label>
-                                    <input id="tiandao_emb_key" type="password" class="tiandao-input" placeholder="sk-..." autocomplete="off" spellcheck="false" />
-                                </div>
-                                <div class="tiandao-input-block">
-                                    <div style="display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:6px 8px; margin-bottom:4px;">
-                                        <label class="tiandao-field-caption" for="tiandao_emb_model" style="margin:0;">Embedding 模型</label>
-                                        <button type="button" id="tiandao_fetch_embedding_models_btn" class="tiandao-link-btn" title="使用上方 Embedding 地址与 Key 拉取向量模型">
-                                            <i class="fa-solid fa-cloud-arrow-down"></i> 拉取向量模型
-                                        </button>
-                                    </div>
-                                    <div class="tiandao-input-wrapper">
-                                        <i class="fa-solid fa-vector-square tiandao-input-icon"></i>
-                                        <input id="tiandao_emb_model" type="text" class="tiandao-input with-icon has-model-toggle" placeholder="BAAI/bge-m3" autocomplete="off" />
-                                        <button type="button" id="tiandao_emb_model_toggle_btn" class="tiandao-model-toggle" title="已拉取的向量模型列表" aria-label="已拉取的向量模型列表" aria-haspopup="listbox" aria-expanded="false" aria-controls="tiandao_emb_model_menu" disabled>
-                                            <i class="fa-solid fa-chevron-down" aria-hidden="true"></i>
-                                        </button>
-                                    </div>
-                                    <select id="tiandao_emb_model_select" class="tiandao-select tiandao-emb-model-select" aria-label="已拉取的向量模型" hidden disabled>
-                                        <option value="">选择已拉取的向量模型</option>
-                                    </select>
-                                    <label class="tiandao-inline-check" title="关闭后会显示该渠道返回的全部模型">
-                                        <input id="tiandao_emb_filter_models" type="checkbox" class="tiandao-checkbox" checked />
-                                        <span>只显示向量 / Embedding 模型</span>
-                                    </label>
-                                </div>
-                            </div>
+                            <p class="tiandao-field-caption">随总结保存，独立于历史召回；旧历史在剧情页提取。</p>
+                            <p id="tiandao_facts_retrieval_status" class="tiandao-field-caption" role="status"></p>
                         </div>
                     </div>
 
@@ -3735,7 +3853,7 @@ function initFloatingWidget() {
                     <div id="tiandao_settings_api" class="tiandao-settings-page" role="tabpanel" aria-labelledby="tiandao_settings_api_tab" hidden>
                         <div class="tiandao-card-panel">
                             <div class="tiandao-panel-title">
-                                <i class="fa-solid fa-bookmark"></i> API 配置档案
+                                <i class="fa-solid fa-bookmark"></i> 总结 API 配置档案
                             </div>
                             <div class="tiandao-api-profile-row">
                                 <select id="tiandao_api_profile_select" class="tiandao-select tiandao-api-profile-select" aria-label="已保存的 API 配置"></select>
@@ -3750,7 +3868,7 @@ function initFloatingWidget() {
                                 </button>
                             </div>
                             <div class="tiandao-field-caption tiandao-api-profile-hint">
-                                保存地址、Key、模型与生成参数。
+                                仅保存总结接口的地址、Key、模型与生成参数。
                             </div>
                         </div>
 
@@ -3819,8 +3937,10 @@ function initFloatingWidget() {
                                 <input id="tiandao_use_json_mode" type="checkbox" class="tiandao-checkbox" />
                             </label>
 
+                            <div class="tiandao-panel-divider"></div>
+                            <p class="tiandao-field-caption">正文过滤 · 总结与原文索引共用</p>
                             <div class="tiandao-input-block" style="margin-top: 8px;">
-                                <label class="tiandao-field-caption" for="tiandao_target_tags">🎯 目标正文提取标签（白名单优先）</label>
+                                <label class="tiandao-field-caption" for="tiandao_target_tags">目标正文标签（白名单优先）</label>
                                 <input id="tiandao_target_tags" type="text" class="tiandao-input" placeholder="" maxlength="500" aria-describedby="tiandao_target_tags_hint" />
                                 <div id="tiandao_target_tags_hint" class="tiandao-field-caption" style="margin:5px 0 0;">
                                     中英文逗号或空格分隔；按顺序尝试。
@@ -3836,14 +3956,97 @@ function initFloatingWidget() {
                             </div>
 
                             <button type="button" id="tiandao_test_api_btn" class="tiandao-btn tiandao-btn-primary tiandao-btn-full" aria-describedby="tiandao_test_api_hint" style="margin-top: 10px;">
-                                <i class="fa-solid fa-bolt" aria-hidden="true"></i> <span>测试独立 API 连通性</span>
+                                <i class="fa-solid fa-bolt" aria-hidden="true"></i> <span>测试总结 API</span>
                             </button>
                             <p id="tiandao_test_api_hint" class="tiandao-field-caption">只发一条短测试提示，不含聊天内容；可能产生费用。</p>
+                        </div>
+                        <div class="tiandao-card-panel" id="tiandao_embedding_service">
+                            <div class="tiandao-panel-title">
+                                <i class="fa-solid fa-vector-square" aria-hidden="true"></i> Embedding · 共用向量接口
+                            </div>
+                            <label class="tiandao-toggle-row">
+                                <span class="tiandao-toggle-label">启用 Embedding</span>
+                                <input id="tiandao_use_embedding" type="checkbox" class="tiandao-checkbox" aria-controls="tiandao_embedding_box" />
+                            </label>
+                            <p class="tiandao-field-caption">原文片段与长期事实共用；建索引和生成时查询会调用此接口。</p>
+                            <p id="tiandao_embedding_status" class="tiandao-field-caption" role="status"></p>
+                            <div id="tiandao_embedding_box" class="tiandao-embedding-box" hidden>
+                                <div class="tiandao-input-block">
+                                    <label class="tiandao-field-caption" for="tiandao_emb_url">Embedding URL</label>
+                                    <input id="tiandao_emb_url" type="text" class="tiandao-input" placeholder="https://api.siliconflow.cn/v1" aria-describedby="tiandao_emb_url_hint" />
+                                    <div id="tiandao_emb_url_hint" class="tiandao-field-caption">Base URL 或 /embeddings；建议 HTTPS。</div>
+                                </div>
+                                <div class="tiandao-input-block">
+                                    <label class="tiandao-field-caption" for="tiandao_emb_key">Embedding API Key</label>
+                                    <input id="tiandao_emb_key" type="password" class="tiandao-input" placeholder="sk-..." autocomplete="off" spellcheck="false" />
+                                </div>
+                                <div class="tiandao-input-block">
+                                    <div class="tiandao-model-heading">
+                                        <label class="tiandao-field-caption" for="tiandao_emb_model">Embedding 模型</label>
+                                        <button type="button" id="tiandao_fetch_embedding_models_btn" class="tiandao-link-btn" title="使用此 Embedding 地址与 Key 拉取模型">
+                                            <i class="fa-solid fa-cloud-arrow-down" aria-hidden="true"></i> 拉取模型
+                                        </button>
+                                    </div>
+                                    <div class="tiandao-input-wrapper">
+                                        <i class="fa-solid fa-vector-square tiandao-input-icon" aria-hidden="true"></i>
+                                        <input id="tiandao_emb_model" type="text" class="tiandao-input with-icon has-model-toggle" placeholder="BAAI/bge-m3" autocomplete="off" />
+                                        <button type="button" id="tiandao_emb_model_toggle_btn" class="tiandao-model-toggle" title="已拉取的向量模型列表" aria-label="已拉取的向量模型列表" aria-haspopup="listbox" aria-expanded="false" aria-controls="tiandao_emb_model_menu" disabled>
+                                            <i class="fa-solid fa-chevron-down" aria-hidden="true"></i>
+                                        </button>
+                                    </div>
+                                    <select id="tiandao_emb_model_select" class="tiandao-select tiandao-emb-model-select" aria-label="已拉取的向量模型" hidden disabled>
+                                        <option value="">选择已拉取的向量模型</option>
+                                    </select>
+                                    <label class="tiandao-inline-check" title="按模型名称筛选；无匹配时显示渠道返回的全部模型">
+                                        <input id="tiandao_emb_filter_models" type="checkbox" class="tiandao-checkbox" checked />
+                                        <span>优先显示向量模型</span>
+                                    </label>
+                                </div>
+                                <button type="button" id="tiandao_test_embedding_btn" class="tiandao-btn tiandao-btn-full" aria-describedby="tiandao_test_embedding_hint">
+                                    <span>测试 Embedding</span>
+                                </button>
+                                <p id="tiandao_test_embedding_hint" class="tiandao-field-caption">发送固定测试短句，验证批量格式；不含聊天内容，可能产生费用。</p>
+                                <p id="tiandao_embedding_test_result" class="tiandao-field-caption" role="status"></p>
+                            </div>
+                            <button type="button" id="tiandao_embedding_indexes_btn" class="tiandao-link-btn">管理当前聊天的向量索引</button>
                         </div>
                     </div>
 
                     <!-- 设置分页 3 · 数据（一键扫描 / 清空 / 导入导出） -->
                     <div id="tiandao_settings_data" class="tiandao-settings-page" role="tabpanel" aria-labelledby="tiandao_settings_data_tab" hidden>
+                        <div class="tiandao-card-panel" id="tiandao_vector_index_panel">
+                            <div class="tiandao-panel-title">
+                                <i class="fa-solid fa-database" aria-hidden="true"></i> 当前聊天 · 向量索引
+                            </div>
+                            <p id="tiandao_vector_index_status" class="tiandao-field-caption" role="status"></p>
+                            <section class="tiandao-index-section" aria-labelledby="tiandao_raw_index_title">
+                                <h4 id="tiandao_raw_index_title">原文片段</h4>
+                                <dl class="tiandao-index-stats">
+                                    <div><dt>当前可用</dt><dd id="tiandao_raw_vectors_usable">—</dd></div>
+                                    <div><dt>待补建</dt><dd id="tiandao_raw_vectors_pending">—</dd></div>
+                                    <div><dt>需重建</dt><dd id="tiandao_raw_vectors_stale">—</dd></div>
+                                </dl>
+                                <p id="tiandao_raw_vectors_stored" class="tiandao-field-caption"></p>
+                                <button type="button" id="tiandao_raw_vectors_fill" class="tiandao-btn tiandao-btn-sm" disabled>补齐原文索引</button>
+                            </section>
+                            <section class="tiandao-index-section" aria-labelledby="tiandao_fact_index_title">
+                                <h4 id="tiandao_fact_index_title">长期事实</h4>
+                                <dl class="tiandao-index-stats">
+                                    <div><dt>当前可用</dt><dd id="tiandao_fact_vectors_usable">—</dd></div>
+                                    <div><dt>待补建</dt><dd id="tiandao_fact_vectors_pending">—</dd></div>
+                                    <div><dt>需重建</dt><dd id="tiandao_fact_vectors_stale">—</dd></div>
+                                </dl>
+                                <p id="tiandao_fact_vectors_stored" class="tiandao-field-caption"></p>
+                                <button type="button" id="tiandao_fact_vectors_fill" class="tiandao-btn tiandao-btn-sm" disabled>补齐事实索引</button>
+                            </section>
+                            <button type="button" id="tiandao_vector_retry_save" class="tiandao-btn tiandao-btn-sm tiandao-index-save" hidden>重试保存索引</button>
+                            <p class="tiandao-field-caption">补齐会重建失效项，不改写摘要或事实。</p>
+                            <details class="tiandao-inline-help">
+                                <summary>索引范围与容量</summary>
+                                <p>原文按过滤后消息建索引，每条使用前 1000 字符；最多保留 500 条向量，超出后均匀采样。采样略过项不重复计算。</p>
+                                <p>可用数按当前服务、模型与正文核对；私密事实不建索引。仅查看状态不调用 API。</p>
+                            </details>
+                        </div>
                         <!-- 记忆维护与数据操作（自「高级」页移入） -->
                         <div class="tiandao-card-panel">
                             <div class="tiandao-panel-title">
@@ -4108,9 +4311,13 @@ function initFloatingWidget() {
             renderStoryTimeline();
             renderStoryRecoveryState();
         }
-        if (tab.id === "tiandao_tab_debug_btn") updateFloatingWidgetUI();
+        if (tab.id === "tiandao_tab_debug_btn" || tab.id === 'tiandao_tab_settings_btn') updateFloatingWidgetUI();
     });
-    bindWidgetTabs(card.querySelector(".tiandao-subtabs"), () => closeModelMenu());
+    bindWidgetTabs(card.querySelector(".tiandao-subtabs"), tab => {
+        closeModelMenu();
+        renderRetrievalSettings();
+        if (tab.id === 'tiandao_settings_data_tab') refreshVectorIndexStatus().catch(() => {});
+    });
 
     document.getElementById("tiandao_injection_copy")?.addEventListener("click", async () => {
         if (lastInjectionPreview?.chatKey !== getChatKey()) return;
@@ -4445,6 +4652,9 @@ function renderFloatingWidgetUI({ forceLedger = false } = {}) {
     renderInjectionPreview();
     renderRuntimeStats();
     renderLongTermFacts();
+    renderRetrievalSettings();
+    if (isWidgetExpanded && document.getElementById('tiandao_tab_settings_content')?.hidden === false
+        && document.getElementById('tiandao_settings_data')?.hidden === false) refreshVectorIndexStatus().catch(() => {});
 
     const memoryData = getChatMemory();
     const pill = document.getElementById("tiandao_widget_pill");
@@ -4500,7 +4710,7 @@ function renderFloatingWidgetUI({ forceLedger = false } = {}) {
         const fadedCount = numOr(memoryData.fadedHistory?.count, 0);
         const fadedText = fadedCount > 0 ? ` · 远史:${fadedCount}` : "";
         const rawVectorCount = (memoryData.rawVectors || []).filter(entry => Array.isArray(entry.embedding)).length;
-        const rawVectorText = rawVectorCount > 0 ? ` · 原文向量:${rawVectorCount}` : "";
+        const rawVectorText = rawVectorCount > 0 ? ` · 已存原文向量:${rawVectorCount}` : "";
         summaryInfo.textContent = `记忆结构：L0(${l0Count}) L1(${l1Count}) L2(${l2Count}) L3(${l3Count}) · 回溯池:${memoryData.archivePool?.length || 0}${fadedText}${rawVectorText}${tokenText}`;
     }
 
@@ -5436,16 +5646,15 @@ function startHierarchyRebuildTransaction({
             Object.assign(draft, rebuiltLevels);
             draft.lastMergeError = null;
             draft.rawVectors = clonePlainData(memoryData.rawVectors);
-            const checkpoint = stageCheckpoint();
-            if (!checkpoint) return;
-            const recoveryDraft = captureRecoveryMetadata(metadata);
+            const checkpoint = deferRecoveryCheckpoint(stageCheckpoint);
             try {
                 await saveReplacementMemory(checkpoint, draft);
             } catch (error) {
                 if (metadata?.tiandao_memory === memoryData && buildMemoryUpdateBaseline(memoryData) === baseline
                     && (recoveryChatSignature(chat.slice(0, endMessageId + 1)) === signature || !isActive())) {
                     retainPendingSummarySave(saveKey, memoryData, { before, draft, signature, endMessageId,
-                        kind: 'merge', roundNumber: before.lastProcessedRound, roundRange, recoveryBefore, recoveryDraft });
+                        kind: 'merge', roundNumber: before.lastProcessedRound, roundRange, recoveryBefore,
+                        recoveryDraft: checkpoint.recoveryDraft || captureRecoveryMetadata(metadata) });
                 }
                 if (isActive()) updateStatusBar("❌ 保存重建结果未确认；原摘要已保留，请重试保存，不会重新调用 API：" + memoryOperationError(error), true);
                 return;
@@ -5518,8 +5727,7 @@ window.tiandaoSaveStoryEntry = async (lvl, idx) => {
     const hasL0 = draft.archivePool.some(entry => entry?.level === 0);
     const needsHierarchyRebuild = numericLevel > 0 || isMemoryEntryCoveredByHigherLevels(memoryData, item, 0);
     if (!hasL0 || !needsHierarchyRebuild) {
-        const checkpoint = stageCheckpoint();
-        if (!checkpoint) return;
+        const checkpoint = deferRecoveryCheckpoint(stageCheckpoint);
         try {
             await saveReplacementMemory(checkpoint, draft);
         } catch (error) {
@@ -5736,6 +5944,7 @@ async function scanChatHistory(backfillBtn) {
     });
     const signal = task?.controller?.signal || null;
     backfillBtn.innerHTML = `<i class="fa-solid fa-stop"></i> 暂停扫描`;
+    let rawSyncStart = memoryData.lastProcessedMessageId + 1;
     try {
         const userName = ctx.name1 || "User";
         const charName = ctx.name2 || "Character";
@@ -5763,6 +5972,8 @@ async function scanChatHistory(backfillBtn) {
                 if (!isCurrentChat(backfillChatKey) || currentMemoryReference() !== memoryData) throw new Error("聊天已切换，进度等待原存档重试保存");
                 memoryData.lastSummaryError = null;
                 await saveChatMemory();
+                runRawVectorSync(chat, memoryData, { minMessageIndex: rawSyncStart, maxMessageIndex: memoryData.lastProcessedMessageId });
+                rawSyncStart = memoryData.lastProcessedMessageId + 1;
                 await refreshPromptInjection().catch(() => {});
             },
             shouldAbort: () => abortBackfillFlag
@@ -5828,6 +6039,160 @@ async function scanChatHistory(backfillBtn) {
         backfillBtn.innerHTML = `<i class="fa-solid fa-clock-rotate-left"></i> 一键扫描旧历史`;
         finishSummaryTask(task);
     }
+}
+
+function getHistoryRetrievalSource(settings = getSettings()) {
+    return settings.enableRetrieval ? (settings.vectorRawMemory ? 'raw' : 'summary') : 'off';
+}
+
+function setHistoryRetrievalSource(value) {
+    const settings = getSettings();
+    const source = ['summary', 'raw'].includes(value) ? value : 'off';
+    settings.enableRetrieval = source !== 'off';
+    settings.vectorRawMemory = source === 'raw';
+    saveSettings();
+    renderRetrievalSettings();
+    refreshPromptInjection('', { allowNetwork: false }).catch(() => {});
+    updateFloatingWidgetUI();
+    updateStatusBar(source === 'raw' ? '已选择原文片段召回；旧历史可在数据页补齐索引'
+        : source === 'summary' ? '已选择微摘要本地召回' : '历史召回已关闭，长期事实按独立开关运行');
+}
+
+function embeddingConnectionReady(settings = getSettings()) {
+    return Boolean(settings.useEmbeddingApi && String(settings.embeddingApiUrl || '').trim()
+        && String(settings.embeddingApiKey || '').trim());
+}
+
+function renderRetrievalSettings() {
+    const settings = getSettings(), source = getHistoryRetrievalSource(settings);
+    const setText = (id, value) => { const node = document.getElementById(id); if (node) node.textContent = value; };
+    const sourceInput = document.getElementById('tiandao_retrieval_source');
+    if (sourceInput) sourceInput.value = source;
+    const topK = document.getElementById('tiandao_retrieval_topk');
+    if (topK) topK.disabled = source === 'off';
+    const ready = embeddingConnectionReady(settings);
+    setText('tiandao_retrieval_status', !settings.enabled ? '引擎已暂停，历史召回未运行。'
+        : source === 'off' ? '历史召回已关闭。'
+            : source === 'summary' ? '本地检索 L0 微摘要，不调用 Embedding。'
+                : !ready ? '待配置：请在 API 页启用 Embedding 并填写地址与 Key。'
+                    : !settings.autoHideOldMessages ? '原文替换已关闭，原文召回与自动建索引暂停。'
+                        : '召回已替换的旧原文；旧历史在数据页补齐索引。');
+    setText('tiandao_facts_retrieval_status', !settings.longTermMemory ? '已关闭，已保存事实保留。'
+        : !settings.enabled ? '引擎已暂停，事实召回未运行。'
+            : ready ? '独立召回：向量 + 本地词法，最多 6 条。'
+                : '独立召回：本地词法，最多 6 条。');
+    setText('tiandao_embedding_status', !settings.useEmbeddingApi ? '已关闭；长期事实可使用本地词法。'
+        : !ready ? '请补全地址与 Key。' : '已配置，原文片段与长期事实按各自开关使用。');
+    const box = document.getElementById('tiandao_embedding_box');
+    if (box) box.hidden = !settings.useEmbeddingApi;
+    if (!settings.useEmbeddingApi && activeModelMenu?.input.id === 'tiandao_emb_model') closeModelMenu();
+}
+
+function showVectorSettings(page, targetId) {
+    document.getElementById('tiandao_tab_settings_btn')?.click();
+    document.getElementById(`tiandao_settings_${page}_tab`)?.click();
+    const target = document.getElementById(targetId);
+    target?.scrollIntoView?.({ block: 'nearest' });
+    const control = target?.querySelector('input, select, button:not(:disabled)');
+    control?.focus({ preventScroll: true });
+}
+
+let vectorStatusSequence = 0;
+async function refreshVectorIndexStatus() {
+    const status = document.getElementById('tiandao_vector_index_status');
+    if (!status) return;
+    const sequence = ++vectorStatusSequence;
+    const ctx = getSTContext(), memory = getChatMemory(), settings = getSettings(), chat = ctx.chat || [];
+    const isActive = captureChatSaveIdentity(ctx, ctx.chatMetadata || window.chat_metadata);
+    const signature = vectorSettingsSignature(settings);
+    const isCurrent = () => sequence === vectorStatusSequence && isActive()
+        && currentMemoryReference(ctx) === memory && signature === vectorSettingsSignature();
+    const rawButton = document.getElementById('tiandao_raw_vectors_fill');
+    const factButton = document.getElementById('tiandao_fact_vectors_fill');
+    if (rawButton) rawButton.disabled = true;
+    if (factButton) factButton.disabled = true;
+    const retry = document.getElementById('tiandao_vector_retry_save');
+    const busy = memoryOperationBusy() || rawVectorSyncBusy || Boolean(factVectorSync) || isHostGenerating(ctx);
+    if (retry) { retry.hidden = !pendingVectorSaves.has(memory); retry.disabled = busy; }
+    const showStats = (kind, stats) => {
+        for (const key of ['usable', 'pending', 'stale']) {
+            const node = document.getElementById(`tiandao_${kind}_vectors_${key}`);
+            if (node) node.textContent = String(stats[key]);
+        }
+        const stored = document.getElementById(`tiandao_${kind}_vectors_stored`);
+        if (stored) stored.textContent = `已保存 ${stats.stored} 条向量 · 当前${kind === 'raw' ? '原文' : '公开事实'} ${stats.total} 条`
+            + (stats.sampled ? ` · 采样略过 ${stats.sampled} 条` : '');
+    };
+    if (!isActiveChatContext(ctx)) {
+        const empty = { stored: 0, usable: 0, pending: 0, stale: 0, total: 0 };
+        showStats('raw', empty); showStats('fact', empty);
+        status.textContent = '进入聊天后可查看并补齐索引。';
+        return;
+    }
+    const facts = getFactVectorStats(settings, memory);
+    showStats('fact', facts);
+    const ready = settings.enabled && embeddingConnectionReady(settings);
+    if (factButton) factButton.disabled = busy || !ready || !settings.longTermMemory || !(facts.pending + facts.stale);
+    try {
+        const readText = createPromptTextReader(chat, await loadHostPromptProcessor(ctx), '', settings.includeNativeHidden);
+        if (!isCurrent()) return;
+        const raw = getRawVectorStats(settings, memory, chat, { readText });
+        showStats('raw', raw);
+        if (rawButton) rawButton.disabled = busy || !ready || getHistoryRetrievalSource(settings) !== 'raw' || !(raw.pending + raw.stale);
+        status.textContent = pendingVectorSaves.has(memory) ? '有已生成索引尚未确认保存，请重试保存。'
+            : busy ? '当前有任务运行，完成后可补齐索引。'
+                : !ready ? '在 API 页配置 Embedding 后可补齐，现有索引保留。'
+                    : '可用数按当前服务、模型与正文过滤规则核对。';
+    } catch (_) {
+        if (!isCurrent()) return;
+        for (const key of ['usable', 'pending', 'stale', 'stored']) {
+            const node = document.getElementById(`tiandao_raw_vectors_${key}`);
+            if (node) node.textContent = '—';
+        }
+        status.textContent = '正文过滤不可用，暂不能读取或补齐原文索引。';
+    }
+}
+
+function bindEmbeddingTest() {
+    const button = document.getElementById('tiandao_test_embedding_btn');
+    if (!button) return;
+    const label = button.querySelector('span'), result = document.getElementById('tiandao_embedding_test_result');
+    const idleLabel = label?.textContent;
+    let inFlight = false;
+    button.addEventListener('click', async () => {
+        if (inFlight) return;
+        flushSettingInputs();
+        const config = { ...getSettings() };
+        if (!embeddingConnectionReady(config)) {
+            if (result) result.textContent = '请先启用 Embedding 并填写地址与 Key。';
+            return;
+        }
+        const signature = JSON.stringify([config.useEmbeddingApi, config.embeddingApiUrl, config.embeddingApiKey, config.embeddingModel]);
+        const isCurrent = () => {
+            const current = getSettings();
+            return signature === JSON.stringify([current.useEmbeddingApi, current.embeddingApiUrl, current.embeddingApiKey, current.embeddingModel]);
+        };
+        inFlight = true;
+        button.setAttribute('aria-disabled', 'true');
+        if (label) label.textContent = '正在测试…';
+        if (result) result.textContent = '正在验证向量接口与批量格式…';
+        try {
+            const vectors = await getEmbeddingVectors(config, ['溯微连接测试：旅人在城门归还铜钥匙。', '溯微连接测试：守卫把铜钥匙放进木匣。'],
+                15000, null, { bypassCooldown: true });
+            if (!isCurrent()) return;
+            const failure = getRuntimeDiagnostics().lastEmbeddingFailure;
+            const message = vectors ? `测试通过 · ${vectors[0].length} 维向量，支持批量格式。`
+                : `测试未通过${failure?.status ? `（HTTP ${failure.status}）` : '，请检查连接或批量响应格式'}。`;
+            if (result) result.textContent = message;
+            updateStatusBar(message, !vectors);
+        } catch (_) {
+            if (isCurrent() && result) result.textContent = '测试未通过，请检查 Embedding 配置。';
+        } finally {
+            inFlight = false;
+            button.removeAttribute('aria-disabled');
+            if (label) label.textContent = idleLabel;
+        }
+    });
 }
 
 function bindApiTest() {
@@ -6004,8 +6369,12 @@ function bindSettingsUI() {
     bindInput("tiandao_temp", "temperature", true);
     bindInput("tiandao_request_timeout", "requestTimeoutSeconds", true);
     bindInput("tiandao_stream_mode", "streamMode");
-    bindInput("tiandao_target_tags", "targetContentTags");
-    bindInput("tiandao_strip_tags", "customStripTags");
+    const bodyFilterChanged = () => {
+        refreshPromptInjection('', { allowNetwork: false }).catch(() => {});
+        updateFloatingWidgetUI();
+    };
+    bindInput("tiandao_target_tags", "targetContentTags", false, bodyFilterChanged);
+    bindInput("tiandao_strip_tags", "customStripTags", false, bodyFilterChanged);
     const apiProfileSelect = document.getElementById("tiandao_api_profile_select");
     if (apiProfileSelect) apiProfileSelect.addEventListener("change", loadSelectedApiProfile);
     const apiProfileSaveBtn = document.getElementById("tiandao_api_profile_save_btn");
@@ -6018,61 +6387,45 @@ function bindSettingsUI() {
     bindCheck("tiandao_long_term_memory", "longTermMemory", () => {
         invalidateActiveSummaryWork('长期事实开关已变更');
         refreshPromptInjection('', { allowNetwork: false }).catch(() => {});
+        renderRetrievalSettings();
         updateFloatingWidgetUI();
         updateStatusBar(getSettings().longTermMemory ? '长期事实已启用；旧历史可在剧情页手动提取' : '长期事实已关闭，已保存事实保留');
     });
-    bindCheck("tiandao_enable_retrieval", "enableRetrieval", () => refreshPromptInjection().catch(error => console.warn("[溯微] 召回开关切换后刷新注入失败:", error?.name || error?.message || error)));
-    bindCheck("tiandao_vector_raw_memory", "vectorRawMemory", async (checked) => {
-        refreshPromptInjection("", { skipRetrieval: true }).catch(() => {});
-        updateFloatingWidgetUI();
-        if (!checked) {
-            updateStatusBar("📚 已切回纯总结记忆：召回改为关键词/词法检索 L0 摘要，已保存的原文向量保留备用");
-            return;
-        }
-        if (!rawVectorMemoryActive(getSettings())) {
-            updateStatusBar("⚠️ 已勾选向量记忆；还需勾选「启用外部 Embedding 向量 API」并填写地址与 Key 才会生效", true);
-            return;
-        }
-        updateStatusBar("📚 已开启向量记忆：新归档轮次会自动建立原文向量");
-        const backlog = (getSTContext().chat || []).length && getChatMemory()?.lastProcessedMessageId >= 0;
-        if (backlog && confirm("是否现在为全部已归档旧楼层回填原文向量？\n会调用 Embedding API（按渠道计费），可在总结进度框随时停止。\n取消则只为之后新归档的轮次建立向量。")) {
-            await runRawVectorBackfill();
-        }
-    });
+    const retrievalSource = document.getElementById('tiandao_retrieval_source');
+    if (retrievalSource) {
+        retrievalSource.value = getHistoryRetrievalSource(settings);
+        retrievalSource.addEventListener('change', () => setHistoryRetrievalSource(retrievalSource.value));
+    }
     bindInput("tiandao_retrieval_topk", "retrievalTopK", true);
+    document.getElementById('tiandao_retrieval_api_btn')?.addEventListener('click', () => showVectorSettings('api', 'tiandao_embedding_service'));
+    document.getElementById('tiandao_embedding_indexes_btn')?.addEventListener('click', () => showVectorSettings('data', 'tiandao_vector_index_panel'));
+    document.getElementById('tiandao_raw_vectors_fill')?.addEventListener('click', runRawVectorBackfill);
+    document.getElementById('tiandao_fact_vectors_fill')?.addEventListener('click', () => runVectorBackfill('fact'));
+    document.getElementById('tiandao_vector_retry_save')?.addEventListener('click', retryVectorIndexSave);
 
-    // Embedding 配置区展开/收起：未勾选时显示「└ Embedding URL / Key / 模型 · 勾选后展开」提示行
-    const updateEmbeddingBoxVisibility = () => {
-        const on = Boolean(getSettings().useEmbeddingApi);
-        const embBox = document.getElementById("tiandao_embedding_box");
-        if (!on && activeModelMenu?.input.id === "tiandao_emb_model") closeModelMenu();
-        if (embBox) embBox.hidden = !on;
-        const hintRow = document.getElementById("tiandao_embedding_hint_row");
-        if (hintRow) hintRow.hidden = on;
+    const embeddingSettingsChanged = () => {
+        const result = document.getElementById('tiandao_embedding_test_result');
+        if (result) result.textContent = '';
+        renderRetrievalSettings();
+        refreshPromptInjection('', { allowNetwork: false }).catch(() => {});
+        updateFloatingWidgetUI();
     };
-    updateEmbeddingBoxVisibility();
-    bindCheck("tiandao_use_embedding", "useEmbeddingApi", updateEmbeddingBoxVisibility);
-    const embExpandChip = document.getElementById("tiandao_emb_expand_chip");
-    if (embExpandChip) embExpandChip.addEventListener("click", () => {
-        const cb = document.getElementById("tiandao_use_embedding");
-        if (!cb) return;
-        cb.checked = true;
-        cb.dispatchEvent(new Event("change", { bubbles: true }));
-        cb.focus({ preventScroll: true });
-    });
-    bindInput("tiandao_emb_url", "embeddingApiUrl");
-    bindInput("tiandao_emb_key", "embeddingApiKey");
+    bindCheck("tiandao_use_embedding", "useEmbeddingApi", embeddingSettingsChanged);
+    bindInput("tiandao_emb_url", "embeddingApiUrl", false, embeddingSettingsChanged);
+    bindInput("tiandao_emb_key", "embeddingApiKey", false, embeddingSettingsChanged);
     bindInput("tiandao_emb_model", "embeddingModel", false, (value) => {
         const select = document.getElementById("tiandao_emb_model_select");
         if (select) select.value = String(value || "");
+        embeddingSettingsChanged();
     });
     bindCheck("tiandao_emb_filter_models", "embeddingModelFilterOnly", () => {
         const visibleNames = refreshEmbeddingModelOptions();
         if (visibleNames.length > 0) {
-            updateStatusBar(`已显示 ${visibleNames.length} 个可选向量模型`);
+            updateStatusBar(`已显示 ${visibleNames.length} 个可选模型`);
         }
     });
-
+    renderRetrievalSettings();
+    bindEmbeddingTest();
     bindApiTest();
 
     const resetAppearanceBtn = document.getElementById("tiandao_reset_appearance_btn");

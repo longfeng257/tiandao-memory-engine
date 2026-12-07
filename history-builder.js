@@ -197,7 +197,9 @@ export function buildChatHistoryReplacement(memory, fullChat, coreChat, settings
     const details = [...detailById.values()];
     const pastDetails = details.filter(item => parseRoundRange(item.roundRange).end <= pastRound);
     // 已在近期原文窗口里的片段不再重复注入；只保留被记忆替换掉的旧原文片段。
-    const rawDetails = retrievedRaw.filter(item => Number.isInteger(item.messageId) && item.messageId >= 0 && item.messageId < rawStart);
+    const rawEndIndexes = new Set(raw.map(item => item.sourceIndex));
+    const rawDetails = retrievedRaw.filter(item => Number.isInteger(item.messageId) && item.messageId >= 0
+        && item.messageId < rawStart && item.messageId <= generationEnd && !rawEndIndexes.has(item.messageId));
     const events = raw.map((item, sequence) => ({ position: Number.isInteger(item.sourceIndex) ? item.sourceIndex : item.order + 0.01, sequence, message: item.message }));
     // Facts have their own retrieval channel and do not depend on historical coverage.
     const activeFacts = new Map((settings.longTermMemory ? getActiveFacts(memory, { generationEnd }) : []).map(fact => [fact.id, fact]));
@@ -223,7 +225,6 @@ export function buildChatHistoryReplacement(memory, fullChat, coreChat, settings
         events.push({ position: -1, sequence: -1, message: narrator(text, 'history', pastRound) });
     }
     const preservesAssistantTail = ["continue", "impersonate"].includes(options.generationType);
-    const rawEndIndexes = new Set(raw.map(item => item.sourceIndex));
     for (const item of details.filter(item => item.pinned)) {
         if (item.endMessageId < rawStart || !rawEndIndexes.has(item.endMessageId)
             || (preservesAssistantTail && item.endMessageId === generationEnd)) continue;
@@ -262,7 +263,7 @@ export function buildChatHistoryReplacement(memory, fullChat, coreChat, settings
             ...details.filter(item => retrievedL0s.includes(item) && parseRoundRange(item.roundRange).end <= pastRound)
                 .map(item => ({ id: item.id, roundRange: item.roundRange,
                     reason: options.retrievalDetails?.find(detail => detail.id === item.id)?.reason || '话题相关', retainedRaw: item.endMessageId >= rawStart })),
-            ...retrievedRaw.map(item => ({ id: item.id, roundRange: item.roundRange,
-                reason: options.retrievalDetails?.find(detail => detail.id === item.id)?.reason || '话题相关', retainedRaw: item.messageId >= rawStart })),
+            ...rawDetails.map(item => ({ id: item.id, roundRange: item.roundRange,
+                reason: options.retrievalDetails?.find(detail => detail.id === item.id)?.reason || '话题相关', retainedRaw: false })),
         ] };
 }

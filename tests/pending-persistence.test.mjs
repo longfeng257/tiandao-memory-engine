@@ -259,3 +259,47 @@ test("a switch during readback JSON decoding stays unknown despite matching save
     assert.equal(h.saves(), 1);
     assert.equal(h.reads(), 1);
 });
+
+for (const reload of [false, true]) {
+    test(`queued saves retain their original chat identity (same-ID reload=${reload})`, { timeout: 2000 }, async () => {
+        const h = harness(), original = h.current();
+        const started = deferred(), release = deferred();
+        h.saveWith(async () => {
+            started.resolve();
+            await release.promise;
+            h.store();
+        });
+        const first = assert.rejects(h.api.saveChatMemory(), error => error.persistenceStatus === 'unknown');
+        await started.promise;
+        const queued = assert.rejects(h.api.saveChatMemory(), error => error.persistenceStatus === 'unknown');
+        const next = context(original.chatId, reload ? 'first.png' : 'second.png');
+        h.switchTo(next);
+        release.resolve();
+        await Promise.all([first, queued]);
+        assert.equal(h.saves(), 1, 'the old waiting item must not invoke a saver on the new chat');
+        h.saveWith(null);
+        await h.api.saveChatMemory();
+        assert.equal(h.saves(), 2);
+        assert.equal(h.stored(next).tiandao_memory.stateLedger.time, 'base time');
+    });
+}
+
+test('a rejected native save does not block later queued saves', { timeout: 2000 }, async () => {
+    const h = harness(), started = deferred(), release = deferred();
+    let calls = 0;
+    h.saveWith(async () => {
+        if (++calls === 1) {
+            started.resolve();
+            await release.promise;
+            throw Error('offline');
+        }
+        h.store();
+    });
+    const first = assert.rejects(h.api.saveChatMemory(), /offline/);
+    await started.promise;
+    const second = h.api.saveChatMemory();
+    release.resolve();
+    await Promise.all([first, second]);
+    assert.equal(h.saves(), 2);
+    assert.equal(h.reads(), 1);
+});

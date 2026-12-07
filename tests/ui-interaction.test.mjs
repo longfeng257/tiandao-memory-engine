@@ -16,7 +16,7 @@ function deferred() {
 }
 
 function harness() {
-    const nodes = new Map(), status = [], lookups = [], completions = [];
+    const nodes = new Map(), status = [], lookups = [], completions = [], embeddingTests = [];
     const settings = { embeddingModelFilterOnly: true };
     const document = {
         activeElement: null,
@@ -66,6 +66,12 @@ function harness() {
             return response.promise;
         },
         readResponseText: response => response.text(),
+        getEmbeddingVectors: (config, texts, timeout, signal, options) => {
+            const response = deferred();
+            embeddingTests.push({ config, texts, timeout, signal, options, ...response });
+            return response.promise;
+        },
+        getRuntimeDiagnostics: () => ({ lastEmbeddingFailure: null }),
         callIndependentLLM: (config, messages, options) => {
             const completion = deferred();
             completions.push({ config, messages, options, ...completion });
@@ -78,7 +84,7 @@ function harness() {
         saveSettings = () => {};
         refreshApiProfileSelect = () => {};
         updateStatusBar = recordStatus;
-        globalThis.ui = { bindWidgetTabs, bindModelMenu, bindModelLookups, bindApiTest, applyApiProfileToForm,
+        globalThis.ui = { bindWidgetTabs, bindModelMenu, bindModelLookups, bindApiTest, bindEmbeddingTest, applyApiProfileToForm,
             summaryModels: () => [...fetchedModelNames], embeddingModels: () => [...fetchedEmbeddingModelNames] };
     `, scope);
     const node = (id, value) => {
@@ -87,7 +93,7 @@ function harness() {
         nodes.set(id, el);
         return el;
     };
-    return { document, element, node, settings, status, lookups, completions, ui: scope.ui };
+    return { document, element, node, settings, status, lookups, completions, embeddingTests, ui: scope.ui };
 }
 
 test("tab arrows, Home/End and click keep one tab stop and exactly one panel visible", async () => {
@@ -209,6 +215,44 @@ test("changing API profile cancels an already-started response body, even for id
     assert.ok(status.every(message => !message.includes("stale channel error")));
     assert.deepEqual(Array.from(ui.summaryModels()), []);
     assert.equal(button.getAttribute("aria-disabled"), "false");
+});
+
+test('embedding connectivity test uses fixed synthetic input, rejects double activation and ignores stale results', async () => {
+    const { node, element, ui, embeddingTests, completions, settings, document, status } = harness();
+    Object.assign(settings, { useEmbeddingApi: true, embeddingApiUrl: 'https://test.invalid/v1', embeddingApiKey: 'mock-key', embeddingModel: 'vector-a' });
+    const button = node('tiandao_test_embedding_btn'), label = element(), result = node('tiandao_embedding_test_result');
+    label.isLabel = true; label.textContent = '测试 Embedding'; button.appendChild(label);
+    ui.bindEmbeddingTest(); button.focus();
+    const request = button.fire('click');
+    await button.fire('click');
+    assert.equal(embeddingTests.length, 1);
+    assert.equal(completions.length, 0);
+    assert.equal(embeddingTests[0].texts.length, 2);
+    assert.ok(embeddingTests[0].texts.every(text => text.startsWith('溯微连接测试：')));
+    assert.equal(embeddingTests[0].options.bypassCooldown, true);
+    assert.equal(button.getAttribute('aria-disabled'), 'true');
+    assert.equal(document.activeElement, button);
+    settings.embeddingModel = 'vector-b';
+    embeddingTests[0].resolve([[1, 0], [1, 0]]);
+    await request;
+    assert.ok(status.every(text => !text.includes('测试通过')));
+    assert.equal(button.getAttribute('aria-disabled'), undefined);
+    assert.equal(label.textContent, '测试 Embedding');
+    const retry = button.fire('click');
+    embeddingTests[1].resolve([[1, 0, 0], [1, 0, 0]]);
+    await retry;
+    assert.match(result.textContent, /测试通过.*3 维向量/);
+    assert.equal(document.activeElement, button);
+});
+
+test('embedding connectivity test never sends an incomplete configuration', async () => {
+    const { node, ui, embeddingTests, settings } = harness();
+    settings.useEmbeddingApi = true;
+    const button = node('tiandao_test_embedding_btn'), result = node('tiandao_embedding_test_result');
+    ui.bindEmbeddingTest();
+    await button.fire('click');
+    assert.equal(embeddingTests.length, 0);
+    assert.match(result.textContent, /填写地址与 Key/);
 });
 
 test("API connectivity test permits only one in-flight paid action and restores the control after failure", async () => {

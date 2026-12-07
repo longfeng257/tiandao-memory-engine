@@ -463,5 +463,5 @@ test("vector-memory raw excerpts inject as past text, skip the recent window and
     const report = Object.fromEntries(plan.retrieval.map(item => [item.id, item]));
     assert.equal(report["raw-1"].retainedRaw, false);
     assert.equal(report["raw-1"].reason, "向量语义相关");
-    assert.equal(report["raw-5"].retainedRaw, true);
+    assert.equal(report["raw-5"], undefined, 'retained recent raw text is not reported as an injected recall');
 });

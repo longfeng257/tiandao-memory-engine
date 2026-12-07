@@ -48,6 +48,123 @@ test('summary preprocessing includes opening messages and retains legacy hidden 
     assert.deepEqual(calls, [2, 1]);
 });
 
+test('a retained reader rechecks depth filters after a round is appended during pending work', async () => {
+    const depths = [];
+    const processText = await loadHostPromptProcessor({ regex_placement: roles,
+        getRegexedString(text, placement, options) {
+            assert.equal(options.isPrompt, true);
+            depths.push(options.depth);
+            return options.depth >= 2 ? text.replace(/<aside>[\s\S]*?<\/aside>/g, '') : text;
+        },
+    });
+    const chat = [
+        { is_user: true, mes: '旧问题<aside>用户旁白</aside>' },
+        { is_user: false, mes: '旧回答<aside>角色旁白</aside>' },
+    ];
+    const read = createPromptTextReader(chat, processText);
+    const before = [read(0), read(1)];
+    assert.deepEqual(before, chat.map(message => message.mes));
+    let resolveEmbedding;
+    const pendingEmbedding = new Promise(resolve => { resolveEmbedding = resolve; });
+    const commitTexts = pendingEmbedding.then(() => [read(0), read(1)]);
+    chat.push({ is_user: true, mes: '新问题' }, { is_user: false, mes: '新回答' });
+    resolveEmbedding();
+    const after = await commitTexts;
+    assert.deepEqual(after, ['旧问题', '旧回答']);
+    assert.notDeepEqual(after, before);
+    assert.deepEqual(depths, [1, 0, 3, 2]);
+    chat.splice(2);
+    assert.deepEqual([read(0), read(1)], before);
+    assert.deepEqual(depths, [1, 0, 3, 2, 1, 0]);
+});
+
+test('a retained reader refreshes in-place native and legacy hidden visibility', () => {
+    const chat = [
+        { is_user: true, mes: 'question' },
+        { is_user: false, is_system: true, mes: 'legacy', extra: { tiandao_hidden: true } },
+        { is_user: false, is_system: true, mes: 'hidden' },
+        { is_user: false, mes: 'answer' },
+        { is_user: false, mes: 'latest' },
+    ];
+    const processText = (text, message, depth) => `${depth}:${text}`;
+    const read = createPromptTextReader(chat, processText);
+    const readHidden = createPromptTextReader(chat, processText, '', true);
+    const texts = reader => chat.map((_, index) => reader(index));
+    assert.deepEqual(texts(read), ['2:question', '2:legacy', '', '1:answer', '0:latest']);
+    assert.deepEqual(texts(readHidden), ['2:question', '3:legacy', '2:hidden', '1:answer', '0:latest']);
+    chat[4].is_system = true;
+    assert.deepEqual(texts(read), ['1:question', '1:legacy', '', '0:answer', '']);
+    assert.deepEqual(texts(readHidden), ['1:question', '3:legacy', '2:hidden', '0:answer', '0:latest']);
+    chat[2].extra = { tiandao_hidden: true };
+    assert.deepEqual(texts(read), ['1:question', '2:legacy', '1:hidden', '0:answer', '']);
+    assert.deepEqual(texts(readHidden), ['1:question', '3:legacy', '2:hidden', '0:answer', '0:latest']);
+    delete chat[2].extra.tiandao_hidden;
+    assert.deepEqual(texts(read), ['1:question', '1:legacy', '', '0:answer', '']);
+    chat[4].is_system = false;
+    assert.deepEqual(texts(read), ['2:question', '2:legacy', '', '1:answer', '0:latest']);
+});
+
+test('a retained reader refreshes tool visibility while preserving disabled-tool fallback depth', () => {
+    const chat = [
+        { is_user: false, is_system: true, mes: 'legacy', extra: { tiandao_hidden: true } },
+        { is_user: true, mes: 'question' },
+        { is_user: false, is_system: true, mes: 'tool', extra: { tool_invocations: [] } },
+        { is_user: false, mes: 'answer' },
+    ];
+    const processText = (text, message, depth) => `${depth}:${text}`;
+    const read = createPromptTextReader(chat, processText);
+    const readWithoutTools = createPromptTextReader(chat, processText, '', false, false);
+    const texts = reader => chat.map((_, index) => reader(index));
+    assert.deepEqual(texts(read), ['3:legacy', '2:question', '1:tool', '0:answer']);
+    assert.deepEqual(texts(readWithoutTools), ['3:legacy', '1:question', '1:tool', '0:answer']);
+    chat[2].extra.tool_invocations = {};
+    assert.deepEqual(texts(read), ['2:legacy', '1:question', '', '0:answer']);
+    assert.deepEqual(texts(readWithoutTools), ['2:legacy', '1:question', '', '0:answer']);
+    chat[2].extra.tool_invocations = [];
+    assert.deepEqual(texts(read), ['3:legacy', '2:question', '1:tool', '0:answer']);
+    assert.deepEqual(texts(readWithoutTools), ['3:legacy', '1:question', '1:tool', '0:answer']);
+    chat[2].is_user = true;
+    assert.equal(read(2), '');
+    assert.equal(readWithoutTools(2), '');
+});
+
+test('retained continue and swipe readers update depth and the discarded index', () => {
+    for (const includeNativeHidden of [false, true]) {
+        for (const [generationType, initial, appended, hidden] of [
+            ['continue', ['0:question', '-1:answer'], ['2:question', '1:answer', '0:next', '-1:latest'],
+                ['1:question', '0:answer', '-1:next']],
+            ['swipe', ['0:question', ''], ['2:question', '1:answer', '0:next', ''],
+                ['1:question', '0:answer', '']],
+        ]) {
+            const chat = [{ is_user: true, mes: 'question' }, { is_user: false, mes: 'answer' }];
+            const read = createPromptTextReader(chat, (text, message, depth) => `${depth}:${text}`,
+                generationType, includeNativeHidden);
+            const texts = () => chat.map((_, index) => read(index));
+            assert.deepEqual(texts(), initial);
+            chat.push({ is_user: true, mes: 'next' }, { is_user: false, mes: 'latest' });
+            assert.deepEqual(texts(), appended);
+            chat[3].is_system = true;
+            assert.deepEqual(texts(), [...hidden, includeNativeHidden ? '0:latest' : '']);
+            chat[3].is_system = false;
+            assert.deepEqual(texts(), appended);
+        }
+    }
+});
+
+test('a retained reader always processes edited and replaced message bodies', () => {
+    const chat = [{ is_user: true, mes: 'question' }, { is_user: false, mes: 'answer' }];
+    const read = createPromptTextReader(chat, (text, message, depth) =>
+        `${depth}:${message.is_user ? 'user' : 'assistant'}:${text}`);
+    assert.equal(read(0), '1:user:question');
+    assert.equal(read(1), '0:assistant:answer');
+    chat[1].mes = 'edited<suwei_state>{"version":1}</suwei_state>';
+    assert.equal(read(1), '0:assistant:edited');
+    chat[0] = { is_user: false, mes: 'replacement<suwei_state>{"version":1}</suwei_state>' };
+    assert.equal(read(0), '1:assistant:replacement');
+    chat[1].is_user = true;
+    assert.equal(read(1), '0:user:edited<suwei_state>{"version":1}</suwei_state>');
+});
+
 const root = process.env.SILLYTAVERN_ROOT || fileURLToPath(new URL('../../../SillyTavern/', import.meta.url));
 let nativeSource;
 try { nativeSource = (await readFile(root + '/public/scripts/extensions/regex/engine.js', 'utf8')).replace(/\r\n/g, '\n'); }

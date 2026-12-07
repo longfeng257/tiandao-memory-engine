@@ -27,6 +27,25 @@ function vectorMatches(entry, fact, model = entry?.model) {
         && entry.embedding.every(Number.isFinite);
 }
 
+export function getFactVectorStats(settings, memory) {
+    const facts = new Map(getActiveFacts(memory).filter(fact => fact.visibility !== 'private')
+        .map(fact => [fact.id, fact]));
+    const model = factVectorModel(settings);
+    const indexed = new Set(), usable = new Set();
+    let stored = 0;
+    for (const entry of Array.isArray(memory?.factVectors) ? memory.factVectors : []) {
+        if (Number.isInteger(entry?.dim) && entry.dim > 0 && entry.dim <= 4096
+            && Array.isArray(entry.embedding) && entry.embedding.length === entry.dim
+            && entry.embedding.every(Number.isFinite)) stored++;
+        const fact = facts.get(entry?.factId);
+        if (!fact) continue;
+        indexed.add(fact.id);
+        if (vectorMatches(entry, fact, model)) usable.add(fact.id);
+    }
+    return { stored, usable: usable.size, pending: facts.size - indexed.size,
+        stale: indexed.size - usable.size, total: facts.size };
+}
+
 export function pruneFactVectors(memory) {
     if (!memory) return [];
     const active = new Map(getActiveFacts(memory).map(fact => [fact.id, fact]));

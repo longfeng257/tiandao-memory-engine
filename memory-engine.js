@@ -1,6 +1,7 @@
 import { normalizeLongTermFacts, normalizeFactVectors, getActiveFacts, applyFactChanges, validateFactChanges, revokeFactSource, reconcileFactSourcesAfterDeletion, buildFactExtractionInstruction, buildFactSource } from "./long-term-memory.js";
 export { getActiveFacts, applyFactChanges, validateFactChanges, factSignature, buildFactSource, editFact, deleteFact, mergeFactSources, revokeFactSource } from "./long-term-memory.js";
-import { createPromptTextReader, isStoryMessage } from "./host-prompt.js";
+import { cleanMessageText, createPromptTextReader, isStoryMessage } from "./host-prompt.js";
+export { cleanMessageText } from "./host-prompt.js";
 import { buildStateUpdateInstruction, parseStateUpdateJson, stripStateUpdateBlocks } from "./state-protocol.js";
 import { safeParseJSON, SUMMARY_FACTS_ONLY_RULE, sanitizeSummaryFlourish } from "./summary-sanitizer.js";
 export { safeParseJSON, SUMMARY_FACTS_ONLY_RULE, sanitizeSummaryFlourish } from "./summary-sanitizer.js";
@@ -45,6 +46,7 @@ export {
     rawVectorMemoryActive,
     getEmbeddingVectors,
     embedArchivedRawVectors,
+    getRawVectorStats,
     reconcileRawVectorsAfterDeletion,
 } from "./raw-vectors.js";
 
@@ -2192,44 +2194,6 @@ export function reconcileMemoryAfterMessageDeletion(
     if (memoryData.stateSync) memoryData.stateLedger = resolveLiveState(memoryData).ledger;
     if (!reconcileMergeError(memoryData)) changed = true;
     return changed || removedL0.length > 0;
-}
-
-/**
- * 提取与清理模型输出的正文
- */
-export function cleanMessageText(rawText, targetContentTagsStr = "", customStripTagsStr = "") {
-    if (!rawText) return "";
-    let text = stripStateUpdateBlocks(rawText);
-
-    const targetTags = String(targetContentTagsStr || "")
-        .split(/[,，\s]+/)
-        .map(t => t.trim().replace(/^<|>$/g, ""))
-        .filter(Boolean);
-
-    if (targetTags.length > 0) {
-        for (const tag of targetTags) {
-            const safeTag = tag.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-            const reg = new RegExp(`<${safeTag}(?:\\s[^>]*)?>([\\s\\S]*?)<\\/${safeTag}>`, "i");
-            const match = text.match(reg);
-            if (match && match[1] && match[1].trim()) {
-                return match[1].trim();
-            }
-        }
-    }
-
-    const customTags = String(customStripTagsStr || "")
-        .split(/[,，\s]+/)
-        .map(t => t.trim().replace(/^<|>$/g, ""))
-        .filter(Boolean);
-    const allTags = Array.from(new Set(customTags));
-
-    for (const tag of allTags) {
-        const safeTag = tag.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-        const reg = new RegExp(`<${safeTag}(?:\\s[^>]*)?>[\\s\\S]*?<\\/${safeTag}>`, "gi");
-        text = text.replace(reg, "");
-    }
-
-    return text.trim();
 }
 
 /**

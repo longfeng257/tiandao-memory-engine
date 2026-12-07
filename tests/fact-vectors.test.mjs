@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { applyFactChanges, editFact, deleteFact, getActiveFacts, normalizeFactVectors } from '../long-term-memory.js';
-import { embedLongTermFactVectors, retrieveLongTermFacts, pruneFactVectors } from '../fact-vectors.js';
+import { embedLongTermFactVectors, retrieveLongTermFacts, pruneFactVectors, getFactVectorStats } from '../fact-vectors.js';
 
 const source = (round = 1) => ({ kind: 'summary', roundRange: String(round), startMessageId: round * 2 - 2,
     endMessageId: round * 2 - 1, signature: 'source-' + round });
@@ -12,6 +12,16 @@ function fixture(name = 'test') {
     applyFactChanges(memory, [{ op: 'add', text: '阿岚怕水，因为童年在旧渡口落水。', subjects: ['阿岚'], storyTime: '童年' }], source());
     return { settings, memory };
 }
+function assertStats(settings, memory, expected) {
+    const before = structuredClone(memory), vectors = memory?.factVectors, facts = memory?.longTermFacts;
+    const stats = getFactVectorStats(settings, memory);
+    assert.deepEqual(stats, expected);
+    assert.equal(stats.usable + stats.pending + stats.stale, stats.total);
+    assert.deepEqual(memory, before, 'statistics must not mutate stored memory');
+    assert.equal(memory?.factVectors, vectors, 'statistics must not replace or prune the vector cache');
+    assert.equal(memory?.longTermFacts, facts, 'statistics must not replace fact history');
+}
+
 function mockVectors(t, callback = () => {}) {
     return t.mock.method(globalThis, 'fetch', async (_url, options) => {
         const body = JSON.parse(options.body);
@@ -20,6 +30,105 @@ function mockVectors(t, callback = () => {}) {
         return new Response(JSON.stringify({ data: input.map((_, index) => ({ index, embedding: [1, 0] })) }));
     });
 }
+
+test('fact vector stats report empty and unindexed public facts without fetching', t => {
+    const { settings, memory } = fixture('stats-empty');
+    const mock = t.mock.method(globalThis, 'fetch', () => assert.fail('statistics must not fetch'));
+    for (const empty of [undefined, null, {}]) {
+        assertStats(settings, empty, { stored: 0, usable: 0, pending: 0, stale: 0, total: 0 });
+    }
+    applyFactChanges(memory, [{ op: 'add', text: '银铃的真实身份必须保密。', visibility: 'private' }], source(2));
+    for (const cache of [undefined, null, {}, []]) {
+        memory.factVectors = cache;
+        assertStats(settings, memory, { stored: 0, usable: 0, pending: 1, stale: 0, total: 1 });
+    }
+    assert.equal(mock.mock.callCount(), 0);
+});
+
+for (const change of ['model', 'service']) {
+    test('fact vector stats retain stored embeddings but become stale after a ' + change + ' change', async t => {
+        const { settings, memory } = fixture('stats-' + change);
+        const mock = mockVectors(t);
+        assert.equal(await embedLongTermFactVectors(settings, memory), 1);
+        assert.match(memory.factVectors[0].model, /^fact-v1:[0-9a-f]{16}$/);
+        const current = { stored: 1, usable: 1, pending: 0, stale: 0, total: 1 };
+        assertStats(settings, memory, current);
+        settings.embeddingApiUrl = '  ' + settings.embeddingApiUrl + '/embeddings///  ';
+        assertStats(settings, memory, current);
+        for (const flag of ['longTermMemory', 'useEmbeddingApi', 'vectorRawMemory']) {
+            settings[flag] = false;
+            assertStats(settings, memory, current);
+        }
+        if (change === 'model') settings.embeddingModel = 'different-vector-model';
+        else settings.embeddingApiUrl = 'https://example.invalid/different-service';
+        assertStats(settings, memory, { stored: 1, usable: 0, pending: 0, stale: 1, total: 1 });
+        assert.equal(mock.mock.callCount(), 1, 'statistics must not request embeddings');
+    });
+}
+
+test('fact vector stats reflect edits, privacy and deletion without pruning old embeddings', async t => {
+    const { settings, memory } = fixture('stats-revisions');
+    const fact = getActiveFacts(memory)[0];
+    const mock = mockVectors(t);
+    assert.equal(await embedLongTermFactVectors(settings, memory), 1);
+    editFact(memory, fact.id, { text: '阿岚已经克服怕水，能独自游泳。' });
+    assertStats(settings, memory, { stored: 1, usable: 0, pending: 0, stale: 1, total: 1 });
+    editFact(memory, fact.id, { visibility: 'private' });
+    assertStats(settings, memory, { stored: 1, usable: 0, pending: 0, stale: 0, total: 0 });
+    editFact(memory, fact.id, { visibility: 'public' });
+    assertStats(settings, memory, { stored: 1, usable: 0, pending: 0, stale: 1, total: 1 });
+    deleteFact(memory, fact.id);
+    assertStats(settings, memory, { stored: 1, usable: 0, pending: 0, stale: 0, total: 0 });
+    assert.equal(mock.mock.callCount(), 1, 'statistics must not request embeddings');
+});
+
+test('fact vector stats count mixed public states and any matching duplicate without modifying frozen caches', async t => {
+    const { settings, memory } = fixture('stats-mixed');
+    applyFactChanges(memory, [
+        { op: 'add', text: '银铃来自旧渡口。' },
+        { op: 'add', text: '北岸守卫认识摆渡人。' },
+    ], source(2));
+    const mock = mockVectors(t);
+    assert.equal(await embedLongTermFactVectors(settings, memory, { maxFacts: 2 }), 2);
+    const [current, revised] = getActiveFacts(memory);
+    editFact(memory, revised.id, { text: '银铃来自北岸。' });
+    const entry = memory.factVectors.find(vector => vector.factId === current.id);
+    memory.factVectors.push(
+        { ...entry, revisionId: 'previous-revision' },
+        { ...entry, sig: 'previous-signature' },
+        { ...entry, model: 'legacy-unscoped-model' },
+        { ...entry, factId: 'no-longer-active', embedding: [0, 0] },
+    );
+    for (const vector of memory.factVectors) {
+        Object.freeze(vector.embedding);
+        Object.freeze(vector);
+    }
+    Object.freeze(memory.factVectors);
+    Object.freeze(memory);
+    assertStats(settings, memory, { stored: 6, usable: 1, pending: 1, stale: 1, total: 3 });
+    assert.equal(mock.mock.callCount(), 1, 'statistics must not request embeddings');
+});
+
+test('fact vector stats require matching scope, revision, signature and valid nonempty embeddings', async t => {
+    const { settings, memory } = fixture('stats-invalid');
+    const mock = mockVectors(t);
+    assert.equal(await embedLongTermFactVectors(settings, memory), 1);
+    const entry = memory.factVectors[0];
+    for (const patch of [{ revisionId: 'previous-revision' }, { sig: 'previous-signature' }, { model: settings.embeddingModel }]) {
+        memory.factVectors = [{ ...entry, ...patch }];
+        assertStats(settings, memory, { stored: 1, usable: 0, pending: 0, stale: 1, total: 1 });
+    }
+    for (const patch of [
+        { dim: 0, embedding: [] }, { dim: 3 }, { dim: 2.5 },
+        { dim: 4097, embedding: Array(4097).fill(0) },
+        { embedding: null }, { embedding: [1, NaN] }, { embedding: [1, Infinity] },
+        { embedding: [1, null] }, { embedding: [1, '0'] },
+    ]) {
+        memory.factVectors = [null, {}, { ...entry, ...patch }];
+        assertStats(settings, memory, { stored: 0, usable: 0, pending: 0, stale: 1, total: 1 });
+    }
+    assert.equal(mock.mock.callCount(), 1, 'statistics must not request embeddings');
+});
 
 test('facts embed independently of the raw recall switch and retain complete long text', async t => {
     const { settings, memory } = fixture('full-text');

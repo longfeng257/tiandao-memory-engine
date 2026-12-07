@@ -468,6 +468,32 @@ test("range resummarize passes precomputed round windows", () => {
     );
 });
 
+test('retrieval sources, shared embedding connection and index maintenance have distinct homes', () => {
+    const run = indexSource.slice(indexSource.indexOf('id="tiandao_settings_run"'), indexSource.indexOf('id="tiandao_settings_api"'));
+    const api = indexSource.slice(indexSource.indexOf('id="tiandao_settings_api"'), indexSource.indexOf('id="tiandao_settings_data"'));
+    const data = indexSource.slice(indexSource.indexOf('id="tiandao_settings_data"'), indexSource.indexOf('id="tiandao_settings_appearance"'));
+    assert.match(run, /id="tiandao_retrieval_source"[^>]*aria-describedby="tiandao_retrieval_status"/);
+    for (const value of ['off', 'summary', 'raw']) assert.ok(run.includes(`<option value="${value}">`));
+    assert.match(run, /id="tiandao_retrieval_topk"[^>]*max="20"[^>]*placeholder="3"/);
+    assert.match(run, /id="tiandao_long_term_settings"[\s\S]*?id="tiandao_long_term_memory"/);
+    assert.doesNotMatch(run, /id="tiandao_(?:enable_retrieval|vector_raw_memory|emb_url|emb_key|use_embedding)"/);
+    for (const id of ['tiandao_use_embedding', 'tiandao_emb_url', 'tiandao_emb_key', 'tiandao_emb_model', 'tiandao_test_embedding_btn']) {
+        assert.ok(api.includes(`id="${id}"`));
+        assert.equal(indexSource.split(`id="${id}"`).length - 1, 1);
+    }
+    assert.match(api, /总结 API 配置档案/);
+    assert.match(api, /<span>测试总结 API<\/span>/);
+    assert.match(api, /不含聊天内容，可能产生费用/);
+    for (const kind of ['raw', 'fact']) {
+        for (const key of ['usable', 'pending', 'stale', 'stored', 'fill']) assert.ok(data.includes(`id="tiandao_${kind}_vectors_${key}"`));
+    }
+    assert.match(data, /<dt>当前可用<\/dt>/);
+    assert.match(data, /<dt>需重建<\/dt>/);
+    assert.match(data, /每条使用前 1000 字符；最多保留 500 条向量/);
+    assert.match(data, /仅查看状态不调用 API/);
+    assert.match(styleSource, /\.tiandao-index-stats\s*\{[^}]*repeat\(3,\s*minmax\(0,\s*1fr\)\)/);
+});
+
 test("character cards and their inventory lists are collapsed disclosures", () => {
     assert.match(indexSource, /const expandedCharacterCards = new Set\(\)/);
     assert.match(indexSource, /const expandedInventoryCards = new Set\(\)/);
@@ -595,12 +621,13 @@ test("legacy settings backups strip nested API keys before restore", () => {
 });
 
 test("metadata saves have concrete fallbacks and failed destructive writes roll back", () => {
-    assert.match(indexSource, /async function saveChatMemory\(\)[\s\S]{0,500}ctx\.saveChat/);
+    assert.match(indexSource, /async function saveChatMemory\(\{ syncFactVectors = true \} = \{\}\)[\s\S]{0,500}queueChatMetadataSave/);
+    assert.match(indexSource, /async function persistChatMemory\(ctx, metadata, isCurrent, syncFactVectors = true\)[\s\S]{0,500}ctx\.saveChat/);
     assert.match(indexSource, /saveAndVerifyChatMetadata\(ctx, expectedFields, savers, globalThis\.fetch, isCurrent\)/);
     assert.doesNotMatch(indexSource, /savers\.push\(\(\) => ctx\.saveMetadataDebounced\(\)\)/);
     assert.match(indexSource, /const result = await saveAndVerifyChatMetadata/);
     assert.match(indexSource, /async function saveReplacementMemory\(checkpoint, memory\)[\s\S]{0,600}metadata\.tiandao_memory = previousMemory/);
-    assert.match(indexSource, /async function saveCheckpointedEdit\(checkpoint, apply, rollback\)[\s\S]{0,650}checkpoint\.rollback\(\)/);
+    assert.match(indexSource, /async function saveCheckpointedEdit\(checkpoint, apply, rollback\)[\s\S]{0,1100}checkpoint\.rollback\(\)/);
     assert.match(indexSource, /await saveReplacementMemory\(checkpoint, createEmptyMemoryData\(\)\)/);
     assert.match(indexSource, /await saveReplacementMemory\(checkpoint, imported\.memory\)/);
 });

@@ -9,6 +9,7 @@ import * as hostPersistence from "../host-persistence.js";
 import * as history from "../history-builder.js";
 import * as visibility from "../native-visibility.js";
 import * as bridge from "../prompt-bridge.js";
+import * as hostPrompt from "../host-prompt.js";
 import { createSummaryTaskGate } from "../task-gate.js";
 
 const RECOVERY_KEY = "suwei_memory_recovery_v1";
@@ -59,7 +60,7 @@ function makeHarness({ readsThrow = false, readbackUnavailable = false } = {}) {
         load(result) { this.result = result; return this.onload(); }
     }
     const scope = vm.createContext({
-        ...engine, ...recovery, ...backup, ...hostPersistence, ...history, ...visibility, ...bridge, createSummaryTaskGate, Blob, AbortController,
+        ...engine, ...recovery, ...backup, ...hostPersistence, ...history, ...visibility, ...bridge, ...hostPrompt, createSummaryTaskGate, Blob, AbortController,
         createRecoveryPoint: (...args) => { recoveryCreates++; return recovery.createRecoveryPoint(...args); },
         window: {}, SillyTavern: { getContext: () => ctx },
         document: {
@@ -305,6 +306,9 @@ test("checkpoint rollback restores the old recovery list including evicted point
     ctx.chatMetadata[RECOVERY_KEY] = original;
     const checkpoint = h.api.checkpointBeforeChange("测试");
     assert.equal(checkpoint.metadata, ctx.chatMetadata);
+    assert.equal(checkpoint.created, false);
+    assert.equal(ctx.chatMetadata[RECOVERY_KEY], original, 'preparing a checkpoint must not evict a saved point');
+    assert.equal(checkpoint.stage(), true);
     assert.equal(checkpoint.created, true);
     assert.notEqual(checkpoint.metadata[RECOVERY_KEY][0], original[0]);
     checkpoint.rollback();

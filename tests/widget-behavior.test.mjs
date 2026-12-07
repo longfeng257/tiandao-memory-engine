@@ -164,7 +164,7 @@ test("failed import persistence restores the original memory object", async () =
 
 test("restore failure keeps current memory and a successful restore makes a redo point", async () => {
     const h = harness();
-    assert.ok(h.api.checkpointBeforeChange("edit"));
+    assert.equal(h.api.checkpointBeforeChange("edit").stage(), true);
     const point = h.current().chatMetadata.suwei_memory_recovery_v1[0];
     h.nodes.get("tiandao_recovery_select").value = point.id;
     h.current().chatMetadata.tiandao_memory.stateLedger.time = "夜晚";
@@ -198,9 +198,11 @@ test("failed todo persistence rolls back the normalized ledger and releases the 
     const h = harness();
     const memory = h.current().chatMetadata.tiandao_memory;
     memory.stateLedger.todosAndPromises = [{ id: "promise", text: "归还铜钥匙", completed: false }];
-    let rejectSave;
-    h.current().saveMetadata = () => new Promise((resolve, reject) => { rejectSave = reject; });
+    let rejectSave, startSave;
+    const started = new Promise(resolve => { startSave = resolve; });
+    h.current().saveMetadata = () => new Promise((resolve, reject) => { rejectSave = reject; startSave(); });
     const pending = h.api.updateTodoCompletion("promise", true);
+    await started;
     assert.equal(h.api.memoryOperationBusy(), true);
     assert.equal(h.api.checkpointBeforeChange("blocked"), false);
     engine.normalizeMemoryData(memory);
@@ -217,9 +219,11 @@ test("failed inventory persistence restores normalized items and permits a retry
     const h = harness();
     const memory = h.current().chatMetadata.tiandao_memory;
     memory.stateLedger.characters.旅人.inventory = ["铜钥匙"];
-    let rejectSave;
-    h.current().saveMetadata = () => new Promise((resolve, reject) => { rejectSave = reject; });
+    let rejectSave, startSave;
+    const started = new Promise(resolve => { startSave = resolve; });
+    h.current().saveMetadata = () => new Promise((resolve, reject) => { rejectSave = reject; startSave(); });
     const pending = h.api.deleteLedgerItem("旅人", "inventory", 0);
+    await started;
     assert.equal(h.api.memoryOperationBusy(), true);
     engine.normalizeMemoryData(memory);
     h.current().saveMetadata = async () => {};
@@ -235,9 +239,11 @@ test("a failed save after switching chats cannot save or report errors into the 
     const h = harness();
     const original = h.current();
     original.chatMetadata.tiandao_memory.stateLedger.todosAndPromises = [{ id: "promise", text: "归还铜钥匙", completed: false }];
-    let rejectSave;
-    original.saveMetadata = () => new Promise((resolve, reject) => { rejectSave = reject; });
+    let rejectSave, startSave;
+    const started = new Promise(resolve => { startSave = resolve; });
+    original.saveMetadata = () => new Promise((resolve, reject) => { rejectSave = reject; startSave(); });
     const pending = h.api.updateTodoCompletion("promise", true);
+    await started;
     const next = makeContext("b");
     let nextSaves = 0;
     next.saveMetadata = async () => { nextSaves++; };
@@ -253,9 +259,11 @@ test("a failed save after switching chats cannot save or report errors into the 
 test("failed clear restores the original memory and releases the mutation lock", async () => {
     const h = harness();
     const original = h.current().chatMetadata.tiandao_memory;
-    let rejectSave;
-    h.current().saveMetadata = () => new Promise((resolve, reject) => { rejectSave = reject; });
+    let rejectSave, startSave;
+    const started = new Promise(resolve => { startSave = resolve; });
+    h.current().saveMetadata = () => new Promise((resolve, reject) => { rejectSave = reject; startSave(); });
     const pending = h.api.clearCurrentChatMemory();
+    await started;
     assert.equal(h.api.memoryOperationBusy(), true);
     assert.notEqual(h.current().chatMetadata.tiandao_memory, original);
     rejectSave(Error("disk full"));
@@ -272,9 +280,11 @@ test("a failed clear after switching chats preserves the original without touchi
     const h = harness();
     const original = h.current();
     const originalMemory = original.chatMetadata.tiandao_memory;
-    let rejectSave;
-    original.saveMetadata = () => new Promise((resolve, reject) => { rejectSave = reject; });
+    let rejectSave, startSave;
+    const started = new Promise(resolve => { startSave = resolve; });
+    original.saveMetadata = () => new Promise((resolve, reject) => { rejectSave = reject; startSave(); });
     const pending = h.api.clearCurrentChatMemory();
+    await started;
     const next = makeContext("b");
     h.switchTo(next);
     rejectSave(Error("disk full"));
@@ -291,9 +301,11 @@ test("saving an edited L0 holds the mutation lock and rolls back on persistence 
     const entry = {id: "entry", level: 0, roundRange: "1", startMessageId: 0, endMessageId: 1, text: "原剧情"};
     memory.archivePool = [entry]; memory.levels[0] = [entry];
     h.nodes.set("tiandao_story_page_timeline", {querySelector: () => ({value: "新剧情"})});
-    let rejectSave;
-    h.current().saveMetadata = () => new Promise((resolve, reject) => { rejectSave = reject; });
+    let rejectSave, startSave;
+    const started = new Promise(resolve => { startSave = resolve; });
+    h.current().saveMetadata = () => new Promise((resolve, reject) => { rejectSave = reject; startSave(); });
     const pending = h.api.saveStoryEntry(0, 0);
+    await started;
     assert.equal(h.api.memoryOperationBusy(), true);
     h.current().saveMetadata = async () => {};
     rejectSave(Error("disk full"));
@@ -343,7 +355,8 @@ for (const operation of ['L0 edit', 'clear']) {
                     assert.equal(current.chatMetadata, metadata);
                     if (event === 'MESSAGE_DELETED') current.chat.splice(1, 1);
                     else current.chat[1].mes = '原文已经改写，旧剧情与旧事实均已失效';
-                    await h.emit(event, 1);
+                    const rollback = h.emit(event, 1);
+                    await new Promise(setImmediate);
                     assert.equal(staged.archivePool.length, 0);
                     assert.equal(longTermMemory.getActiveFacts(staged).length, 0);
                     assert.equal(staged.lastProcessedMessageId, -1);
@@ -351,10 +364,11 @@ for (const operation of ['L0 edit', 'clear']) {
                     if (operation === 'clear') {
                         assert.equal(engine.buildMemoryUpdateBaseline(staged), applied,
                             'an empty replacement must be invalidated by the source change even when memory stays unchanged');
-                    } else assert.equal(laterSaves, 1, 'the newer native rollback must save before the older operation fails');
+                    } else assert.equal(laterSaves, 0, 'the newer native rollback must wait for the older native save');
                     const afterEvent = JSON.stringify(staged);
                     rejectSave(Error('older replacement save failed'));
-                    await work;
+                    await Promise.all([work, rollback]);
+                    if (operation === 'L0 edit') assert.equal(laterSaves, 1, 'the rolled-back state is saved after the older operation releases the queue');
                     assert.equal(metadata.tiandao_memory, staged, 'the previous memory object must not be reattached');
                     assert.equal(JSON.stringify(metadata.tiandao_memory), afterEvent);
                     assert.equal(h.api.getPendingSummarySave(), null);
@@ -1221,6 +1235,19 @@ test('automatic L0 summary sends only regex-filtered source dialogue', async t =
     assert.doesNotMatch(sourcePrompt, /不要总结的选项|<options>/);
 });
 
+async function seedRetrievalVectors(h, t) {
+    const ctx = h.current(), settings = ctx.extensionSettings['tiandao-memory-engine'];
+    const mock = t.mock.method(globalThis, 'fetch', async (_url, options) => {
+        const input = JSON.parse(options.body).input;
+        return new Response(JSON.stringify({ data: input.map((_, index) => ({ index, embedding: [1, 0] })) }),
+            { headers: { 'Content-Type': 'application/json' } });
+    });
+    try {
+        const readText = hostPrompt.createPromptTextReader(ctx.chat, await hostPrompt.loadHostPromptProcessor(ctx));
+        await engine.embedArchivedRawVectors(settings, ctx.chatMetadata.tiandao_memory, ctx.chat, { maxMessages: 2, readText });
+    } finally { mock.mock.restore(); }
+}
+
 test('embedding retrieval query also obeys outgoing regex exclusions', async t => {
     const h = harness(), ctx = h.current(), bodies = [];
     Object.assign(ctx.extensionSettings['tiandao-memory-engine'], {
@@ -1238,6 +1265,7 @@ test('embedding retrieval query also obeys outgoing regex exclusions', async t =
     memory.lastProcessedMessageId = 15; memory.lastProcessedRound = 8;
     ctx.chat.push({ is_user: true, mes: '铜钥匙呢？<options>不可发送的秘密选项</options>' });
     ctx.getRegexedString = text => text.replace(/<options>.*?<\/options>/g, '');
+    await seedRetrievalVectors(h, t);
     t.mock.method(globalThis, 'fetch', async (_url, options) => {
         bodies.push(JSON.parse(options.body));
         return new Response(JSON.stringify({ data: [{ embedding: [1, 0] }] }), { headers: { 'Content-Type': 'application/json' } });
@@ -1286,6 +1314,7 @@ function retrievalReviewFixture() {
 
 test('actual retrieval uses the host-preprocessed user text without rereading the raw source', async t => {
     const h = retrievalReviewFixture(), ctx = h.current(), bodies = [];
+    await seedRetrievalVectors(h, t);
     ctx.chat.push({ is_user: true, mes: '铜钥匙在哪？原始内容不可发送' });
     const core = ctx.chat.map((message, index) => ({ ...message, index }));
     core.at(-1).mes = '只允许查询铜钥匙';
@@ -1982,7 +2011,7 @@ function hierarchyTransactionFixture(h, count = 10) {
     fixture.memory.levels[1] = [{ id: 'old-l1', level: 1, roundRange: '1-2', text: '原高层事实。' }];
     engine.normalizeMemoryData(fixture.memory);
     h.nodes.set('tiandao_story_page_timeline', { querySelector: () => ({ value: '编辑后的高层事实。' }) });
-    for (let index = 0; index < 3; index++) assert.ok(h.api.checkpointBeforeChange('原恢复点' + index));
+    for (let index = 0; index < 3; index++) assert.equal(h.api.checkpointBeforeChange('原恢复点' + index).stage(), true);
     return fixture;
 }
 
@@ -2134,7 +2163,7 @@ test('a middle-gap repair keeps later archives and the newer independent state',
 test('a failed range save restores evicted recovery points and retries only persistence', async t => {
     const h = harness(), calls = mockSummary(t, h);
     const { ctx, memory, missing } = storyGapFixture(h);
-    for (let index = 0; index < 3; index++) assert.ok(h.api.checkpointBeforeChange('原恢复点' + index));
+    for (let index = 0; index < 3; index++) assert.equal(h.api.checkpointBeforeChange('原恢复点' + index).stage(), true);
     const points = JSON.stringify(ctx.chatMetadata.suwei_memory_recovery_v1);
     const archive = JSON.stringify(memory.archivePool), state = JSON.stringify(memory.stateSync);
     let saves = 0;

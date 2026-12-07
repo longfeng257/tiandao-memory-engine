@@ -223,21 +223,27 @@ test('background embedding waits for confirmation and discards a late edit resul
     assert.equal(h.embeddings.length, 1);
 });
 
-test('a delayed background save readback cannot restore a fact after a newer private edit is confirmed', async () => {
+test('a delayed background save readback cannot restore a fact after a queued private edit is confirmed', { timeout: 3000 }, async t => {
     const h = harness(), fact = h.seed('铜钥匙私密来历'), memory = h.api.getChatMemory(), ctx = h.current();
     h.settings.useEmbeddingApi = true;
-    let persisted, reads = 0;
-    const started = deferred(), release = deferred();
+    let persisted, reads = 0, saveCalls = 0;
+    const started = deferred(), release = deferred(), editStarted = deferred();
+    t.after(() => release.resolve());
     ctx.getRequestHeaders = () => ({ 'X-CSRF-Token': 'fixture' });
-    ctx.saveMetadata = async () => { persisted = copy(ctx.chatMetadata); };
+    ctx.saveMetadata = async () => {
+        persisted = copy(ctx.chatMetadata);
+        if (++saveCalls === 2) editStarted.resolve();
+    };
     h.scope.saveAndVerifyChatMetadata = persistence.saveAndVerifyChatMetadata;
-    h.scope.fetch = async () => {
+    h.scope.fetch = async url => {
+        assert.equal(url, '/api/chats/get');
         const snapshot = copy(persisted), first = ++reads === 1;
         return { ok: true, json: async () => {
             if (first) { started.resolve(); await release.promise; }
             return [{ chat_metadata: snapshot }];
         } };
     };
+    const external = t.mock.method(globalThis, 'fetch', async () => assert.fail('a private fact edit must not call a model'));
     h.scope.embedLongTermFactVectors = async (_settings, draft) => {
         const active = facts.getActiveFacts(draft).filter(item => item.visibility === 'public');
         if (!active.length || draft.factVectors.length) return 0;
@@ -247,11 +253,27 @@ test('a delayed background save readback cannot restore a fact after a newer pri
     };
     const background = h.api.runFactVectorSync(ctx, memory);
     await started.promise;
-    assert.equal(await h.api.changeLongTermFact(fact.id, fact.revisionId, { visibility: 'private' }), true);
+    const edit = h.api.changeLongTermFact(fact.id, fact.revisionId, { visibility: 'private' });
+    await tick();
+    assert.equal(saveCalls, 1, 'the private edit must wait for the older vector save readback');
+    assert.equal(reads, 1);
+    assert.equal(facts.getActiveFacts(memory)[0].visibility, 'public', 'a queued edit must not apply before acquiring the save queue');
+    assert.equal(facts.getActiveFacts(persisted.tiandao_memory)[0].visibility, 'public');
+    assert.equal(persisted.tiandao_memory.factVectors.length, 1);
+    release.resolve();
+    await editStarted.promise;
+    await background;
+    assert.equal(await edit, true);
+    assert.equal(saveCalls, 2);
+    assert.equal(reads, 2);
     assert.equal(facts.getActiveFacts(persisted.tiandao_memory)[0].visibility, 'private');
-    release.resolve(); await background; await tick();
+    assert.equal(persisted.tiandao_memory.factVectors.length, 0);
+    assert.equal(ctx.chatMetadata.tiandao_memory, memory);
+    assert.equal(facts.getActiveFacts(memory)[0].visibility, 'private');
+    assert.equal(memory.factVectors.length, 0);
     assert.equal(facts.getActiveFacts(h.api.getPlanningMemory(ctx, memory))[0].visibility, 'private');
     assert.doesNotMatch((await h.api.refreshPromptInjection()).text, /铜钥匙私密来历/);
+    assert.equal(external.mock.callCount(), 0);
 });
 
 for (const event of ['MESSAGE_EDITED', 'MESSAGE_SWIPED']) {
@@ -295,15 +317,20 @@ for (const operation of ['fact edit', 'fact delete', 'history extraction']) {
             h.api.registerMemoryEvents(ctx);
             await handlers.get('USER_MESSAGE_RENDERED')();
             ctx.getRequestHeaders = () => ({ 'X-CSRF-Token': 'fixture' });
-            let persisted = copy(ctx.chatMetadata), saveCalls = 0;
-            const started = deferred(), release = deferred();
-            t.after(() => release.resolve());
+            let persisted = copy(ctx.chatMetadata), saveCalls = 0, olderFailed = false;
+            const started = deferred(), release = deferred(), rollbackStarted = deferred(), releaseRollback = deferred();
+            t.after(() => { release.resolve(); releaseRollback.resolve(); });
             ctx.saveMetadata = async () => {
+                const snapshot = copy(ctx.chatMetadata);
                 if (++saveCalls === 1) {
                     started.resolve(); await release.promise;
+                    olderFailed = true;
                     throw Error('older fact save failed');
                 }
-                persisted = copy(ctx.chatMetadata);
+                assert.equal(olderFailed, true, 'the native rollback save must start after the older failure');
+                rollbackStarted.resolve();
+                await releaseRollback.promise;
+                persisted = snapshot;
             };
             h.scope.saveAndVerifyChatMetadata = persistence.saveAndVerifyChatMetadata;
             h.scope.fetch = async url => {
@@ -317,28 +344,128 @@ for (const operation of ['fact edit', 'fact delete', 'history extraction']) {
             assert.equal(h.api.memoryOperationBusy(), true);
             if (event === 'MESSAGE_DELETED') ctx.chat.splice(1, 1);
             else ctx.chat[1].mes = '源回复已改写，旧剧情和事实均已失效';
-            await handlers.get(event)(1);
-            assert.equal(saveCalls, 2, 'the native rollback must finish saving before the older failure');
+            const rollback = handlers.get(event)(1);
+            await tick();
+            assert.equal(saveCalls, 1, 'the native rollback save must wait for the older queued save');
+            assert.equal(olderFailed, false);
             assert.equal(memory.archivePool.length, 0);
             assert.equal(facts.getActiveFacts(memory).length, 0);
             assert.equal(memory.longTermFacts.scannedSources.length, 0);
             assert.equal(memory.lastProcessedMessageId, -1);
             assert.equal(engine.getStateLedgerCursor(memory).endMessageId, -1);
-            assert.equal(persisted.tiandao_memory.archivePool.length, 0);
-            assert.equal(facts.getActiveFacts(persisted.tiandao_memory).length, 0);
             const afterEvent = JSON.stringify(memory);
-            release.resolve(); await work;
+            release.resolve();
+            await Promise.all([work, rollbackStarted.promise]);
             assert.equal(ctx.chatMetadata.tiandao_memory, memory);
             assert.equal(JSON.stringify(memory), afterEvent, 'a failed earlier save must preserve the newer rollback');
             assert.equal(h.api.pendingSaveCount(), 0, 'stale fact extraction must not retain a retry draft');
             assert.equal(h.api.getPendingSummarySave(), null);
             assert.equal(h.api.memoryOperationBusy(), false);
+            releaseRollback.resolve();
+            await rollback;
+            assert.equal(saveCalls, 2, 'the queued native rollback must persist after the older failure');
+            assert.equal(JSON.stringify(memory), afterEvent, 'confirming the queued rollback must not restore invalidated data');
+            assert.equal(persisted.tiandao_memory.archivePool.length, 0);
+            assert.equal(facts.getActiveFacts(persisted.tiandao_memory).length, 0);
+            assert.equal(persisted.tiandao_memory.longTermFacts.scannedSources.length, 0);
+            assert.equal(persisted.tiandao_memory.lastProcessedMessageId, -1);
+            assert.equal(engine.getStateLedgerCursor(persisted.tiandao_memory).endMessageId, -1);
+            assert.equal(facts.getActiveFacts(h.api.getPlanningMemory(ctx, memory)).length, 0);
+            assert.doesNotMatch((await h.api.refreshPromptInjection()).text, /应随原文撤销|尚未保存的事实改写|第1轮铜钥匙事实/);
             assert.equal(await h.api.retryPendingSummarySave(), true);
             assert.equal(saveCalls, 2);
             assert.equal(h.extractions.length, operation === 'history extraction' ? 1 : 0);
             assert.equal(external.mock.callCount(), 0);
         });
     }
+}
+
+for (const operation of ['fact edit', 'fact delete']) {
+    for (const event of ['MESSAGE_EDITED', 'MESSAGE_SWIPED', 'MESSAGE_DELETED']) {
+        test(`${operation} queued behind a readback cannot restore a newer ${event} rollback`, { timeout: 3000 }, async t => {
+            const h = harness(1), fact = h.seed('应随原文撤销的已保存事实'), ctx = h.current(), memory = h.api.getChatMemory();
+            h.settings.autoSummarizePerTurn = false;
+            const entry = { id: 'saved-l0', level: 0, roundRange: '1', startMessageId: 0,
+                endMessageId: 1, text: '应随原文撤销的已保存剧情' };
+            memory.archivePool = [entry]; memory.levels[0] = [entry];
+            memory.lastProcessedMessageId = 1; memory.lastProcessedRound = 1;
+            engine.normalizeMemoryData(memory); h.api.confirm();
+            const recoveryKey = 'suwei_memory_recovery_v1';
+            const originalPoints = [1, 2, 3].map(index => recovery.createRecoveryPoint(memory, ctx.chat, 'existing-' + index, index));
+            ctx.chatMetadata[recoveryKey] = originalPoints;
+            const handlers = new Map();
+            ctx.eventTypes = { [event]: event, USER_MESSAGE_RENDERED: 'USER_MESSAGE_RENDERED' };
+            ctx.eventSource = { on: (type, handler) => handlers.set(type, handler) };
+            h.api.registerMemoryEvents(ctx);
+            await handlers.get('USER_MESSAGE_RENDERED')();
+            ctx.getRequestHeaders = () => ({ 'X-CSRF-Token': 'fixture' });
+            const started = deferred(), release = deferred();
+            t.after(() => release.resolve());
+            let persisted, reads = 0, saveCalls = 0;
+            ctx.saveMetadata = async () => { saveCalls++; persisted = copy(ctx.chatMetadata); };
+            h.scope.saveAndVerifyChatMetadata = persistence.saveAndVerifyChatMetadata;
+            h.scope.fetch = async url => {
+                assert.equal(url, '/api/chats/get');
+                const snapshot = copy(persisted), first = ++reads === 1;
+                return { ok: true, json: async () => {
+                    if (first) { started.resolve(); await release.promise; }
+                    return [{ chat_metadata: snapshot }];
+                } };
+            };
+            const blocker = h.api.saveChatMemory({ syncFactVectors: false });
+            await started.promise;
+            const edit = h.api.changeLongTermFact(fact.id, fact.revisionId,
+                operation === 'fact edit' ? { text: '排队中已失效的事实改写' } : null);
+            assert.equal(h.api.memoryOperationBusy(), true);
+            if (event === 'MESSAGE_DELETED') ctx.chat.splice(1, 1);
+            else ctx.chat[1].mes = '源回复已改写，旧剧情和事实均已失效';
+            const rollback = handlers.get(event)(1);
+            await tick();
+            assert.equal(saveCalls, 1);
+            assert.equal(memory.archivePool.length, 0);
+            assert.equal(facts.getActiveFacts(memory).length, 0);
+            const afterEvent = JSON.stringify(memory);
+            release.resolve();
+            await Promise.all([blocker, rollback]);
+            assert.equal(await edit, false, 'an edit based on revoked source text must be cancelled');
+            assert.equal(saveCalls, 2, 'only the earlier save and the native rollback may write');
+            assert.equal(JSON.stringify(memory), afterEvent, 'rejecting a stale edit must not roll back the newer memory');
+            assert.equal(persisted.tiandao_memory.archivePool.length, 0);
+            assert.equal(facts.getActiveFacts(persisted.tiandao_memory).length, 0);
+            assert.equal(persisted.tiandao_memory.lastProcessedMessageId, -1);
+            assert.deepEqual(copy(ctx.chatMetadata[recoveryKey]), copy(originalPoints));
+            assert.deepEqual(persisted[recoveryKey], copy(originalPoints));
+            assert.equal(facts.getActiveFacts(h.api.getPlanningMemory(ctx, memory)).length, 0);
+            assert.doesNotMatch((await h.api.refreshPromptInjection()).text, /应随原文撤销|排队中已失效/);
+            assert.match(h.status.join('\n'), /聊天内容或记忆已变化/);
+        });
+    }
+}
+
+for (const change of ['source text', 'memory baseline']) {
+    test(`a queued fact edit checks an independently changed ${change} before applying`, { timeout: 3000 }, async t => {
+        const h = harness(1), fact = h.seed(), ctx = h.current(), memory = h.api.getChatMemory();
+        const started = deferred(), release = deferred();
+        t.after(() => release.resolve());
+        let saveCalls = 0;
+        h.scope.saveAndVerifyChatMetadata = async () => {
+            saveCalls++; started.resolve(); await release.promise;
+            return { status: 'confirmed' };
+        };
+        const blocker = h.api.saveChatMemory({ syncFactVectors: false });
+        await started.promise;
+        const edit = h.api.changeLongTermFact(fact.id, fact.revisionId, { text: '过期基线上的事实改写' });
+        if (change === 'source text') ctx.chat[1].mes = '原文已变化，原生事件尚未处理';
+        else memory.stateLedger.time = '新的记忆基线';
+        const afterChange = JSON.stringify(memory);
+        release.resolve();
+        await blocker;
+        assert.equal(await edit, false);
+        assert.equal(saveCalls, 1);
+        assert.equal(JSON.stringify(memory), afterChange);
+        assert.equal(ctx.chatMetadata.suwei_memory_recovery_v1, undefined);
+        assert.match(h.status.join('\n'), /聊天内容或记忆已变化/);
+    });
 }
 
 test('background sync fills more than 24 facts after confirmed saves without raw vector mode', async () => {
