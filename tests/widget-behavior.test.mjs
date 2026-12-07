@@ -303,6 +303,71 @@ test("saving an edited L0 holds the mutation lock and rolls back on persistence 
     assert.equal(h.api.memoryOperationBusy(), false);
 });
 
+for (const operation of ['L0 edit', 'clear']) {
+    for (const event of ['MESSAGE_EDITED', 'MESSAGE_SWIPED', 'MESSAGE_DELETED']) {
+        for (const replaceChat of [false, true]) {
+            test(`${operation} keeps ${event} rollback after an older replacement save failure${replaceChat ? ' with a replaced chat array' : ''}`,
+                { timeout: 3000 }, async t => {
+                    const h = harness({ events: true }), ctx = h.current(), metadata = ctx.chatMetadata;
+                    const memory = metadata.tiandao_memory, ledger = structuredClone(memory.stateLedger);
+                    const entry = { id: 'saved-l0', level: 0, roundRange: '1', startMessageId: 0,
+                        endMessageId: 1, text: '应随原文撤销的旧剧情', postStateSnapshot: ledger };
+                    memory.archivePool = [entry]; memory.levels[0] = [entry];
+                    memory.lastProcessedMessageId = 1; memory.lastProcessedRound = 1;
+                    memory.stateSync = { version: 1,
+                        base: { endMessageId: -1, round: 0, ledger: engine.createEmptyMemoryData().stateLedger },
+                        entries: [{ endMessageId: 1, round: 1, postStateSnapshot: ledger }], lastError: null };
+                    longTermMemory.applyFactChanges(memory, [{ op: 'add', text: '应随原文撤销的旧事实' }],
+                        { kind: 'history', roundRange: '1', startMessageId: 0, endMessageId: 1, signature: 'saved-source' });
+                    engine.normalizeMemoryData(memory);
+                    Object.assign(ctx.extensionSettings['tiandao-memory-engine'], {
+                        autoSummarizePerTurn: false, longTermMemory: true, useEmbeddingApi: false, vectorRawMemory: false,
+                    });
+                    h.nodes.set('tiandao_story_page_timeline', { querySelector: () => ({ value: '尚未保存的手动摘要' }) });
+                    await h.emit('USER_MESSAGE_RENDERED');
+                    h.persist();
+                    const external = t.mock.method(globalThis, 'fetch', async () => assert.fail('native rollback must not call a model'));
+                    let start, rejectSave, laterSaves = 0;
+                    const started = new Promise(resolve => { start = resolve; });
+                    ctx.saveMetadata = () => new Promise((_resolve, reject) => { rejectSave = reject; start(); });
+                    t.after(() => rejectSave?.(Error('fixture cleanup')));
+                    const work = operation === 'clear' ? h.api.clearCurrentChatMemory() : h.api.saveStoryEntry(0, 0);
+                    await started;
+                    const staged = metadata.tiandao_memory, applied = engine.buildMemoryUpdateBaseline(staged);
+                    assert.notEqual(staged, memory);
+                    assert.equal(h.api.memoryOperationBusy(), true);
+                    const saveLater = async () => { laterSaves++; };
+                    if (replaceChat) h.switchTo({ ...ctx, chat: structuredClone(ctx.chat), chatMetadata: metadata, saveMetadata: saveLater });
+                    else ctx.saveMetadata = saveLater;
+                    const current = h.current();
+                    assert.equal(current.chatMetadata, metadata);
+                    if (event === 'MESSAGE_DELETED') current.chat.splice(1, 1);
+                    else current.chat[1].mes = '原文已经改写，旧剧情与旧事实均已失效';
+                    await h.emit(event, 1);
+                    assert.equal(staged.archivePool.length, 0);
+                    assert.equal(longTermMemory.getActiveFacts(staged).length, 0);
+                    assert.equal(staged.lastProcessedMessageId, -1);
+                    assert.equal(engine.getStateLedgerCursor(staged).endMessageId, -1);
+                    if (operation === 'clear') {
+                        assert.equal(engine.buildMemoryUpdateBaseline(staged), applied,
+                            'an empty replacement must be invalidated by the source change even when memory stays unchanged');
+                    } else assert.equal(laterSaves, 1, 'the newer native rollback must save before the older operation fails');
+                    const afterEvent = JSON.stringify(staged);
+                    rejectSave(Error('older replacement save failed'));
+                    await work;
+                    assert.equal(metadata.tiandao_memory, staged, 'the previous memory object must not be reattached');
+                    assert.equal(JSON.stringify(metadata.tiandao_memory), afterEvent);
+                    assert.equal(h.api.getPendingSummarySave(), null);
+                    assert.equal(h.api.memoryOperationBusy(), false);
+                    const savesBeforeRetry = laterSaves;
+                    assert.equal(await h.api.retryPendingSummarySave(), true);
+                    assert.equal(laterSaves, savesBeforeRetry);
+                    assert.equal(external.mock.callCount(), 0);
+                });
+        }
+    }
+}
+
 for (const roundCount of [1, 2]) {
     test(`a newly archived ${roundCount}-round L0 appears on the default story timeline inside the raw window`, async t => {
         const h = harness({ renderTimeline: true });

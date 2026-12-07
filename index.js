@@ -389,14 +389,30 @@ async function saveReplacementMemory(checkpoint, memory) {
     });
 }
 
+function captureMemoryRollbackGuard(metadata) {
+    const ctx = getSTContext();
+    const memory = metadata.tiandao_memory;
+    const baseline = buildMemoryUpdateBaseline(memory);
+    const signature = recoveryChatSignature(ctx.chat || []);
+    return () => {
+        const current = getSTContext();
+        const chat = (current.chatMetadata || window.chat_metadata) === metadata ? current.chat : ctx.chat;
+        return metadata.tiandao_memory === memory && buildMemoryUpdateBaseline(memory) === baseline
+            && recoveryChatSignature(chat || []) === signature;
+    };
+}
+
 async function saveCheckpointedEdit(checkpoint, apply, rollback) {
     recoveryBusy = true;
+    let canRollback = () => true;
     try {
         apply();
+        // A later native edit must survive an older save failure, even after an empty replacement.
+        canRollback = captureMemoryRollbackGuard(checkpoint.metadata);
         await saveChatMemory();
     } catch (error) {
         try {
-            rollback();
+            if (canRollback()) rollback();
         } finally {
             checkpoint.rollback();
         }
@@ -4651,8 +4667,14 @@ async function extractHistoryFacts() {
             if (!checkpoint) break;
             pruneFactVectors(draft);
             overwriteMemoryData(memory, draft);
+            const canRollback = captureMemoryRollbackGuard(metadata);
             try { await saveChatMemory(); }
             catch (error) {
+                if (!canRollback()) {
+                    checkpoint.rollback();
+                    if (isActive()) updateStatusBar('原文或记忆已变化，已丢弃过期的事实提取结果', true);
+                    return;
+                }
                 const recoveryDraft = captureRecoveryMetadata(metadata);
                 overwriteMemoryData(memory, before);
                 checkpoint.rollback();

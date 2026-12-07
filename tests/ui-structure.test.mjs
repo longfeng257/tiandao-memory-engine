@@ -600,7 +600,7 @@ test("metadata saves have concrete fallbacks and failed destructive writes roll 
     assert.doesNotMatch(indexSource, /savers\.push\(\(\) => ctx\.saveMetadataDebounced\(\)\)/);
     assert.match(indexSource, /const result = await saveAndVerifyChatMetadata/);
     assert.match(indexSource, /async function saveReplacementMemory\(checkpoint, memory\)[\s\S]{0,600}metadata\.tiandao_memory = previousMemory/);
-    assert.match(indexSource, /async function saveCheckpointedEdit\(checkpoint, apply, rollback\)[\s\S]{0,350}checkpoint\.rollback\(\)/);
+    assert.match(indexSource, /async function saveCheckpointedEdit\(checkpoint, apply, rollback\)[\s\S]{0,650}checkpoint\.rollback\(\)/);
     assert.match(indexSource, /await saveReplacementMemory\(checkpoint, createEmptyMemoryData\(\)\)/);
     assert.match(indexSource, /await saveReplacementMemory\(checkpoint, imported\.memory\)/);
 });

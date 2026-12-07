@@ -2,6 +2,7 @@ const LLM_REQUEST_TIMEOUT_MS = 600_000;
 const RESPONSE_BODY_TIMEOUT_MS = 600_000;
 const MAX_LLM_REQUEST_TIMEOUT_MS = 24 * 60 * 60 * 1000;
 const MAX_COMPLETION_RESPONSE_CHARS = 1_000_000;
+const MAX_RESPONSE_READ_CHARS = 16_000_000;
 
 export const TIMEOUT_COMPLETION_CODES = new Set(["REQUEST_TIMEOUT", "RESPONSE_TIMEOUT"]);
 export const NON_RETRYABLE_COMPLETION_CODES = new Set([
@@ -124,14 +125,17 @@ export async function readResponseText(
     response,
     timeoutMs = RESPONSE_BODY_TIMEOUT_MS,
     externalSignal = null,
+    { maxChars = MAX_COMPLETION_RESPONSE_CHARS } = {},
 ) {
     throwIfAborted(externalSignal);
+    const responseLimit = Number.isSafeInteger(maxChars) && maxChars > 0
+        ? Math.min(maxChars, MAX_RESPONSE_READ_CHARS) : MAX_COMPLETION_RESPONSE_CHARS;
     const canReadText = typeof response?.text === "function";
     const canReadStream = typeof response?.body?.getReader === "function";
     if (!response || (!canReadText && !canReadStream)) return "";
     const contentLength = Number(response.headers?.get?.("content-length"));
     if (Number.isFinite(contentLength)
-        && contentLength > MAX_COMPLETION_RESPONSE_CHARS * 4) {
+        && contentLength > responseLimit * 4) {
         throw createStreamError(
             "独立 API 响应内容过大，已中止；请检查渠道或改用非流式",
             "RESPONSE_TOO_LARGE",
@@ -201,7 +205,7 @@ export async function readResponseText(
                 if (chunk?.done) break;
                 if (chunk?.value?.length) {
                     text += decoder.decode(chunk.value, { stream: true });
-                    if (text.length > MAX_COMPLETION_RESPONSE_CHARS) {
+                    if (text.length > responseLimit) {
                         throw createStreamError(
                             "独立 API 响应内容过大，已中止；请检查渠道或改用非流式",
                             "RESPONSE_TOO_LARGE",
@@ -210,7 +214,7 @@ export async function readResponseText(
                 }
             }
             text += decoder.decode();
-            if (text.length > MAX_COMPLETION_RESPONSE_CHARS) {
+            if (text.length > responseLimit) {
                 throw createStreamError(
                     "独立 API 响应内容过大，已中止；请检查渠道或改用非流式",
                     "RESPONSE_TOO_LARGE",
@@ -224,7 +228,7 @@ export async function readResponseText(
             externalAbortPromise,
             timeoutPromise,
         ]);
-        if (String(text || "").length > MAX_COMPLETION_RESPONSE_CHARS) {
+        if (String(text || "").length > responseLimit) {
             throw createStreamError(
                 "独立 API 响应内容过大，已中止；请检查渠道或改用非流式",
                 "RESPONSE_TOO_LARGE",

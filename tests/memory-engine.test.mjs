@@ -3291,6 +3291,30 @@ test("response body text fallback is capped without a readable stream", async ()
     );
 });
 
+for (const streamed of [false, true]) {
+    test(`a larger bounded response budget keeps completion limits intact (${streamed ? "stream" : "text"})`, async () => {
+        const payload = "x".repeat(1_500_000);
+        const response = () => streamed ? new Response(payload) : { text: async () => payload };
+        assert.equal(await readResponseText(response(), 1000, null, { maxChars: 1_600_000 }), payload);
+        await assert.rejects(() => readResponseText(response(), 1000), error => error.code === "RESPONSE_TOO_LARGE");
+        await assert.rejects(() => readResponseText(response(), 1000, null, { maxChars: 1_400_000 }),
+            error => error.code === "RESPONSE_TOO_LARGE");
+    });
+}
+
+test("response budgets reject oversized headers and cannot disable the hard read limit", async () => {
+    let reads = 0;
+    const response = {
+        headers: { get: () => "64000001" },
+        text: async () => { reads++; return "unused"; },
+    };
+    await assert.rejects(() => readResponseText(response, 1000, null, { maxChars: 100_000_000 }),
+        error => error.code === "RESPONSE_TOO_LARGE");
+    assert.equal(reads, 0);
+    await assert.rejects(() => readResponseText({ text: async () => "x".repeat(1_000_001) }, 1000, null, { maxChars: Infinity }),
+        error => error.code === "RESPONSE_TOO_LARGE");
+});
+
 test("error response body timeouts stay timeouts instead of becoming retryable HTTP errors", async () => {
     const originalFetch = globalThis.fetch;
     globalThis.fetch = async () => ({
