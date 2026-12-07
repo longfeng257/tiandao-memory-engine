@@ -40,6 +40,14 @@ export function normalizeFactSource(value = {}) {
         signature: text(value.signature ?? ('manual:' + startMessageId), 500, 'source.signature') };
 }
 const sourceKey = source => JSON.stringify(source);
+const firstSourceEnd = sources => Math.min(...sources.map(source => source.endMessageId));
+// Corroboration changes when evidence is available, not when an old revision supersedes another.
+const revisionTime = revision => Math.min(revision.revisionMessageId,
+    Math.max(...revision.sources.map(source => source.endMessageId)));
+function withSources(revision, sources) {
+    return { ...revision, sources,
+        effectiveMessageId: sources.length ? firstSourceEnd(sources) : revision.effectiveMessageId };
+}
 function factContent(value) {
     const subjects = value.subjects ?? [];
     valid(Array.isArray(subjects) && subjects.length <= 20, 'subjects');
@@ -64,7 +72,7 @@ export function normalizeLongTermFacts(value) {
     valid(value.version === 1 && Array.isArray(value.revisions) && value.revisions.length <= MAX_FACT_REVISIONS, 'revisions');
     const ids = new Set();
     const revisions = value.revisions.map(item => {
-        fields(item, ['id', 'revisionId', 'op', 'text', 'subjects', 'storyTime', 'visibility', 'sources', 'at', 'signature', 'effectiveMessageId'], 'revision');
+        fields(item, ['id', 'revisionId', 'op', 'text', 'subjects', 'storyTime', 'visibility', 'sources', 'at', 'signature', 'effectiveMessageId', 'revisionMessageId'], 'revision');
         valid(['id', 'revisionId', 'op', 'text', 'subjects', 'storyTime', 'visibility', 'sources', 'at', 'signature'].every(key => own(item, key)), 'revision 必填字段');
         const id = text(item.id, 200, 'id'), revisionId = text(item.revisionId, 200, 'revisionId');
         valid(!ids.has(revisionId), '重复 revisionId'); ids.add(revisionId);
@@ -76,9 +84,15 @@ export function normalizeLongTermFacts(value) {
         const signature = factSignature(content);
         valid(item.signature === signature, 'signature');
         const sources = item.sources.map(storedSource);
-        const effectiveMessageId = item.effectiveMessageId ?? Math.min(...sources.map(source => source.endMessageId));
+        const effectiveMessageId = item.effectiveMessageId ?? firstSourceEnd(sources);
         valid(Number.isSafeInteger(effectiveMessageId) && effectiveMessageId >= -1, 'effectiveMessageId');
-        return { id, revisionId, op: item.op, ...content, sources, at: item.at, signature, effectiveMessageId };
+        // Legacy sources were appended in discovery order. Keep an already-withdrawn earlier
+        // anchor as well, so late corroboration cannot undo an existing correction after reload.
+        const revisionMessageId = item.revisionMessageId ?? (sources.some(source => source.endMessageId === effectiveMessageId)
+            ? sources[0].endMessageId : effectiveMessageId);
+        valid(Number.isSafeInteger(revisionMessageId) && revisionMessageId >= -1, 'revisionMessageId');
+        return withSources({ id, revisionId, op: item.op, ...content, sources, at: item.at, signature,
+            effectiveMessageId, revisionMessageId }, sources);
     });
     return { version: 1, revisions, scannedSources };
 }
@@ -88,7 +102,9 @@ function replayFactRevisions(revisions, generationEnd = Infinity) {
     const eligible = revisions.map((revision, order) => ({ ...revision, order,
         sources: revision.sources.filter(source => source.endMessageId <= generationEnd) }))
         .filter(item => item.sources.length && item.effectiveMessageId <= generationEnd);
-    eligible.sort((a, b) => a.effectiveMessageId - b.effectiveMessageId || a.order - b.order);
+    // An early corroboration is visible early, while the original later correction keeps its place.
+    const times = new Map(eligible.map(revision => [revision, revisionTime(revision)]));
+    eligible.sort((a, b) => times.get(a) - times.get(b) || a.order - b.order);
     const facts = new Map();
     for (const revision of eligible) facts.set(revision.id, revision);
     return facts;
@@ -145,36 +161,63 @@ export function validateFactChanges(payload) {
 export function applyFactChanges(memory, changes, source = {}) {
     const incoming = validateFactChanges(changes), origin = normalizeFactSource(source);
     const store = normalizeLongTermFacts(memory.longTermFacts);
-    const draft = { longTermFacts: store };
+    const latest = new Map(), temporal = new Map(), byContent = new Map(), positions = new Map();
+    const originKey = sourceKey(origin);
+    // Validate/clone once. Adding evidence only advances a revision's available replay position,
+    // so each change updates these indexes without normalizing or sorting the whole history again.
+    const indexRevision = revision => {
+        const position = positions.get(revision) || { order: positions.size, content: contentKey(revision) };
+        let last = -Infinity, historical = -Infinity;
+        for (const evidence of revision.sources) {
+            last = Math.max(last, evidence.endMessageId);
+            if (evidence.endMessageId <= origin.endMessageId) historical = Math.max(historical, evidence.endMessageId);
+        }
+        position.latest = Math.min(revision.revisionMessageId, last);
+        position.temporal = Math.min(revision.revisionMessageId, historical);
+        positions.set(revision, position);
+        for (const [index, key] of [[latest, 'latest'], [temporal, 'temporal']]) {
+            if (position[key] === -Infinity) continue;
+            const previous = index.get(revision.id), previousPosition = positions.get(previous);
+            if (!previous || position[key] > previousPosition[key]
+                || (position[key] === previousPosition[key] && position.order >= previousPosition.order)) index.set(revision.id, revision);
+        }
+        const previousContent = byContent.get(position.content);
+        if (revision.op !== 'delete' && (!previousContent || position.order >= positions.get(previousContent).order)) {
+            byContent.set(position.content, revision);
+        }
+    };
+    for (const revision of store.revisions) indexRevision(revision);
     const result = { added: 0, updated: 0, deleted: 0, unchanged: 0 };
     for (const change of incoming) {
-        const latest = latestFacts(draft), temporal = latestFacts(draft, origin.endMessageId);
         const prior = change.id ? temporal.get(change.id) : null;
         if (change.op !== 'add') valid(prior && (prior.op !== 'delete' || change.op === 'update'), '未知或已删除 fact id');
         const content = factContent(change.op === 'add' ? change : { ...prior, ...change });
-        const duplicate = change.op === 'add' ? [...store.revisions].reverse().find(item => item.op !== 'delete' && contentKey(item) === contentKey(content)) : null;
+        const key = contentKey(content);
+        const duplicate = change.op === 'add' ? byContent.get(key) : null;
         if (duplicate && latest.get(duplicate.id)?.op === 'delete') { result.unchanged++; continue; }
         if (change.op === 'add' && change.id && temporal.has(change.id) && duplicate?.id !== change.id) throw Error('长期事实 id 已存在');
-        const same = prior && prior.op !== 'delete' && change.op !== 'delete' && contentKey(prior) === contentKey(content);
-        const evidence = duplicate || (same ? store.revisions.find(item => item.revisionId === prior.revisionId) : null);
+        const same = prior && prior.op !== 'delete' && change.op !== 'delete' && positions.get(prior).content === key;
+        const evidence = duplicate || (same ? prior : null);
         if (evidence) {
-            if (!evidence.sources.some(item => sourceKey(item) === sourceKey(origin))) {
+            if (!evidence.sources.some(item => sourceKey(item) === originKey)) {
                 valid(evidence.sources.length < 1000, 'sources 数量');
                 evidence.sources.push(origin);
+                evidence.effectiveMessageId = firstSourceEnd(evidence.sources);
+                indexRevision(evidence);
             }
-            // Earlier corroboration moves the historical start back; later evidence is not a correction.
-            evidence.effectiveMessageId = Math.min(evidence.effectiveMessageId, origin.endMessageId);
             result.unchanged++; continue;
         }
         valid(store.revisions.length < MAX_FACT_REVISIONS, '历史数量');
-        store.revisions.push({ id: prior?.id || change.id || newId('fact'), revisionId: newId('frev'),
+        const revision = { id: prior?.id || change.id || newId('fact'), revisionId: newId('frev'),
             op: change.op === 'delete' ? 'delete' : prior ? 'update' : 'add', ...content, sources: [origin],
-            at: Date.now(), signature: factSignature(content), effectiveMessageId: origin.endMessageId });
+            at: Date.now(), signature: hash(key), effectiveMessageId: origin.endMessageId, revisionMessageId: origin.endMessageId };
+        store.revisions.push(revision);
+        indexRevision(revision);
         if (change.op === 'delete') result.deleted++;
         else if (prior) result.updated++;
         else result.added++;
     }
-    if (origin.kind !== 'manual' && !store.scannedSources.some(item => sourceKey(item) === sourceKey(origin))) {
+    if (origin.kind !== 'manual' && !store.scannedSources.some(item => sourceKey(item) === originKey)) {
         valid(store.scannedSources.length < 50000, 'scannedSources 数量');
         store.scannedSources.push(origin);
     }
@@ -212,9 +255,9 @@ export function revokeFactSource(memory, sourceOrPredicate) {
         if (!predicate(source)) return true; removed++; return false;
     });
     // Keep inactive content/id history so later extraction still respects manual overrides.
-    store.revisions = store.revisions.map(revision => ({ ...revision, sources: revision.sources.filter(source => {
+    store.revisions = store.revisions.map(revision => withSources(revision, revision.sources.filter(source => {
         if (!predicate(source)) return true; removed++; return false;
-    }) }));
+    })));
     if (removed) memory.longTermFacts = store;
     return removed;
 }
@@ -239,10 +282,15 @@ export function reconcileFactSourcesAfterDeletion(memory, cutoff, count, current
         return [{ ...source, startMessageId: start, endMessageId: end, roundRange: first === last ? String(last) : `${first}-${last}` }];
     };
     store.scannedSources = store.scannedSources.flatMap(remapSource);
-    store.revisions = store.revisions.map(revision => ({ ...revision,
-        effectiveMessageId: revision.effectiveMessageId >= cutoff ? Math.max(cutoff - 1, revision.effectiveMessageId - count) : revision.effectiveMessageId,
-        sources: revision.sources.flatMap(remapSource),
-    }));
+    const remapMessageId = value => {
+        const mapped = value >= cutoff ? Math.max(cutoff - 1, value - count) : value;
+        if (mapped !== value) changed = true;
+        return mapped;
+    };
+    store.revisions = store.revisions.map(revision => withSources({ ...revision,
+        effectiveMessageId: remapMessageId(revision.effectiveMessageId),
+        revisionMessageId: remapMessageId(revision.revisionMessageId),
+    }, revision.sources.flatMap(remapSource)));
     if (changed) memory.longTermFacts = store;
     return changed;
 }

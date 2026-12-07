@@ -19,6 +19,7 @@ const embeddingFailures = new Map();
 const queryEmbeddingCache = new Map();
 const rawChunkDataCache = new WeakMap();
 const validatedRawVectorEntries = new WeakSet();
+const rawVectorSyncTasks = new WeakMap();
 
 function numOr(value, fallback) {
     const num = Number(value);
@@ -51,9 +52,33 @@ function normalizeEmbeddingVector(value) {
         .filter(item => Number.isFinite(item));
 }
 
+function embeddingEndpoint(settings) {
+    const base = String(settings.embeddingApiUrl || "").trim().replace(/\/+$/, "");
+    return base.endsWith("/embeddings") ? base : `${base}/embeddings`;
+}
+
+function snapshotEmbeddingSettings(settings) {
+    return {
+        useEmbeddingApi: Boolean(settings.useEmbeddingApi),
+        embeddingApiUrl: embeddingEndpoint(settings),
+        embeddingApiKey: String(settings.embeddingApiKey || "").trim(),
+        embeddingModel: resolveEmbeddingModelName(settings),
+    };
+}
+
 function embeddingServiceKey(settings) {
-    return JSON.stringify([String(settings.embeddingApiUrl || "").trim().replace(/\/+$/, ""),
-        resolveEmbeddingModelName(settings), String(settings.embeddingApiKey || "").trim()]);
+    return JSON.stringify([embeddingEndpoint(settings), resolveEmbeddingModelName(settings),
+        String(settings.embeddingApiKey || "").trim()]);
+}
+
+function rawVectorScope(settings) {
+    // Persist only the endpoint/model scope hash, never service URLs or credentials.
+    const scope = JSON.stringify([embeddingEndpoint(settings), resolveEmbeddingModelName(settings)]);
+    let hash = 14695981039346656037n;
+    for (let index = 0; index < scope.length; index++) {
+        hash = BigInt.asUintN(64, (hash ^ BigInt(scope.charCodeAt(index))) * 1099511628211n);
+    }
+    return 'raw-v1:' + hash.toString(16).padStart(16, '0');
 }
 
 export function resolveEmbeddingModelName(settings = {}) {
@@ -90,10 +115,10 @@ export async function getEmbeddingVector(
     signal = null,
 ) {
     throwIfAborted(signal);
-    if (!settings.useEmbeddingApi || !settings.embeddingApiUrl || !settings.embeddingApiKey) {
-        return null;
-    }
-    const serviceKey = embeddingServiceKey(settings);
+    if (!settings.useEmbeddingApi || !String(settings.embeddingApiUrl || '').trim()
+        || !String(settings.embeddingApiKey || '').trim()) return null;
+    const config = snapshotEmbeddingSettings(settings);
+    const serviceKey = embeddingServiceKey(config);
     if (Date.now() < (embeddingFailures.get(serviceKey)?.until || 0)) return null;
     const recordFailure = (status = 0) => {
         const failure = { status, at: Date.now() };
@@ -102,17 +127,15 @@ export async function getEmbeddingVector(
         diagnostics.lastEmbeddingFailure = failure;
     };
     try {
-        const baseUrl = settings.embeddingApiUrl.trim().replace(/\/+$/, "");
-        const endpoint = baseUrl.endsWith("/embeddings") ? baseUrl : `${baseUrl}/embeddings`;
         diagnostics.embeddingRequests++;
-        const res = await fetchWithTimeout(endpoint, {
+        const res = await fetchWithTimeout(config.embeddingApiUrl, {
             method: "POST",
             headers: {
                 "Content-Type": "application/json",
-                "Authorization": `Bearer ${settings.embeddingApiKey.trim()}`,
+                "Authorization": `Bearer ${config.embeddingApiKey}`,
             },
             body: JSON.stringify({
-                model: resolveEmbeddingModelName(settings),
+                model: config.embeddingModel,
                 input: inputText.slice(0, 1000),
             }),
         }, timeoutMs, signal);
@@ -141,9 +164,11 @@ export async function getEmbeddingVector(
 
 export async function getQueryEmbedding(settings, queryText, allowNetwork = true, signal = null) {
     throwIfAborted(signal);
-    if (!settings.useEmbeddingApi || !settings.embeddingApiUrl || !settings.embeddingApiKey) return null;
+    if (!settings.useEmbeddingApi || !String(settings.embeddingApiUrl || '').trim()
+        || !String(settings.embeddingApiKey || '').trim()) return null;
+    const config = snapshotEmbeddingSettings(settings);
     // Config/credentials scope the cache; result selection is recomputed against live memory.
-    const key = JSON.stringify([embeddingServiceKey(settings), queryText.slice(0, 1000)]);
+    const key = JSON.stringify([embeddingServiceKey(config), queryText.slice(0, 1000)]);
     const cached = queryEmbeddingCache.get(key);
     if (cached && cached.expiresAt > Date.now()) {
         queryEmbeddingCache.delete(key);
@@ -153,7 +178,7 @@ export async function getQueryEmbedding(settings, queryText, allowNetwork = true
     }
     if (!allowNetwork) return null;
     const entry = { expiresAt: Date.now() + QUERY_CACHE_TTL_MS, promise: null };
-    entry.promise = getEmbeddingVector(settings, queryText, 2500).then(vector => {
+    entry.promise = getEmbeddingVector(config, queryText, 2500).then(vector => {
         if (!vector && queryEmbeddingCache.get(key) === entry) queryEmbeddingCache.delete(key);
         return vector;
     }, error => {
@@ -196,6 +221,7 @@ function normalizeRawVectorEntry(entry) {
     const index = Number(entry.index);
     if (!Number.isInteger(index) || index < 0 || index > 10_000_000) return null;
     const normalized = { index, sig: asString(entry.sig, "", 200) };
+    if (/^raw-v1:[0-9a-f]{16}$/.test(entry.scope)) normalized.scope = entry.scope;
     const embedding = normalizeEmbeddingVector(entry.embedding);
     if (embedding) {
         normalized.embedding = embedding;
@@ -257,9 +283,10 @@ function rawBatchFailureKey(settings) {
     return `raw-batch:${embeddingServiceKey(settings)}`;
 }
 
-function recordEmbeddingFailure(settings, status = 0) {
+function recordEmbeddingFailure(failureKey, status = 0) {
     const failure = { status, at: Date.now() };
-    embeddingFailures.set(rawBatchFailureKey(settings), { ...failure, until: failure.at + 60_000 });
+    embeddingFailures.set(failureKey, { ...failure, until: failure.at + 60_000 });
+    while (embeddingFailures.size > 20) embeddingFailures.delete(embeddingFailures.keys().next().value);
     diagnostics.lastEmbeddingFailure = failure;
 }
 
@@ -272,28 +299,27 @@ export async function getEmbeddingVectors(settings, texts, timeoutMs = EMBEDDING
     if (!settings.useEmbeddingApi || !String(settings.embeddingApiUrl || '').trim()
         || !String(settings.embeddingApiKey || '').trim() || !Array.isArray(texts) || texts.length === 0) return null;
     if (!Number.isInteger(maxInputChars) || maxInputChars < 1 || maxInputChars > 10000) throw new Error('无效的向量输入长度');
-    const failureKey = rawBatchFailureKey(settings);
+    const config = snapshotEmbeddingSettings(settings);
+    const failureKey = rawBatchFailureKey(config);
     if (Date.now() < (embeddingFailures.get(failureKey)?.until || 0)) return null;
+    const input = texts.map(text => String(text ?? '').slice(0, maxInputChars));
     try {
-        const baseUrl = String(settings.embeddingApiUrl).trim().replace(/\/+$/, "");
-        const endpoint = baseUrl.endsWith("/embeddings") ? baseUrl : `${baseUrl}/embeddings`;
         diagnostics.embeddingRequests++;
-        const res = await fetchWithTimeout(endpoint, {
+        const res = await fetchWithTimeout(config.embeddingApiUrl, {
             method: "POST",
             headers: {
                 "Content-Type": "application/json",
-                "Authorization": `Bearer ${String(settings.embeddingApiKey).trim()}`,
+                "Authorization": `Bearer ${config.embeddingApiKey}`,
             },
-            body: JSON.stringify({
-                model: resolveEmbeddingModelName(settings),
-                input: texts.map(text => String(text ?? '').slice(0, maxInputChars)),
-            }),
+            body: JSON.stringify({ model: config.embeddingModel, input }),
         }, timeoutMs, signal);
         if (!res.ok) {
-            recordEmbeddingFailure(settings, res.status);
+            recordEmbeddingFailure(failureKey, res.status);
             return null;
         }
-        const data = JSON.parse(await readResponseText(res, timeoutMs, signal));
+        // Up to 4096 finite numbers per input, with bounded JSON/number overhead.
+        const maxChars = Math.max(1_000_000, Math.min(16_000_000, input.length * 4096 * 32 + 4096));
+        const data = JSON.parse(await readResponseText(res, timeoutMs, signal, { maxChars }));
         const rows = Array.isArray(data?.data) ? data.data.slice()
             .sort((a, b) => numOr(a?.index, 0) - numOr(b?.index, 0)) : [];
         const strict = maxInputChars !== 1000;
@@ -301,9 +327,9 @@ export async function getEmbeddingVectors(settings, texts, timeoutMs = EMBEDDING
             && Array.isArray(row.embedding) && row.embedding.length > 0 && row.embedding.length <= 4096
             && row.embedding.every(Number.isFinite));
         const vectors = rows.map(row => normalizeEmbeddingVector(row?.embedding));
-        if (!validRows || vectors.length !== texts.length || vectors.some(vec => !vec?.length)
+        if (!validRows || vectors.length !== input.length || vectors.some(vec => !vec?.length)
             || (strict && vectors.some(vec => vec.length !== vectors[0]?.length))) {
-            recordEmbeddingFailure(settings);
+            recordEmbeddingFailure(failureKey);
             return null;
         }
         embeddingFailures.delete(failureKey);
@@ -311,68 +337,108 @@ export async function getEmbeddingVectors(settings, texts, timeoutMs = EMBEDDING
         return vectors;
     } catch (e) {
         if (signal?.aborted || e?.name === "AbortError") throw createAbortError();
-        recordEmbeddingFailure(settings);
+        recordEmbeddingFailure(failureKey);
         return null;
     }
 }
 
+function waitForRawVectorSync(completion, signal) {
+    if (!signal) return completion;
+    throwIfAborted(signal);
+    return new Promise((resolve, reject) => {
+        const cleanup = () => signal.removeEventListener('abort', abort);
+        const abort = () => { cleanup(); reject(createAbortError()); };
+        signal.addEventListener('abort', abort, { once: true });
+        if (signal.aborted) return abort();
+        completion.then(() => {
+            cleanup();
+            if (signal.aborted) reject(createAbortError());
+            else resolve();
+        });
+    });
+}
+
 /**
  * 补齐已归档原文楼层的向量索引（增量、可中止）。
- * 只处理 lastProcessedMessageId 以内且签名变化或缺失的楼层。
+ * 同一 memory 的后台同步和手动回填串行选取缺失项，等待者取消不影响正在请求的任务。
  */
 export async function embedArchivedRawVectors(settings, memoryData, chat, { signal = null, maxMessages = 48 } = {}) {
     throwIfAborted(signal);
-    if (!rawVectorMemoryActive(settings) || !memoryData || !Array.isArray(chat)) return 0;
+    if (!rawVectorMemoryActive(settings) || !memoryData || typeof memoryData !== 'object' || !Array.isArray(chat)) return 0;
+    while (rawVectorSyncTasks.has(memoryData)) {
+        await waitForRawVectorSync(rawVectorSyncTasks.get(memoryData), signal);
+        throwIfAborted(signal);
+    }
+    let release;
+    const completion = new Promise(resolve => { release = resolve; });
+    rawVectorSyncTasks.set(memoryData, completion);
+    try {
+        return await embedArchivedRawVectorsNow(settings, memoryData, chat, signal, maxMessages);
+    } finally {
+        rawVectorSyncTasks.delete(memoryData);
+        release();
+    }
+}
+
+async function embedArchivedRawVectorsNow(settings, memoryData, chat, signal, maxMessages) {
+    if (!rawVectorMemoryActive(settings) || settings.enabled === false) return 0;
+    const config = snapshotEmbeddingSettings(settings);
+    const serviceKey = embeddingServiceKey(config);
+    const currentModel = config.embeddingModel;
+    const scope = rawVectorScope(config);
+    const configIsCurrent = () => rawVectorMemoryActive(settings) && settings.enabled !== false
+        && embeddingServiceKey(settings) === serviceKey;
     const upper = Math.min(numOr(memoryData.lastProcessedMessageId, -1), chat.length - 1);
     if (upper < 0) return 0;
     if (!Array.isArray(memoryData.rawVectors)) memoryData.rawVectors = [];
-    const currentModel = resolveEmbeddingModelName(settings);
     const byIndex = new Map(memoryData.rawVectors.map(entry => [entry.index, entry]));
     const jobs = [];
-    const replaced = new Set();
     for (let index = 0; index <= upper && jobs.length < maxMessages; index++) {
         const msg = chat[index];
         if (!msg || !isStoryMessage(msg, settings.includeNativeHidden)) continue;
         const chunk = rawChunkData(msg);
-        // 空文本（纯状态块、空楼层）不建向量：空 input 会被多数端点拒绝并卡住整批。
+        // 空文本（纯状态块、空楼层）不建向量，避免单条空 input 卡住整批。
         if (!chunk || !chunk.text) continue;
         const existing = byIndex.get(index);
-        // 签名未变化则跳过：采样占位（无向量）保持等待回填，不反复重嵌入；
-        // 已有向量但模型更换的条目重新嵌入，否则检索会因模型不符永久忽略旧向量。
-        if (existing && existing.sig === chunk.sig
+        // Scoped sampling placeholders skip repeat work; legacy/unscoped indexes rebuild once.
+        if (existing && existing.sig === chunk.sig && existing.scope === scope
             && (!Array.isArray(existing.embedding) || existing.model === currentModel)) continue;
-        if (existing) replaced.add(index);
-        jobs.push({ index, sig: chunk.sig, text: chunk.text });
+        jobs.push({ index, sig: chunk.sig, text: chunk.text, message: msg });
     }
-    if (!jobs.length) return 0;
     let embedded = 0;
     for (let offset = 0; offset < jobs.length; offset += RAW_VECTOR_BATCH_SIZE) {
         throwIfAborted(signal);
+        if (!configIsCurrent()) break;
         const batch = jobs.slice(offset, offset + RAW_VECTOR_BATCH_SIZE);
-        // 批量请求携带多条原文，耗时接近单条的批大小倍数；按批大小放宽超时，慢渠道不至于每批都熔断。
+        const vectorStore = memoryData.rawVectors;
         const batchTimeout = Math.max(EMBEDDING_REQUEST_TIMEOUT_MS, batch.length * RAW_VECTOR_TIMEOUT_PER_ITEM_MS);
-        const vectors = await getEmbeddingVectors(settings, batch.map(job => job.text), batchTimeout, signal);
-        if (!vectors) break;
-        if (replaced.size) {
-            memoryData.rawVectors = memoryData.rawVectors.filter(entry => !replaced.has(entry.index));
-            replaced.clear();
-        }
+        const vectors = await getEmbeddingVectors(config, batch.map(job => job.text), batchTimeout, signal);
+        throwIfAborted(signal);
+        if (!vectors || !configIsCurrent() || memoryData.rawVectors !== vectorStore) break;
+        const liveUpper = Math.min(numOr(memoryData.lastProcessedMessageId, -1), chat.length - 1);
+        const updates = [];
         for (let i = 0; i < batch.length; i++) {
+            const job = batch[i], msg = chat[job.index];
+            if (job.index > liveUpper || msg !== job.message || !isStoryMessage(msg, settings.includeNativeHidden)
+                || rawChunkData(msg)?.sig !== job.sig) continue;
             const entry = {
-                index: batch[i].index,
-                sig: batch[i].sig,
-                model: resolveEmbeddingModelName(settings),
+                index: job.index,
+                sig: job.sig,
+                model: currentModel,
+                scope,
                 dim: vectors[i].length,
                 embedding: vectors[i].map(value => Number(value.toFixed(4))),
             };
-            memoryData.rawVectors.push(entry);
+            updates.push(entry);
             validatedRawVectorEntries.add(entry);
-            embedded++;
         }
-    }
-    if (embedded > 0) {
+        if (!updates.length) continue;
+        // Only replace this successfully verified batch, preserving other completed indexes.
+        const updated = new Set(updates.map(entry => entry.index));
+        memoryData.rawVectors = vectorStore.filter(entry => !updated.has(entry.index)).concat(updates);
         memoryData.rawVectors.sort((a, b) => a.index - b.index);
         sampleRawVectorEmbeddings(memoryData);
+        embedded += updates.length;
     }
     return embedded;
 }
@@ -523,8 +589,13 @@ export async function retrieveRawExcerpts(settings, memoryData, queryText, optio
         }
     }
     const expanded = [focus, ...new Set(names)].join(' ');
-    const queryEmbedding = await getQueryEmbedding(settings, expanded, options.allowNetwork !== false);
-    const embeddingModel = resolveEmbeddingModelName(settings);
+    const config = snapshotEmbeddingSettings(settings);
+    const serviceKey = embeddingServiceKey(config);
+    const queryEmbedding = await getQueryEmbedding(config, expanded, options.allowNetwork !== false);
+    if (Boolean(settings.useEmbeddingApi) !== config.useEmbeddingApi
+        || embeddingServiceKey(settings) !== serviceKey) return [];
+    const embeddingModel = config.embeddingModel;
+    const scope = rawVectorScope(config);
     const queryBigrams = extractBigramsAndTokens(expanded);
     const upper = Math.min(numOr(memoryData.lastProcessedMessageId, -1), chat.length - 1);
     const scored = [];
@@ -532,11 +603,13 @@ export async function retrieveRawExcerpts(settings, memoryData, queryText, optio
         if (!Array.isArray(entry.embedding) || !Number.isInteger(entry.index)) continue;
         if (entry.index > upper) continue;
         const msg = chat[entry.index];
+        if (!isStoryMessage(msg, settings.includeNativeHidden)) continue;
         const chunk = rawChunkData(msg);
         if (!chunk || entry.sig !== chunk.sig) continue;
         // 查询向量不可用（超时/熔断/断网）时退化为纯词法召回，而不是零召回；
         // 词法打分不依赖向量维度与模型，此时对全部条目放行。
-        if (queryEmbedding && (entry.dim !== queryEmbedding.length || entry.model !== embeddingModel)) continue;
+        if (queryEmbedding && (entry.dim !== queryEmbedding.length || entry.model !== embeddingModel
+            || entry.scope !== scope)) continue;
         const text = chunk.text;
         if (!text) continue;
         const entryRound = roundForMessageIndex(options.roundIndex, entry.index);

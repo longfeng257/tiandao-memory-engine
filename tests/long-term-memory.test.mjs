@@ -548,6 +548,181 @@ test('disabled standalone extraction never calls the model or changes existing f
     assert.deepEqual(memory, before);
 });
 
+for (const pipeline of ['summary', 'history']) {
+    test(`${pipeline} early corroboration preserves the intervening value and later correction after source replacement`, async t => {
+        const memory = createEmptyMemoryData();
+        applyFactChanges(memory, [addition('甲驻守东门')], source(3));
+        const id = getActiveFacts(memory)[0].id;
+        editFact(memory, id, { text: '甲驻守西门' }, source(4));
+        const correction = getActiveFacts(memory)[0];
+        let changes = [addition('甲驻守西门')];
+        const mock = t.mock.method(globalThis, 'fetch', async () => response(summary(changes)));
+        const extract = () => pipeline === 'summary' ? summarizeSingleTurn(settings, memory, turn(1))
+            : extractLongTermFacts(settings, memory, turn(1));
+        await extract();
+        assert.equal(memory.longTermFacts.revisions.length, 2);
+        for (const [end, text] of [[1, '甲驻守西门'], [5, '甲驻守东门'], [7, '甲驻守西门']]) {
+            const fact = getActiveFacts(memory, { generationEnd: end })[0];
+            assert.equal(fact.id, id);
+            assert.equal(fact.text, text);
+        }
+        const earlyCorrection = getActiveFacts(memory)[0];
+        assert.equal(earlyCorrection.revisionId, correction.revisionId);
+        assert.equal(earlyCorrection.revisionMessageId, 7);
+        assert.equal(earlyCorrection.effectiveMessageId, 1);
+        const chat = Array.from({ length: 8 }, (_, index) => ({ is_user: index % 2 === 0, mes: '虚构剧情' + index }));
+        for (const copy of [
+            parseMemoryBackup(JSON.stringify(createMemoryBackup(memory, 'chat', 1)), 'chat').memory,
+            restoreRecoveryPoint(createRecoveryPoint(memory, chat, '独立修订时点', 1), chat),
+        ]) {
+            const evidence = copy.longTermFacts.revisions.find(revision => revision.revisionId === correction.revisionId).sources;
+            const removeEarly = structuredClone(copy);
+            revokeFactSource(removeEarly, evidence.find(origin => origin.endMessageId === 1));
+            assert.equal(getActiveFacts(removeEarly)[0].text, '甲驻守西门');
+            assert.equal(getActiveFacts(removeEarly)[0].effectiveMessageId, 7);
+            assert.deepEqual(getActiveFacts(removeEarly, { generationEnd: 1 }), []);
+            revokeFactSource(copy, source(4));
+            assert.equal(getActiveFacts(copy)[0].text, '甲驻守东门');
+            assert.equal(getActiveFacts(copy, { generationEnd: 1 })[0].text, '甲驻守西门');
+        }
+        changes = [];
+        await extract();
+        assert.equal(mock.mock.callCount(), 2);
+        assert.equal(getActiveFacts(memory)[0].text, '甲驻守西门');
+        assert.equal(getActiveFacts(memory)[0].effectiveMessageId, 7);
+        assert.equal(getActiveFacts(memory)[0].revisionMessageId, 7);
+    });
+}
+
+test('late corroboration cannot revive an old value when its original source is revoked', () => {
+    const memory = createEmptyMemoryData();
+    applyFactChanges(memory, [addition('最初约定')], source(1));
+    const original = getActiveFacts(memory)[0];
+    editFact(memory, original.id, { text: '第三轮更正约定' }, source(3));
+    applyFactChanges(memory, [addition('最初约定')], source(5));
+    revokeFactSource(memory, source(1));
+    const historical = memory.longTermFacts.revisions.find(revision => revision.revisionId === original.revisionId);
+    assert.equal(historical.effectiveMessageId, 9);
+    assert.equal(historical.revisionMessageId, 1);
+    assert.deepEqual(getActiveFacts(memory, { generationEnd: 1 }), []);
+    assert.equal(getActiveFacts(memory, { generationEnd: 5 })[0].text, '第三轮更正约定');
+    assert.equal(getActiveFacts(memory)[0].text, '第三轮更正约定');
+    const legacy = structuredClone(memory);
+    for (const revision of legacy.longTermFacts.revisions) delete revision.revisionMessageId;
+    legacy.longTermFacts.revisions[0].effectiveMessageId = 1; // Old stores retained a withdrawn original time.
+    assert.equal(getActiveFacts(legacy)[0].text, '第三轮更正约定');
+    const restored = parseMemoryBackup(JSON.stringify(createMemoryBackup(memory, 'chat', 1)), 'chat').memory;
+    assert.equal(getActiveFacts(restored)[0].text, '第三轮更正约定');
+    revokeFactSource(restored, source(3));
+    assert.equal(getActiveFacts(restored)[0].text, '最初约定');
+    assert.equal(getActiveFacts(restored)[0].effectiveMessageId, 9);
+    assert.deepEqual(getActiveFacts(restored, { generationEnd: 7 }), []);
+});
+
+test('later insertion of an intervening correction preserves both same-content source times and legacy imports', () => {
+    const memory = createEmptyMemoryData();
+    applyFactChanges(memory, [addition('第一轮及第三轮约定')], source(3));
+    const id = getActiveFacts(memory)[0].id;
+    applyFactChanges(memory, [addition('第一轮及第三轮约定')], source(1));
+    editFact(memory, id, { text: '第二轮临时约定' }, source(2));
+    const legacy = structuredClone(memory);
+    for (const revision of legacy.longTermFacts.revisions) delete revision.revisionMessageId;
+    for (const copy of [memory, legacy]) {
+        for (const [end, text] of [[1, '第一轮及第三轮约定'], [3, '第二轮临时约定'], [5, '第一轮及第三轮约定']]) {
+            assert.equal(getActiveFacts(copy, { generationEnd: end })[0].text, text);
+        }
+        revokeFactSource(copy, source(3));
+        assert.equal(getActiveFacts(copy)[0].text, '第二轮临时约定');
+        assert.equal(copy.longTermFacts.revisions[0].effectiveMessageId, 1);
+        assert.equal(copy.longTermFacts.revisions[0].revisionMessageId, 5);
+    }
+    const corrupt = structuredClone(memory);
+    corrupt.longTermFacts.revisions[0].revisionMessageId = -2;
+    assert.throws(() => normalizeLongTermFacts(corrupt.longTermFacts), /revisionMessageId/);
+});
+
+test('deleting early corroboration remaps the surviving correction anchor and evidence together', () => {
+    const memory = createEmptyMemoryData();
+    applyFactChanges(memory, [addition('甲驻守东门')], source(3));
+    const id = getActiveFacts(memory)[0].id;
+    editFact(memory, id, { text: '甲驻守西门' }, source(4));
+    const revisionId = getActiveFacts(memory)[0].revisionId;
+    applyFactChanges(memory, [addition('甲驻守西门')], source(1));
+    const chat = Array.from({ length: 8 }, (_, index) => ({ is_user: index % 2 === 0, mes: '虚构剧情' + index }));
+    const before = buildChatMessageFingerprint(chat);
+    chat.splice(0, 2);
+    assert.equal(reconcileMemoryAfterMessageDeletion(memory, chat, before), true);
+    assert.equal(getActiveFacts(memory, { generationEnd: 3 })[0].text, '甲驻守东门');
+    const current = getActiveFacts(memory)[0];
+    assert.equal(current.text, '甲驻守西门');
+    assert.equal(current.id, id);
+    assert.equal(current.revisionId, revisionId);
+    assert.equal(current.revisionMessageId, 5);
+    assert.equal(current.effectiveMessageId, 5);
+    assert.equal(current.source.endMessageId, 5);
+});
+
+test('message deletion persists remapped inactive anchors even when all surviving evidence precedes it', () => {
+    const memory = createEmptyMemoryData();
+    applyFactChanges(memory, [addition('幸存的原始约定')], source(1));
+    const id = getActiveFacts(memory)[0].id;
+    editFact(memory, id, { text: '已撤销的后续更正' }, source(4));
+    revokeFactSource(memory, source(4));
+    const chat = Array.from({ length: 8 }, (_, index) => ({ is_user: index % 2 === 0, mes: '虚构剧情' + index }));
+    const before = buildChatMessageFingerprint(chat);
+    chat.splice(2, 2);
+    assert.equal(reconcileMemoryAfterMessageDeletion(memory, chat, before), true);
+    const inactive = memory.longTermFacts.revisions.find(revision => !revision.sources.length);
+    assert.equal(inactive.revisionMessageId, 5);
+    assert.equal(inactive.effectiveMessageId, 5);
+    assert.equal(getActiveFacts(memory)[0].text, '幸存的原始约定');
+});
+
+test('a fifty-change batch sees its own additions, corrections, tombstones and historical updates', () => {
+    const memory = createEmptyMemoryData();
+    applyFactChanges(memory, [{ ...addition('原始约定'), id: 'fixture-existing' }], source(1));
+    editFact(memory, 'fixture-existing', { text: '第四轮最新约定' }, source(4));
+    const sequential = structuredClone(memory);
+    const changes = [
+        { ...addition('批内新增约定'), id: 'fixture-batch' }, addition('批内新增约定'),
+        { op: 'update', id: 'fixture-batch', text: '批内更正约定' }, { op: 'delete', id: 'fixture-batch' },
+        addition('批内更正约定'), { op: 'update', id: 'fixture-batch', text: '批内恢复约定', visibility: 'private' },
+        { op: 'update', id: 'fixture-existing', text: '第二轮历史约定' },
+        { op: 'update', id: 'fixture-existing', storyTime: '十一月' }, { op: 'update', id: 'fixture-existing' },
+    ];
+    while (changes.length < 50) changes.push({ ...addition('独立虚构事实' + changes.length), id: 'fixture-' + changes.length });
+    const total = { added: 0, updated: 0, deleted: 0, unchanged: 0 };
+    for (const change of changes) {
+        const result = applyFactChanges(sequential, [change], source(2));
+        for (const key of Object.keys(total)) total[key] += result[key];
+    }
+    assert.deepEqual(applyFactChanges(memory, changes, source(2)), total);
+    const history = copy => copy.longTermFacts.revisions.map(({ revisionId, at, ...revision }) => revision);
+    assert.deepEqual(history(memory), history(sequential));
+    assert.equal(getActiveFacts(memory).find(fact => fact.id === 'fixture-existing').text, '第四轮最新约定');
+    const early = getActiveFacts(memory, { generationEnd: 3 }).find(fact => fact.id === 'fixture-existing');
+    assert.equal(early.text, '第二轮历史约定');
+    assert.equal(early.storyTime, '十一月');
+    assert.equal(getActiveFacts(memory).find(fact => fact.id === 'fixture-batch').visibility, 'private');
+    assert.equal(memory.longTermFacts.revisions.filter(revision => revision.id === 'fixture-batch').length, 4);
+});
+
+test('a late invalid id leaves preceding indexed evidence changes and new revisions entirely uncommitted', () => {
+    const memory = createEmptyMemoryData();
+    applyFactChanges(memory, [addition('已有约定')], source(1));
+    const before = structuredClone(memory.longTermFacts);
+    const freeze = value => {
+        if (!value || typeof value !== 'object') return;
+        Object.freeze(value);
+        for (const child of Object.values(value)) freeze(child);
+    };
+    freeze(memory.longTermFacts);
+    assert.throws(() => applyFactChanges(memory, [addition('已有约定'),
+        { ...addition('批内新事实'), id: 'fixture-new' }, { op: 'update', id: 'fixture-new', text: '批内修正' },
+        { op: 'update', id: 'missing', text: '最后一条无效' }], source(2)), /fact id/);
+    assert.deepEqual(memory.longTermFacts, before);
+});
+
 test('backup/recovery preserve complete revision history and validate fact cache fields strictly', () => {
     const memory = createEmptyMemoryData();
     applyFactChanges(memory, [addition('旧事实')], source(1));
