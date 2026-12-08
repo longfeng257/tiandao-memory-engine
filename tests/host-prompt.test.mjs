@@ -165,10 +165,14 @@ test('a retained reader always processes edited and replaced message bodies', ()
     assert.equal(read(1), '0:user:edited<suwei_state>{"version":1}</suwei_state>');
 });
 
-const root = process.env.SILLYTAVERN_ROOT || fileURLToPath(new URL('../../../SillyTavern/', import.meta.url));
+const configuredHostRoot = process.env.SILLYTAVERN_ROOT;
+const root = configuredHostRoot || fileURLToPath(new URL('../../../SillyTavern/', import.meta.url));
 let nativeSource;
 try { nativeSource = (await readFile(root + '/public/scripts/extensions/regex/engine.js', 'utf8')).replace(/\r\n/g, '\n'); }
-catch (error) { if (!['ENOENT', 'EACCES'].includes(error.code)) throw error; }
+catch (error) {
+    if (!['ENOENT', 'EACCES'].includes(error.code)) throw error;
+    if (configuredHostRoot) throw new Error('Configured SillyTavern source is unavailable: ' + root + '/public/scripts/extensions/regex/engine.js');
+}
 test('actual host regex respects prompt-only/display-only, disabled and depth rules', { skip: !nativeSource }, async () => {
     const start = nativeSource.indexOf('export function getRegexedString(');
     assert.ok(start >= 0);

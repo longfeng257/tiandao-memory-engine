@@ -109,6 +109,56 @@ for (const restriction of ['private', 'delete']) {
         }
     });
 
+    test(`manual ${restriction} restriction survives rollback and deletion of its anchor`, () => {
+        const createRestrictedMemory = () => {
+            const memory = createEmptyMemoryData();
+            applyFactChanges(memory, [addition('持续受限的旧事实')], source(1));
+            const id = getActiveFacts(memory)[0].id;
+            const manual = source(3, 'manual');
+            if (restriction === 'private') editFact(memory, id, { visibility: 'private' }, manual);
+            else deleteFact(memory, id, manual);
+            return { memory, manual };
+        };
+        const assertRestricted = memory => {
+            const facts = getActiveFacts(memory);
+            if (restriction === 'private') assert.equal(facts.find(fact => fact.text === '持续受限的旧事实')?.visibility, 'private');
+            else assert.deepEqual(facts, []);
+        };
+
+        const rollback = createRestrictedMemory();
+        rollbackMemoryFromMessageIndex(rollback.memory, rollback.manual.endMessageId);
+        assertRestricted(rollback.memory);
+        applyFactChanges(rollback.memory, [addition('持续受限的旧事实')], source(3, 'history'));
+        assertRestricted(rollback.memory);
+
+        const deletion = createRestrictedMemory();
+        const chat = Array.from({ length: 8 }, (_, index) => ({ is_user: index % 2 === 0, mes: '唯一原文' + index }));
+        const previous = buildChatMessageFingerprint(chat);
+        chat.splice(deletion.manual.startMessageId, deletion.manual.endMessageId - deletion.manual.startMessageId + 1);
+        assert.equal(reconcileMemoryAfterMessageDeletion(deletion.memory, chat, previous), true);
+        assertRestricted(deletion.memory);
+        applyFactChanges(deletion.memory, [addition('持续受限的旧事实')], source(3, 'history'));
+        assertRestricted(deletion.memory);
+    });
+
+    test(`legacy manual ${restriction} restrictions migrate before source rollback`, () => {
+        const memory = createEmptyMemoryData();
+        applyFactChanges(memory, [addition('旧格式的受限事实')], source(1));
+        const id = getActiveFacts(memory)[0].id;
+        const manual = source(3, 'manual');
+        if (restriction === 'private') editFact(memory, id, { visibility: 'private' }, manual);
+        else deleteFact(memory, id, manual);
+        const legacyStore = structuredClone(memory.longTermFacts);
+        delete legacyStore.manualRestrictions;
+
+        const restored = { longTermFacts: normalizeLongTermFacts(legacyStore) };
+        assert.equal(restored.longTermFacts.manualRestrictions[0].mode, restriction);
+        revokeFactSource(restored, source => source.kind === 'manual' && source.endMessageId >= manual.endMessageId);
+        const facts = getActiveFacts(restored);
+        if (restriction === 'private') assert.equal(facts.find(fact => fact.text === '旧格式的受限事实')?.visibility, 'private');
+        else assert.deepEqual(facts, []);
+    });
+
     test(`historical extraction and summary never send a later manual ${restriction} as known public context`, async t => {
         for (const pipeline of ['summary', 'history']) {
             const memory = createEmptyMemoryData();
@@ -156,6 +206,24 @@ test('strict validation rejects malformed or oversized facts atomically without 
     assert.throws(() => normalizeLongTermFacts({ version: 2, revisions: [] }), /revisions/);
     assert.throws(() => normalizeLongTermFacts({ version: 1, revisions: Array(MAX_FACT_REVISIONS + 1) }), /revisions/);
     assert.equal(normalizeMemoryData({ levels: {}, stateLedger: {} }).longTermFacts.version, 1);
+});
+
+test('manual restrictions validate their fact revision and manual source references', () => {
+    const memory = createEmptyMemoryData();
+    applyFactChanges(memory, [addition('受限事实')], source(1));
+    const id = getActiveFacts(memory)[0].id;
+    editFact(memory, id, { visibility: 'private' }, source(2, 'manual'));
+    const restriction = memory.longTermFacts.manualRestrictions[0];
+    for (const invalid of [
+        { ...restriction, mode: 'public' },
+        { ...restriction, revisionId: 'missing-revision' },
+        { ...restriction, id: 'missing-fact' },
+        { ...restriction, source: source(2, 'summary') },
+    ]) {
+        assert.throws(() => normalizeLongTermFacts({ ...memory.longTermFacts, manualRestrictions: [invalid] }), /manualRestriction/);
+    }
+    assert.throws(() => normalizeLongTermFacts({ ...memory.longTermFacts,
+        manualRestrictions: [restriction, restriction] }), /manualRestrictions/);
 });
 
 for (const mode of ['with_summary', 'independent', 'main_response', 'summaryOnly']) {

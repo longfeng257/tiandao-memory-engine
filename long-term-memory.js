@@ -48,6 +48,34 @@ function withSources(revision, sources) {
     return { ...revision, sources,
         effectiveMessageId: sources.length ? firstSourceEnd(sources) : revision.effectiveMessageId };
 }
+function deriveManualRestrictions(revisions) {
+    const latest = new Map();
+    for (const revision of revisions) {
+        for (const source of revision.sources) {
+            if (source.kind !== 'manual') continue;
+            const previous = latest.get(revision.id);
+            if (!previous || source.endMessageId >= previous.source.endMessageId) latest.set(revision.id, { revision, source });
+        }
+    }
+    return [...latest.values()].flatMap(({ revision, source }) => {
+        if (revision.op === 'delete') return [{ id: revision.id, mode: 'delete', revisionId: revision.revisionId, source }];
+        if (revision.visibility === 'private') return [{ id: revision.id, mode: 'private', revisionId: revision.revisionId, source }];
+        return [];
+    });
+}
+function normalizeManualRestriction(value, revisionsById) {
+    fields(value, ['id', 'mode', 'revisionId', 'source'], 'manualRestriction');
+    const id = text(value.id, 200, 'manualRestriction.id');
+    const revisionId = text(value.revisionId, 200, 'manualRestriction.revisionId');
+    valid(['private', 'delete'].includes(value.mode), 'manualRestriction.mode');
+    const source = storedSource(value.source);
+    valid(source.kind === 'manual', 'manualRestriction.source');
+    const revision = revisionsById.get(revisionId);
+    valid(revision && revision.id === id, 'manualRestriction.revisionId');
+    valid(value.mode === 'delete' ? revision.op === 'delete'
+        : revision.op !== 'delete' && revision.visibility === 'private', 'manualRestriction.revision');
+    return { id, mode: value.mode, revisionId, source };
+}
 function factContent(value) {
     const subjects = value.subjects ?? [];
     valid(Array.isArray(subjects) && subjects.length <= 20, 'subjects');
@@ -65,7 +93,7 @@ function storedSource(source) {
 
 export function normalizeLongTermFacts(value) {
     if (value === undefined) return { version: 1, revisions: [], scannedSources: [] };
-    fields(value, ['version', 'revisions', 'scannedSources'], '存储');
+    fields(value, ['version', 'revisions', 'scannedSources', 'manualRestrictions'], '存储');
     const scanned = value.scannedSources === undefined ? [] : value.scannedSources;
     valid(Array.isArray(scanned) && scanned.length <= 50000, 'scannedSources');
     const scannedSources = scanned.map(storedSource);
@@ -94,7 +122,15 @@ export function normalizeLongTermFacts(value) {
         return withSources({ id, revisionId, op: item.op, ...content, sources, at: item.at, signature,
             effectiveMessageId, revisionMessageId }, sources);
     });
-    return { version: 1, revisions, scannedSources };
+    const revisionsById = new Map(revisions.map(revision => [revision.revisionId, revision]));
+    const manualRestrictions = value.manualRestrictions === undefined
+        ? deriveManualRestrictions(revisions)
+        : value.manualRestrictions;
+    valid(Array.isArray(manualRestrictions) && manualRestrictions.length <= MAX_FACT_REVISIONS, 'manualRestrictions');
+    const normalizedRestrictions = manualRestrictions.map(item => normalizeManualRestriction(item, revisionsById));
+    valid(new Set(normalizedRestrictions.map(item => item.id)).size === normalizedRestrictions.length, 'manualRestrictions 重复 id');
+    return { version: 1, revisions, scannedSources,
+        ...(normalizedRestrictions.length ? { manualRestrictions: normalizedRestrictions } : {}) };
 }
 
 function replayFactRevisions(revisions, generationEnd = Infinity) {
@@ -115,24 +151,33 @@ function latestFacts(memory, generationEnd = Infinity) {
 }
 
 export function getActiveFacts(memory, { generationEnd = Infinity } = {}) {
-    const revisions = normalizeLongTermFacts(memory?.longTermFacts).revisions;
-    // Manual privacy/deletion is a current restriction, even when replaying older story.
-    // Only surviving manual evidence counts; a later manual public edit releases it.
-    const manual = new Map();
-    for (const revision of revisions) {
-        for (const source of revision.sources) {
-            if (source.kind !== 'manual') continue;
-            const previous = manual.get(revision.id);
-            if (!previous || source.endMessageId >= previous.endMessageId) {
-                manual.set(revision.id, { op: revision.op, visibility: revision.visibility, endMessageId: source.endMessageId });
-            }
+    const store = normalizeLongTermFacts(memory?.longTermFacts);
+    const revisions = store.revisions;
+    // Manual restrictions outlive their message sources, but finite history views remain time-bounded.
+    const manualRestrictions = store.manualRestrictions || [];
+    const manual = new Map(manualRestrictions.map(item => [item.id, item]));
+    const replayed = replayFactRevisions(revisions, generationEnd);
+    const currentView = generationEnd === Infinity;
+    const active = new Map();
+    for (const revision of replayed.values()) {
+        const restriction = manual.get(revision.id);
+        if (revision.op === 'delete' || restriction?.mode === 'delete') continue;
+        if (restriction?.mode === 'private' && revision.visibility !== 'private') {
+            if (!currentView) continue;
+            active.set(revision.id, { ...revision, visibility: 'private' });
+        } else {
+            active.set(revision.id, revision);
         }
     }
-    return [...replayFactRevisions(revisions, generationEnd).values()].filter(item => {
-        const restriction = manual.get(item.id);
-        return item.op !== 'delete' && restriction?.op !== 'delete'
-            && !(restriction?.visibility === 'private' && item.visibility !== 'private');
-    }).map(({ order, op, at, ...fact }) => ({
+    if (currentView) {
+        for (const restriction of manualRestrictions) {
+            if (restriction.mode !== 'private' || replayed.has(restriction.id)) continue;
+            const revision = revisions.find(item => item.revisionId === restriction.revisionId);
+            if (!revision || revision.op === 'delete') continue;
+            active.set(restriction.id, { ...revision, sources: [restriction.source], visibility: 'private' });
+        }
+    }
+    return [...active.values()].map(({ order, op, at, ...fact }) => ({
         ...fact, source: clone(fact.sources.at(-1)),
     }));
 }
@@ -156,6 +201,21 @@ export function validateFactChanges(payload) {
         if (change.op === 'delete') valid(Object.keys(change).every(key => ['op', 'id'].includes(key)), 'delete');
         return clone(change);
     });
+}
+
+function updateManualRestriction(store, revision, change, content, source) {
+    if (source.kind !== 'manual') return;
+    store.manualRestrictions ||= [];
+    const index = store.manualRestrictions.findIndex(item => item.id === revision.id);
+    const mode = change.op === 'delete' ? 'delete' : content.visibility === 'private' ? 'private' : null;
+    if (!mode) {
+        if (index >= 0) store.manualRestrictions.splice(index, 1);
+        if (store.manualRestrictions.length === 0) delete store.manualRestrictions;
+        return;
+    }
+    const restriction = { id: revision.id, mode, revisionId: revision.revisionId, source };
+    if (index >= 0) store.manualRestrictions[index] = restriction;
+    else store.manualRestrictions.push(restriction);
 }
 
 export function applyFactChanges(memory, changes, source = {}) {
@@ -205,6 +265,7 @@ export function applyFactChanges(memory, changes, source = {}) {
                 evidence.effectiveMessageId = firstSourceEnd(evidence.sources);
                 indexRevision(evidence);
             }
+            updateManualRestriction(store, evidence, change, content, origin);
             result.unchanged++; continue;
         }
         valid(store.revisions.length < MAX_FACT_REVISIONS, '历史数量');
@@ -213,6 +274,7 @@ export function applyFactChanges(memory, changes, source = {}) {
             at: Date.now(), signature: hash(key), effectiveMessageId: origin.endMessageId, revisionMessageId: origin.endMessageId };
         store.revisions.push(revision);
         indexRevision(revision);
+        updateManualRestriction(store, revision, change, content, origin);
         if (change.op === 'delete') result.deleted++;
         else if (prior) result.updated++;
         else result.added++;
@@ -248,8 +310,10 @@ export function mergeFactSources(memory, id, source) {
 // Revoking evidence exposes the last surviving revision, including corrections/deletions.
 export function revokeFactSource(memory, sourceOrPredicate) {
     const store = normalizeLongTermFacts(memory.longTermFacts);
-    const predicate = typeof sourceOrPredicate === 'function' ? sourceOrPredicate
-        : source => sourceKey(source) === sourceKey(normalizeFactSource(sourceOrPredicate));
+    const exactSource = typeof sourceOrPredicate === 'function' ? null : normalizeFactSource(sourceOrPredicate);
+    const predicate = exactSource
+        ? source => sourceKey(source) === sourceKey(exactSource)
+        : sourceOrPredicate;
     let removed = 0;
     store.scannedSources = store.scannedSources.filter(source => {
         if (!predicate(source)) return true; removed++; return false;
@@ -258,8 +322,16 @@ export function revokeFactSource(memory, sourceOrPredicate) {
     store.revisions = store.revisions.map(revision => withSources(revision, revision.sources.filter(source => {
         if (!predicate(source)) return true; removed++; return false;
     })));
-    if (removed) memory.longTermFacts = store;
-    return removed;
+    let restrictionRemoved = false;
+    if (exactSource?.kind === 'manual') {
+        const previous = store.manualRestrictions || [];
+        const restrictions = previous.filter(item => sourceKey(item.source) !== sourceKey(exactSource));
+        restrictionRemoved = restrictions.length !== previous.length;
+        if (restrictions.length) store.manualRestrictions = restrictions;
+        else delete store.manualRestrictions;
+    }
+    if (removed || restrictionRemoved) memory.longTermFacts = store;
+    return removed || Number(restrictionRemoved);
 }
 
 export function reconcileFactSourcesAfterDeletion(memory, cutoff, count, currentChat, previousFingerprint, currentFingerprint, roundForMessage) {

@@ -22,3 +22,36 @@ jobs:
           node-version: ${{ matrix.node-version }}
       - run: npm run check
       - run: npm test
+
+  host-compatibility:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      SILLYTAVERN_ROOT: ${{ github.workspace }}/_host/SillyTavern
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v6
+        with:
+          repository: SillyTavern/SillyTavern
+          ref: bc660b8b9113ad0bf295cdf578d95e81a810f4e7
+          path: _host/SillyTavern
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+      - name: Verify pinned host sources
+        run: |
+          for source in \
+            public/scripts/extensions.js \
+            public/scripts/openai.js \
+            public/script.js \
+            public/scripts/chats.js \
+            public/scripts/extensions/regex/engine.js; do
+            if [ ! -f "$SILLYTAVERN_ROOT/$source" ]; then
+              printf 'Missing pinned SillyTavern source: %s\n' "$source" >&2
+              exit 1
+            fi
+          done
+      - run: node --test tests/host-compatibility.test.mjs tests/host-prompt.test.mjs

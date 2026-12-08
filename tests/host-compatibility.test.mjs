@@ -10,10 +10,15 @@ import { buildHistoryCoverage, buildChatHistoryReplacement } from '../history-bu
 import { reconcileNativeVisibility } from '../native-visibility.js';
 import { publishDryRunPrompts, clearDryRunPrompts } from '../prompt-bridge.js';
 
-const hostRoot = process.env.SILLYTAVERN_ROOT || fileURLToPath(new URL('../../../SillyTavern/', import.meta.url));
+const configuredHostRoot = process.env.SILLYTAVERN_ROOT;
+const hostRoot = configuredHostRoot || fileURLToPath(new URL('../../../SillyTavern/', import.meta.url));
 async function optionalSource(relative) {
     try { return await readFile(resolve(hostRoot, relative), 'utf8'); }
-    catch (error) { if (error.code === 'ENOENT' || error.code === 'EACCES') return null; throw error; }
+    catch (error) {
+        if (error.code !== 'ENOENT' && error.code !== 'EACCES') throw error;
+        if (configuredHostRoot) throw new Error('Configured SillyTavern source is unavailable: ' + resolve(hostRoot, relative));
+        return null;
+    }
 }
 const extensionSource = await optionalSource('public/scripts/extensions.js');
 const openaiSource = await optionalSource('public/scripts/openai.js');
