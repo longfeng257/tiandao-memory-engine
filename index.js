@@ -48,7 +48,7 @@ import {
     getRuntimeDiagnostics,
     sanitizeSummaryFlourish,
     resolveStateUpdateMode, getStateLedgerCursor, getStateLedgerAtMessage, ensureLiveStateStorage,
-    recordStateLedger, applyStateChanges, extractStateChanges, formatCharacterGrowth, characterDisplayName,
+    recordStateLedger, applyStateChanges, extractStateChanges, normalizeCharacterAppearance, formatCharacterGrowth, characterDisplayName,
     embedArchivedRawVectors, rawVectorMemoryActive, getRawVectorStats, getEmbeddingVectors, extractLongTermFacts,
 } from "./memory-engine.js";
 import { getActiveFacts, editFact, deleteFact, buildFactSource } from "./long-term-memory.js";
@@ -5059,10 +5059,16 @@ function buildLedgerHtml(memoryData, freshness = getLedgerFreshness(memoryData),
         const aliasHtml = displayAliases.length > 0
             ? `<div class="tiandao-char-alias">别名/称号: ${displayAliases.map(escapeHTML).join("，")}</div>`
             : "";
+        const appearance = normalizeCharacterAppearance(info);
         const growthEntries = formatCharacterGrowth(info, chars);
         const growthHtml = growthEntries.length ? `<details class="tiandao-char-growth"><summary>长期成长 · ${growthEntries.length} 项</summary>${growthEntries.map(entry => `
-            <div class="tiandao-char-prop"><b>${escapeHTML(entry.label)}</b>: ${escapeHTML(entry.state)}
-                <div class="tiandao-char-alias">依据：${escapeHTML(entry.evidence)}${entry.sourceRound ? `（第 ${escapeHTML(entry.sourceRound)} 轮确认）` : ""}</div>
+            <div class="tiandao-char-growth-entry">
+                <div class="tiandao-char-prop"><b>${escapeHTML(entry.label)}</b>: ${escapeHTML(entry.state)}</div>
+                <details class="tiandao-char-growth-evidence">
+                    <summary>依据与确认轮次</summary>
+                    <div class="tiandao-char-growth-source">依据：${escapeHTML(entry.evidence)}</div>
+                    ${entry.sourceRound ? `<div class="tiandao-char-growth-source">第 ${escapeHTML(entry.sourceRound)} 轮确认</div>` : ""}
+                </details>
             </div>`).join("")}</details>` : "";
         const away = info.present === false;
         const initial = escapeHTML(Array.from(String(displayName || "?"))[0] || "?");
@@ -5090,8 +5096,9 @@ function buildLedgerHtml(memoryData, freshness = getLedgerFreshness(memoryData),
                 </button>
                 <div id="${bodyId}" class="tiandao-char-body" ${characterExpanded ? "" : "hidden"}>
                     ${aliasHtml}
-                    <div class="tiandao-char-prop"><b>状态行动</b>: ${escapeHTML(info.statusAndAction || "平静")}</div>
-                    <div class="tiandao-char-prop"><b>当前衣着</b>: ${escapeHTML(info.wear || "常规穿戴")}</div>
+                    <div class="tiandao-char-prop"><b>身体状态</b>: ${escapeHTML(appearance.bodyStatus || "未记录")}</div>
+                    <div class="tiandao-char-prop"><b>当前行动</b>: ${escapeHTML(appearance.statusAndAction || "无持续行动")}</div>
+                    <div class="tiandao-char-prop"><b>当前衣着</b>: ${escapeHTML(appearance.wear || "未记录")}</div>
                     ${viewHtml}
                     ${growthHtml}
                     ${itemHtml}

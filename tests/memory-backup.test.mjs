@@ -23,6 +23,10 @@ const makeMemory = (time = "清晨") => {
     return memory;
 };
 const makeEntry = () => ({ level: 0, id: "entry", text: "门开了", roundRange: "1", startMessageId: 0, endMessageId: 1 });
+const makeGrowth = (count, start = 0) => Array.from({ length: count }, (_, index) => ({
+    key: "判断-" + (start + index), dimension: "cognition", target: "",
+    state: "在方面 " + (start + index) + " 先核实依据", evidence: "明确承诺核对相关事实。", sourceRound: 1,
+}));
 
 function makeHarness({ readsThrow = false, readbackUnavailable = false } = {}) {
     function makeContext(chatId = "test") {
@@ -141,6 +145,81 @@ test("versioned backups round trip with the export time and advisory chat signat
     assert.deepEqual(parsed, { memory, sourceVerified: true });
     assert.notEqual(parsed.memory.stateLedger, memory.stateLedger);
     assert.equal(backup.parseMemoryBackup(text, recovery.recoveryChatSignature(makeChat("门关上了"))).sourceVerified, false);
+});
+
+test("backups round trip accumulated growth beyond 100 in current, archived and live ledgers", () => {
+    const memory = makeMemory();
+    const snapshots = [];
+    for (let round = 1; round <= 2; round++) {
+        const ledger = engine.mergeStateLedger(memory.stateLedger, { characters: {
+            苏晚: { growth: makeGrowth(round === 1 ? 100 : 25, round === 1 ? 0 : 100) },
+        } }, round);
+        engine.recordStateLedger(memory, { endMessageId: round * 2 - 1, roundNumber: round }, ledger);
+        snapshots.push(structuredClone(ledger));
+        const item = { ...makeEntry(), id: "growth-" + round, roundRange: String(round),
+            startMessageId: round * 2 - 2, endMessageId: round * 2 - 1,
+            ...(round === 1 ? { postStateSnapshot: structuredClone(ledger) }
+                : { postStateDelta: structuredClone(memory.stateSync.entries.at(-1).postStateDelta) }),
+        };
+        memory.levels[0].push(item);
+        memory.archivePool.push(item);
+        memory.lastProcessedRound = round;
+        memory.lastProcessedMessageId = item.endMessageId;
+    }
+    const expected = snapshots[1].characters.苏晚.growth;
+    assert.equal(expected.length, 125);
+    const text = JSON.stringify(backup.createMemoryBackup(memory, "fictional-growth-fixture", 100));
+    const parsed = backup.parseMemoryBackup(text, "fictional-growth-fixture");
+    assert.equal(parsed.sourceVerified, true);
+    assert.deepEqual(parsed.memory.stateLedger.characters.苏晚.growth, expected);
+    assert.deepEqual(engine.resolveStateLedgerAfterEntry(parsed.memory, parsed.memory.archivePool[1]).characters.苏晚.growth, expected);
+    assert.deepEqual(engine.getStateLedgerAtMessage(parsed.memory, 1).ledger.characters.苏晚.growth, snapshots[0].characters.苏晚.growth);
+    const archiveOnly = JSON.parse(text).memory;
+    archiveOnly.stateSync = null;
+    const restoredArchive = backup.parseMemoryBackup(JSON.stringify(archiveOnly), "").memory;
+    assert.deepEqual(engine.resolveStateLedgerAfterEntry(restoredArchive, restoredArchive.archivePool[1]).characters.苏晚.growth, expected);
+    const again = backup.parseMemoryBackup(JSON.stringify(backup.createMemoryBackup(parsed.memory, "fictional-growth-fixture", 101)), "fictional-growth-fixture");
+    assert.deepEqual(again.memory.stateLedger.characters.苏晚.growth, expected);
+});
+
+test("strict backup validation checks malformed growth after entry 100 in every stored ledger", () => {
+    const facts = makeGrowth(125);
+    const valid = { ...facts.at(-1), key: "尾部判断" };
+    const invalid = [null, [], {},
+        { ...valid, key: "" }, { ...valid, key: 7 },
+        { ...valid, dimension: "unknown" }, { ...valid, dimension: ["cognition"] },
+        { ...valid, state: " " }, { ...valid, state: {} },
+        { ...valid, evidence: "" }, { ...valid, evidence: [] },
+        { ...valid, target: null }, { ...valid, target: 7 },
+        { ...valid, dimension: "relationship", target: "" },
+        { ...valid, execute: "unsupported" },
+        { ...valid, sourceRound: -1 }, { ...valid, sourceRound: 1.5 },
+        { ...valid, sourceRound: "2" }, { ...valid, sourceRound: Number.MAX_SAFE_INTEGER + 1 },
+    ];
+    const stores = [
+        (memory, ledger) => { memory.stateLedger = ledger; },
+        (memory, ledger) => { memory.archivePool = [{ ...makeEntry(), postStateSnapshot: ledger }]; },
+        (memory, ledger) => { memory.levels[0] = [{ ...makeEntry(), postStateSnapshot: ledger }]; },
+        (memory, ledger) => { memory.stateSync = { version: 1, base: { round: 0, endMessageId: -1, ledger }, entries: [] }; },
+        (memory, ledger) => { memory.stateSync = { version: 1, base: { round: 0, endMessageId: -1, ledger: {} },
+            entries: [{ round: 1, endMessageId: 1, postStateSnapshot: ledger }] }; },
+    ];
+    for (const store of stores) {
+        const validMemory = makeMemory();
+        store(validMemory, { characters: { 苏晚: { growth: facts } } });
+        assert.doesNotThrow(() => backup.parseMemoryBackup(JSON.stringify(validMemory), ""));
+        for (const tail of invalid) {
+            const memory = makeMemory();
+            store(memory, { characters: { 苏晚: { growth: [...facts, tail] } } });
+            assert.throws(() => backup.parseMemoryBackup(JSON.stringify(memory), ""), /角色成长|sourceRound/);
+        }
+    }
+    for (const fields of [{ importance: "invalid" }, { importanceReason: [] }, { named: "yes" },
+        { location: 7 }, { inventory: [{}] }, { present: "yes" }, { lastSeenRound: -1 }]) {
+        const memory = makeMemory();
+        memory.stateLedger.characters.苏晚 = { growth: facts, ...fields };
+        assert.throws(() => backup.parseMemoryBackup(JSON.stringify(memory), ""));
+    }
 });
 
 test("legacy bare memory keeps omitted defaults and remains source-unverified", () => {

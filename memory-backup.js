@@ -50,7 +50,7 @@ function validateLedger(value, path) {
             for (const key of ["present", "viewTargetVisible"]) optional(info, key, isBoolean, field);
             for (const key of ["lastSeenRound", "viewSeenRound"]) optional(info, key, isInt, field);
             try {
-                normalizeCharacterMemory(info, { strict: true });
+                normalizeCharacterMemory(info, { strict: true, maxGrowthEntries: Infinity });
             } catch (error) {
                 throw new Error(`${field}：${error.message}`);
             }

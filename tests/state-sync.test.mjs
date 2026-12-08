@@ -45,6 +45,57 @@ test('protocol instructions are explicit about deltas, physical identity and con
     assert.match(prompt, /<details hidden data-suwei-state="1">/);
 });
 
+test('state instructions require exact snapshot identities within the existing protocol schema', () => {
+    for (const mainResponse of [false, true]) {
+        const prompt = buildStateUpdateInstruction(5, mainResponse);
+        for (const text of ['账本人物键（更新时沿用）', 'characters 使用该 JSON 人物键', 'growth/growthRemove 精确沿用标识的 key、dimension、target', '不用显示名或展示标签替代']) {
+            assert.ok(prompt.includes(text), text);
+        }
+        const schema = JSON.parse(prompt.split('示例结构中的说明文字不是剧情事实，不得照抄：')[1].split('\n')[0]);
+        assert.deepEqual(Object.keys(schema), ['version', 'baseRound', 'changes']);
+        assert.equal(schema.version, 1);
+        assert.equal(schema.baseRound, 5);
+        assert.deepEqual(Object.keys(Object.values(schema.changes.characters)[0].growthRemove[0]), ['key', 'dimension', 'target']);
+    }
+});
+
+test('a growth selector read from the injected snapshot removes only its exact stored identity', () => {
+    const memory = fixture(), characterKey = '人物-7', target = '导师-1', otherTarget = '姐姐-1';
+    const growth = [
+        { key: '信任', dimension: 'relationship', target },
+        { key: '信任', dimension: 'relationship', target: otherTarget },
+        { key: '服从', dimension: 'relationship', target },
+        { key: '信任', dimension: 'cognition', target: '' },
+        { key: '信任', dimension: 'values', target: '' },
+    ].map(entry => ({ ...entry, state: '遇事先核实再行动', evidence: '明确表示今后先核查。' }));
+    advance(memory, 1, { characters: {
+        [characterKey]: { canonicalName: '林遥', growth },
+        [target]: { canonicalName: '沈砚' },
+        [otherTarget]: { canonicalName: '苏晴' },
+    } });
+    const chat = [{ is_user: true, mes: '问起往后的打算' }, { is_user: false, mes: '她决定先核查。' }, { is_user: true, mes: '继续交谈' }];
+    const before = JSON.stringify(memory);
+    const plan = buildChatHistoryReplacement(memory, chat, chat, { ...SETTINGS, stateUpdateMode: 'main_response' }, [], characterKey, { generationType: 'normal' });
+    const snapshot = plan.messages.find(message => message.extra?.suwei_kind === 'ledger');
+    const identity = snapshot.mes.match(/账本人物键（更新时沿用）: ([^\n]+)/);
+    assert.ok(identity, '账本快照应提供更新用的 JSON 人物键');
+    const storedKey = JSON.parse(identity[1]);
+    const selectors = [...snapshot.mes.matchAll(/；更新标识: (\{[^\n]*\})/g)].map(match => JSON.parse(match[1]));
+    assert.equal(storedKey, characterKey);
+    assert.deepEqual(selectors, growth.map(({ key, dimension, target }) => ({ key, dimension, target })));
+    assert.match(snapshot.mes, /\*\*【林遥】\*\*/);
+    assert.match(snapshot.mes, /长期成长·关系与信任 · 沈砚/);
+    const response = readMainResponseState('她纠正了对导师的旧判断。' + block(patch({ characters: {
+        [storedKey]: { growthRemove: [selectors[0]] },
+    } }, snapshot.extra.suwei_source_round)));
+    const next = applyStateChanges(memory.stateLedger, response, 2);
+    assert.deepEqual(next.characters[characterKey].growth, memory.stateLedger.characters[characterKey].growth.slice(1));
+    assert.deepEqual(Object.keys(next.characters), Object.keys(memory.stateLedger.characters));
+    for (const key of ['甲', target, otherTarget]) assert.deepEqual(next.characters[key], memory.stateLedger.characters[key]);
+    assert.equal(Object.hasOwn(next.characters[characterKey], 'growthRemove'), false);
+    assert.equal(JSON.stringify(memory), before);
+});
+
 test('incremental changes retain 250 items and mutate only explicitly changed physical objects', () => {
     const memory = fixture(), inventory = Array.from({ length: 250 }, (_, i) => '钥匙编号' + i);
     memory.stateLedger.characters.甲.inventory = inventory;

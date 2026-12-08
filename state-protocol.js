@@ -93,12 +93,20 @@ export function readMainResponseState(value) {
     return parseStateUpdateJson(last[1]);
 }
 
+export const CURRENT_CHARACTER_STATE_RULES = [
+    '当前身体状态、行动和衣着分开保存：bodyStatus 只写仍有效的伤痕、疼痛、疲劳等身体事实；statusAndAction 只写此刻可观察、仍在持续的动作；wear 只写当前实际穿戴及衣物自身状态，不夹带皮肤勒痕、伤势或行动。',
+    '这三个字段都表示当前完整结果，不是历史流水。变化时整体替换为本段结束时仍有效的内容，同一状态或同件衣物只写一次，不把旧描述追加在后面。省略字段表示保留；明确结束的行动或消退的身体状态要从新值中去掉，全部结束时返回空字符串 "" 清空。不要因暂时没提及或仅经过若干轮，就猜测伤势已经恢复。',
+    '例如 wear="赤裸"、bodyStatus="手腕处有勒痕"；明确勒痕完全消退后返回 bodyStatus=""。wear="" 仅表示清除已有衣着记录，明确赤裸时写 "赤裸"；没有依据不能把未记录当作赤裸或身体健康。',
+    '同一件衣物沿用稳定名称，穿戴清单中每件写一项，按顿号分隔；衣物颜色、编号等实物差异必须保留。穿脱、转交和重穿要在 wear 与卸下记录中反映本段结束时的最终结果，不能同时把同件物品写为已穿和已脱。',
+].join('\n');
+
 export function buildStateUpdateInstruction(baseRound = 0, mainResponse = false) {
     const schema = JSON.stringify({ version: 1, baseRound, changes: {
         time: '仅明确变化时填写', characters: { '沿用账本人物名': {
             canonicalName: '仅正文明确揭示或确认姓名时更新，键名沿用旧档', importance: 'supporting', importanceReason: '仅写值得跨轮追踪的具体剧情依据', named: true,
-            growth: [{ key: '沿用该方面的稳定名称', dimension: 'cognition', target: '', state: '已成立的当前判断方式', evidence: '本段明确对话或持续行为依据' }],
-            location: '仅变化时填写', locationEvidence: '本段支持新地点的原文短句', addressing: '稳定的自称/说话者对对象称呼关系', addressingEvidence: '本段支持称呼变化的原文对话', statusAndAction: '只写可观察的事实', wear: '变化时填写身上实际穿着的完整衣着',
+            growth: [{ key: '沿用该方面的稳定名称', dimension: 'cognition', target: '', state: '简洁的当前判断方式，不追加成长经过', evidence: '本段明确对话或持续行为依据' }],
+            growthRemove: [{ key: '需移除的旧项稳定名称', dimension: 'cognition', target: '' }],
+            location: '仅变化时填写', locationEvidence: '本段支持新地点的原文短句', addressing: '稳定的自称/说话者对对象称呼关系', addressingEvidence: '本段支持称呼变化的原文对话', bodyStatus: '当前仍有效的身体状态，全部消退时用空字符串清空', statusAndAction: '当前仍在持续的可观察行动，结束时清空', wear: '变化时填写身上实际穿着的完整衣着',
             inventoryAdd: ['新增非穿戴类道具，或同一道具的最新描述'], inventoryRemove: ['明确消耗、丢弃或转交的道具名'],
             removedItemsLockAdd: ['本段脱下的衣物或摘下的饰品及最新去向'], removedItemsLockRemove: ['明确重穿、重戴或转交的物品名'],
         } }, todosAdd: ['需要跨轮跟进的约定'], todosComplete: ['已完成约定的原文或 id'],
@@ -111,7 +119,9 @@ export function buildStateUpdateInstruction(baseRound = 0, mainResponse = false)
         '地点只在原文明示当前所在或明确迁移时更新；已有来源依据的地点不能被无证据的新值覆盖，locationEvidence 填本段原文短句。',
         'addressing 记录稳定自称与说话者—对象称呼关系；身份别名另存 aliases。已有称呼不能因一次措辞漂移而更改，修改必须附 addressingEvidence 原文对话。',
         '发言署名不代表剧情身份；追踪实际出场人物，也保留虽未出场但有明确持续关系和后续可用事实的场外人物；不创建旁白、系统或占位人物。',
-        'characters 使用既有人物键名；仅符合收录条件的新人物可新增。可用标量字段：canonicalName、location、locationEvidence、addressing、addressingEvidence、statusAndAction、wear、viewTarget、viewTargetVisible、present、importance、importanceReason、named；aliases 可用字符串数组；growth 只填写有依据的新状态或变化项。',
+        'characters 使用既有人物键名；仅符合收录条件的新人物可新增。可用标量字段：canonicalName、location、locationEvidence、addressing、addressingEvidence、bodyStatus、statusAndAction、wear、viewTarget、viewTargetVisible、present、importance、importanceReason、named；aliases 可用字符串数组；growth 只填写有依据的新状态或变化项；growthRemove 精确指定被替代、重复或失效的旧成长。',
+        '快照含“账本人物键（更新时沿用）”及“更新标识”时，characters 使用该 JSON 人物键；growth/growthRemove 精确沿用标识的 key、dimension、target，不用显示名或展示标签替代。',
+        CURRENT_CHARACTER_STATE_RULES,
         CHARACTER_MEMORY_RULES,
         '物品增删使用 inventoryAdd、inventoryRemove、removedItemsLockAdd、removedItemsLockRemove；转交时分别更新双方。当同角色下存在多个同类物品（如不同编号、颜色的手机或戒指）时，删除或解锁指令必须附带区分信息，禁止只写裸名。重新穿戴时把物品写入 removedItemsLockRemove 并更新 wear；整套换装时 wear 写新衣着即可，上一身脱下的衣物由插件自动清除。',
         '私下所见只写对应角色的 viewTarget，禁止写入其他角色；不推测心理，不写氛围、升华、尚未回应或等待玩家。',

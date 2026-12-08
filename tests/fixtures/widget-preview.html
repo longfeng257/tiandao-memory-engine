@@ -24,7 +24,24 @@ const makeContext = id => {
  memory.archivePool[0].pinned=true;
  memory.lastProcessedRound=14;memory.lastProcessedMessageId=27;
  applyFactChanges(memory,[{op:"add",text:"铜钥匙由林舟的祖父铸造，钥匙柄刻着北岸渡口的旧纹章。",subjects:["林舟","旅人"],storyTime:"旅人抵达前"}],{kind:"history",roundRange:"1",startMessageId:0,endMessageId:1,signature:"fixture-key-"+id});
- memory.stateLedger={time:"次日清晨",characters:{旅人:{location:"城门",wear:"布衣",statusAndAction:"等待",inventory:["铜钥匙"],removedItemsLock:[],present:true,importance:"core",importanceReason:"玩家持续扮演的旅人",growth:[{key:"人生阶段",dimension:"lifeStage",target:"",state:"成年，已独自离乡旅行",evidence:"开场说明已成年并独自出发。",sourceRound:1},{key:"处理承诺",dimension:"values",target:"",state:"倾向先核实约定的代价，再作出承诺",evidence:"归还钥匙后，主动询问新约定的条件。",sourceRound:14}]},守卫:{canonicalName:"林舟",aliases:["守卫"],named:true,importance:"supporting",importanceReason:"持续与旅人追查失踪者并保管关键线索",location:"城门",statusAndAction:"等待旅人归还铜钥匙",present:true},路人甲:{named:false,importance:"incidental",importanceReason:"只在城门口短暂路过",location:"城门",present:true}},todosAndPromises:[{id:"promise",text:"把铜钥匙还给守卫",completed:false}]};
+ memory.stateLedger={
+  time:"次日清晨",
+  characters:{
+   旅人:{
+    location:"城门",bodyStatus:"左前臂擦伤已包扎，长途步行后仍有些疲惫",statusAndAction:"在城门查看前往北岸渡口的地图",wear:"靛蓝短外套、灰色长裤，左腕系着旧布带",
+    inventory:["铜钥匙"],removedItemsLock:[],present:true,importance:"core",importanceReason:"玩家持续扮演的旅人",
+    growth:[
+     {key:"人生阶段",dimension:"lifeStage",target:"",state:"成年，已独自离乡旅行",evidence:"开场说明已成年并独自出发。",sourceRound:1},
+     {key:"处理承诺",dimension:"values",target:"",state:"先核实约定的代价，再作出承诺",evidence:"旅人准备归还钥匙时，没有立刻答应新的请求，而是逐项询问条件，并请守卫说明不履约会影响谁。双方确认责任后，旅人才答应同行。",sourceRound:14},
+     {key:"核对线索",dimension:"cognition",target:"",state:"遇到矛盾线索时先比对记录",evidence:"旅人发现城门登记与渡口记录的时间不一致，带着两份记录当面核对，确认抄写错误后才确定路线。",sourceRound:12},
+     {key:"与守卫协作",dimension:"relationship",target:"守卫",state:"愿与林舟共享已核实的线索",evidence:"林舟按约保管旧地图并交还原件。旅人随后主动拿出自己的记录，与他一起核对失踪者的行程。",sourceRound:14}
+    ]
+   },
+   守卫:{canonicalName:"林舟",aliases:["守卫"],named:true,importance:"supporting",importanceReason:"持续与旅人追查失踪者并保管关键线索",location:"城门",bodyStatus:"右手掌擦伤已包扎",statusAndAction:"指着地图说明渡口路线",wear:"深灰制服、皮靴，佩戴铜制徽章",present:true},
+   路人甲:{named:false,importance:"incidental",importanceReason:"只在城门口短暂路过",location:"城门",present:true}
+  },
+  todosAndPromises:[{id:"promise",text:"把铜钥匙还给守卫",completed:false}]
+ };
  const listeners=new Map();
  const ctx={name1:"旅人",name2:"守卫",chat,chatId:id,characterId:0,characters:[{avatar:"fixture.png"}],getRequestHeaders:()=>({"X-CSRF-Token":"local-fixture"}),chatMetadata:{tiandao_memory:memory},extensionSettings:{"tiandao-memory-engine":{...DEFAULT_SETTINGS,longTermMemory:true,autoSummarizePerTurn:false,enableRetrieval:false,autoHideOldMessages:true}},eventTypes:{CHAT_CHANGED:"chat_changed",MESSAGE_EDITED:"message_edited",MESSAGE_SWIPED:"message_swiped",MESSAGE_DELETED:"message_deleted"},eventSource:{on:(name,fn)=>listeners.set(name,fn)},getCurrentChatId:()=>id,saveSettingsDebounced:()=>{},saveMetadata:async()=>{if(failSave)throw Error("测试保存失败");persisted.set(id,structuredClone(ctx.chatMetadata));log();},setExtensionPrompt:(key,text)=>{ctx.injected=text;log();}};
  persisted.set(id,structuredClone(ctx.chatMetadata));

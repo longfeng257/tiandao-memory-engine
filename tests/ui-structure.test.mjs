@@ -151,6 +151,16 @@ test("character cards expose away state and alias styles", () => {
     assert.match(styleSource, /\.tiandao-char-card\.tiandao-char-away/);
 });
 
+test("character state and growth text wrap naturally within narrow cards", () => {
+    for (const selector of ["tiandao-char-prop", "tiandao-char-growth"]) {
+        const rules = styleSource.match(new RegExp(`\\.${selector}\\s*\\{([^}]+)\\}`))?.[1];
+        assert.ok(rules, `${selector} has wrapping rules`);
+        assert.match(rules, /min-width:\s*0;/);
+        assert.match(rules, /overflow-wrap:\s*anywhere;/);
+        assert.match(rules, /word-break:\s*normal;/);
+    }
+});
+
 test("character private views are escaped and injected as isolated data", () => {
     assert.match(indexSource, /escapeHTML\(info\.viewTarget\)/);
     assert.match(indexSource, /escapeHTML\(info\.viewSeenRound\)/);

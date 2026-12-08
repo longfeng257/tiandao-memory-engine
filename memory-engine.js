@@ -2,7 +2,7 @@ import { normalizeLongTermFacts, normalizeFactVectors, getActiveFacts, applyFact
 export { getActiveFacts, applyFactChanges, validateFactChanges, factSignature, buildFactSource, editFact, deleteFact, mergeFactSources, revokeFactSource } from "./long-term-memory.js";
 import { cleanMessageText, createPromptTextReader, isStoryMessage } from "./host-prompt.js";
 export { cleanMessageText } from "./host-prompt.js";
-import { buildStateUpdateInstruction, parseStateUpdateJson, stripStateUpdateBlocks } from "./state-protocol.js";
+import { buildStateUpdateInstruction, parseStateUpdateJson, stripStateUpdateBlocks, CURRENT_CHARACTER_STATE_RULES } from "./state-protocol.js";
 import { safeParseJSON, SUMMARY_FACTS_ONLY_RULE, sanitizeSummaryFlourish } from "./summary-sanitizer.js";
 export { safeParseJSON, SUMMARY_FACTS_ONLY_RULE, sanitizeSummaryFlourish } from "./summary-sanitizer.js";
 import {
@@ -50,7 +50,7 @@ export {
     reconcileRawVectorsAfterDeletion,
 } from "./raw-vectors.js";
 
-import { CHARACTER_MEMORY_RULES, CHARACTER_CONTINUITY_RULES, normalizeCharacterMemory, normalizeGrowth, mergeGrowth, shouldTrackCharacter, formatCharacterGrowth, rebaseGrowthStorage, isGenericCharacterAlias, characterDisplayName } from "./character-memory.js";
+import { CHARACTER_MEMORY_RULES, CHARACTER_CONTINUITY_RULES, normalizeCharacterMemory, normalizeGrowth, normalizeGrowthRemovals, mergeGrowth, shouldTrackCharacter, formatCharacterGrowth, rebaseGrowthStorage, isGenericCharacterAlias, characterDisplayName } from "./character-memory.js";
 export { formatCharacterGrowth, characterDisplayName } from "./character-memory.js";
 
 /**
@@ -361,6 +361,21 @@ function buildStateDelta(previous, next) {
     return { t: "v", v: deepClone(next) };
 }
 
+function buildCurrentStateDelta(previous, next) {
+    const delta = buildStateDelta(previous, next);
+    if (delta.t !== "o") return delta;
+    const characters = delta.v.characters;
+    if (characters && characters.t !== "o") return delta;
+    for (const [name, info] of Object.entries(next.characters || {})) {
+        const patch = delta.v.characters ||= { t: "o", v: {} };
+        const character = patch.v[name] ||= { t: "o", v: {} };
+        // New records must carry migrated body state across legacy mixed-text keyframes.
+        // An empty string is equally authoritative and must survive replay.
+        if (character.t === "o") character.v.bodyStatus = { t: "v", v: info.bodyStatus };
+    }
+    return delta;
+}
+
 function applyStateDelta(base, delta) {
     if (!delta) return deepClone(base);
     if (delta.t === "v") return deepClone(delta.v);
@@ -434,14 +449,15 @@ function normalizeLiveStateStorage(value) {
     const baseEnd = value.base.endMessageId;
     const baseRound = value.base.round;
     if (!Number.isInteger(baseEnd) || baseEnd < -1 || !Number.isInteger(baseRound) || baseRound < 0) return null;
-    const base = { endMessageId: baseEnd, round: baseRound, ledger: normalizeStateLedger(value.base.ledger), sourceFingerprint: String(value.base.sourceFingerprint || "").slice(0, 500) };
+    // Legacy keyframes must retain mixed text until their legacy deltas have been replayed.
+    const base = { endMessageId: baseEnd, round: baseRound, ledger: normalizeStateLedger(value.base.ledger, { preserveLegacyAppearance: true }), sourceFingerprint: String(value.base.sourceFingerprint || "").slice(0, 500) };
     const entries = [];
     let end = baseEnd, round = baseRound;
     for (const item of Array.isArray(value.entries) ? value.entries : []) {
         if (!isPlainObject(item) || !Number.isInteger(item.endMessageId) || item.endMessageId <= end
             || !Number.isInteger(item.round) || item.round <= round) break;
         const record = { endMessageId: item.endMessageId, round: item.round, sourceFingerprint: String(item.sourceFingerprint || "").slice(0, 500) };
-        if (isPlainObject(item.postStateSnapshot)) record.postStateSnapshot = normalizeStateLedger(item.postStateSnapshot);
+        if (isPlainObject(item.postStateSnapshot)) record.postStateSnapshot = normalizeStateLedger(item.postStateSnapshot, { preserveLegacyAppearance: true });
         else if (item.postStateDelta) {
             record.postStateDelta = sanitizeStateDelta(item.postStateDelta);
             if (!record.postStateDelta) break;
@@ -505,7 +521,7 @@ export function recordStateLedger(memory, turn, ledger) {
     const next = normalizeStateLedger(ledger);
     const record = { endMessageId: turn.endMessageId, round: turn.roundNumber, sourceFingerprint: String(turn.sourceFingerprint || "").slice(0, 500) };
     if (turn.roundNumber % STATE_KEYFRAME_INTERVAL === 0) record.postStateSnapshot = deepClone(next);
-    else record.postStateDelta = buildStateDelta(memory.stateLedger, next) || { t: "o", v: {} };
+    else record.postStateDelta = buildCurrentStateDelta(memory.stateLedger, next);
     sync.entries.push(record);
     sync.lastError = null;
     memory.stateLedger = next;
@@ -540,17 +556,19 @@ export function applyStateChanges(previous, payload, roundNumber = 0) {
         if (!Array.isArray(value) || value.some(item => typeof item !== 'string' || !item.trim())) throw Error(label + '必须为非空文本数组');
         return value;
     };
-    const scalars = ['canonicalName', 'location', 'locationEvidence', 'addressing', 'addressingEvidence', 'statusAndAction', 'wear', 'viewTarget', 'viewTargetVisible', 'present'];
+    const scalars = ['canonicalName', 'location', 'locationEvidence', 'addressing', 'addressingEvidence', 'bodyStatus', 'statusAndAction', 'wear', 'viewTarget', 'viewTargetVisible', 'present'];
     const itemFields = ['inventoryAdd', 'inventoryRemove', 'removedItemsLockAdd', 'removedItemsLockRemove'];
     const chars = { ...(previous.characters || {}) };
     const knownChars = { ...chars };
+    const identityChars = characterIdentityIndex(chars, patch.characters);
     const existingKeys = new Set(Object.keys(chars));
     for (const [name, change] of Object.entries(patch.characters || {})) {
         if (!isSafeObjectKey(name) || !name.trim() || !isPlainObject(change)
-            || Object.keys(change).some(key => ![...scalars, ...itemFields, 'aliases', 'importance', 'importanceReason', 'named', 'growth'].includes(key))) throw Error('人物变更字段无效');
+            || Object.keys(change).some(key => ![...scalars, ...itemFields, 'aliases', 'importance', 'importanceReason', 'named', 'growth', 'growthRemove'].includes(key))) throw Error('人物变更字段无效');
         const key = findCharacterKey(knownChars, name, change) || name;
         const old = knownChars[key] || {};
         const incoming = { present: old.present !== false, ...normalizeCharacterMemory(change, { strict: true }) };
+        if (change.growthRemove !== undefined) incoming.growthRemove = normalizeGrowthRemovals(change.growthRemove, { strict: true });
         for (const field of scalars) if (change[field] !== undefined) {
             const type = ['viewTargetVisible', 'present'].includes(field) ? 'boolean' : 'string';
             if (typeof change[field] !== type) throw Error('人物字段类型无效：' + field);
@@ -562,7 +580,7 @@ export function applyStateChanges(previous, payload, roundNumber = 0) {
         incoming.inventory = uniqueLedgerItems([...filterRemovedLedgerItems(old.inventory || [], removeTargets), ...list(change.inventoryAdd, 'inventoryAdd')]);
         incoming.removedItemsLock = list(change.removedItemsLockAdd, 'removedItemsLockAdd');
         incoming.unlockedItems = unlock;
-        const merged = mergeCharacterRecord(key, old, incoming, name, roundNumber, existingKeys.has(key) ? previous.characters[key] : null);
+        const merged = mergeCharacterRecord(key, old, incoming, name, roundNumber, existingKeys.has(key) ? previous.characters[key] : null, identityChars);
         knownChars[key] = merged;
         if (shouldTrackCharacter(key, merged, { existing: existingKeys.has(key) })) chars[key] = merged;
         else delete chars[key];
@@ -880,7 +898,7 @@ function sanitizeMemoryEntry(item, expectedLevel = null) {
         if (item[key] !== undefined && (!Number.isInteger(item[key]) || item[key] < (key === "stateRound" ? 0 : -1))) delete item[key];
     }
     if (item.postStateSnapshot !== undefined) {
-        item.postStateSnapshot = normalizeStateLedger(item.postStateSnapshot);
+        item.postStateSnapshot = normalizeStateLedger(item.postStateSnapshot, { preserveLegacyAppearance: true });
     }
     if (item.postStateDelta !== undefined) {
         item.postStateDelta = sanitizeStateDelta(item.postStateDelta);
@@ -1989,6 +2007,7 @@ export function reconcileMemoryAfterMessageDeletion(
             - numOr(b.endMessageId, parseRoundRange(b.roundRange).end)
         );
     const oldRanges = new Map(oldL0.map(item => [item, parseRoundRange(item.roundRange)]));
+    const oldGrowthStorage = new Map(oldL0.map(item => [item, item.postStateSnapshot || item.postStateDelta]));
     const retained = [];
     const retainedSet = new Set();
     const verifiedSet = new Set();
@@ -2103,12 +2122,16 @@ export function reconcileMemoryAfterMessageDeletion(
         }
         return mappedGrowthRounds.get(round);
     };
-    const precedingGrowth = new Map();
-    for (const item of retained) {
-        rebaseGrowthStorage(item.postStateSnapshot || item.postStateDelta, mapGrowthRound, precedingGrowth);
+    const precedingGrowth = new Map(), sourceGrowth = new Map();
+    for (const item of oldL0) {
+        // Read the original transition before restoring growth into the surviving record.
+        const previousSourceGrowth = new Map(sourceGrowth);
+        rebaseGrowthStorage(oldGrowthStorage.get(item), mapGrowthRound, null, [], sourceGrowth);
+        if (retainedSet.has(item)) rebaseGrowthStorage(item.postStateSnapshot || item.postStateDelta,
+            mapGrowthRound, precedingGrowth, [], previousSourceGrowth);
     }
-    rebaseGrowthStorage(memoryData.stateLedger, mapGrowthRound, precedingGrowth);
-    rebaseGrowthStorage(previousState, mapGrowthRound, precedingGrowth);
+    rebaseGrowthStorage(memoryData.stateLedger, mapGrowthRound, new Map(precedingGrowth), [], new Map(sourceGrowth));
+    rebaseGrowthStorage(previousState, mapGrowthRound, new Map(precedingGrowth), [], new Map(sourceGrowth));
     memoryData.archivePool = retained;
     if (reconcileRawVectorsAfterDeletion(memoryData, previous, current, cutoff, removedCount)) changed = true;
 
@@ -2224,10 +2247,12 @@ function sanitizeBoundedJsonValue(value, depth = 0, path = []) {
     }
     if (typeof value === "string") return value.slice(0, 4000);
     if (Array.isArray(value)) {
-        // Item arrays can exceed 100 in large cards, including inside replacement deltas.
-        if (path.length === 3 && path[0] === "characters"
-            && ["inventory", "removedItemsLock"].includes(path[2])) {
-            return uniqueLedgerItems(value, path[2] === "removedItemsLock");
+        // Item and accumulated growth arrays can exceed the per-command limit in saved deltas.
+        if (path.length === 3 && path[0] === "characters") {
+            if (path[2] === "growth") return normalizeGrowth(value);
+            if (["inventory", "removedItemsLock"].includes(path[2])) {
+                return uniqueLedgerItems(value, path[2] === "removedItemsLock");
+            }
         }
         return value.slice(0, 100)
             .map(item => sanitizeBoundedJsonValue(item, depth + 1, [...path, "[]"]))
@@ -2384,13 +2409,15 @@ function uniqueLedgerItems(items, refreshOrder = false) {
 export function normalizeCharacterItems(info = {}) {
     const removedItemsLock = uniqueLedgerItems(info.removedItemsLock, true);
     const removed = new Set(removedItemsLock.map(ledgerItemIdentity));
+    const worn = new Set(splitCurrentClauses(removeLockedWear(normalizeWearText(info.wear), removedItemsLock))
+        .filter(clause => !WEAR_OFF_CLAUSE.test(clause)).map(wearItemIdentity));
     const inventory = uniqueLedgerItems(info.inventory)
-        .filter(item => !removed.has(ledgerItemIdentity(item)));
+        .filter(item => !removed.has(ledgerItemIdentity(item)) && !worn.has(ledgerItemIdentity(item)));
     return { removedItemsLock, inventory };
 }
 
 // Wear clauses such as "大衣挂在衣帽架" or "手里拿着外套" mention items that are not worn.
-const WEAR_OFF_CLAUSE = /(?:脱|摘|卸|褪下|褪去|解下|取下|抽出|未穿|未戴|未系|没穿|没戴|没系|不穿|不戴|不系|不在身|解开(?:未系|放在|搭在|扔在|丢在|留在|落在|在)|(?:仍|还|依旧|依然)(?:在|留在|放在|挂在)|(?:挂|搭|放|置|搁|摆|叠|堆|晾|留|落|忘|扔|丢|收|塞|锁)(?:在|于|到|进|入|起|好|下)|交给|递给|拿着|拎着|抱着|握着|捧着|提着|攥着|手里|手中|怀里|臂弯)/;
+const WEAR_OFF_CLAUSE = /(?:脱下|脱掉|脱去|摘下|摘掉|卸下|卸掉|褪下|褪去|解下|取下|抽出|未穿|未戴|没穿|没戴|不穿|不戴|(?:未|没|不)系(?![好紧]?(?:衣扣|纽扣|扣|鞋带|带))|不在身|解开(?:放在|搭在|扔在|丢在|留在|落在|在)|(?:仍|还|依旧|依然)(?:在|留在|放在|挂在)|(?:挂|搭|放|置|搁|摆|叠|堆|晾|留|落|忘|扔|丢|收|塞|锁)(?:在|于|到|进|入|起|好|下)|交给|递给|拿着|拎着|抱着|握着|捧着|提着|攥着|手里|手中|怀里|臂弯)/;
 // Clothing is superseded by a new outfit; glasses, jewellery and similar accessories are not.
 const GARMENT_ITEM = /(?:衣|衫|裤|裙|袍|服|装(?!饰)|外套|手套|夹克|马甲|背心|斗篷|披风|披肩|大氅|胸罩|文胸|肚兜|袜|鞋|靴|履|屐|帽|巾|领带|领结|腰带|皮带|腰封|铠|盔|甲胄|护甲|shirt|coat|jacket|dress|skirt|pants|trousers|jeans|sweater|hoodie|robe|suit|sock|shoe|boot|glove|scarf)/;
 const UNSPECIFIED_WEAR = /^(?:日常衣着|常规穿戴|未记录|未知|无|同上|不变|未变|无变化|照旧|沿用.*|保持.*)$/;
@@ -2499,7 +2526,142 @@ function mergeRemovedItems(oldInfo, incoming, baseInfo, wear) {
     });
 }
 
-function normalizeStateLedger(value) {
+// Split independent facts without breaking garment attributes or quoted text.
+function splitCurrentClauses(value) {
+    const text = typeof value === "string" ? value.trim() : "";
+    const result = [];
+    const closing = [];
+    const pairs = { "(": ")", "（": "）", "[": "]", "【": "】", "“": "”", "「": "」", "『": "』" };
+    let start = 0;
+    for (let i = 0; i < text.length; i++) {
+        const char = text[i];
+        if (pairs[char]) closing.push(pairs[char]);
+        else if (closing.at(-1) === char) closing.pop();
+        else if (!closing.length && /[，,、；;。\n]/.test(char)) {
+            if (text.slice(start, i).trim()) result.push(text.slice(start, i).trim());
+            start = i + 1;
+        }
+    }
+    if (text.slice(start).trim()) result.push(text.slice(start).trim());
+    return result;
+}
+
+function dedupeCurrentText(value) {
+    const text = typeof value === "string" ? value.trim().slice(0, 500) : "";
+    const clauses = splitCurrentClauses(text);
+    const seen = new Set();
+    const unique = clauses.filter(clause => {
+        const key = clause.normalize("NFKC").replace(/\s+/g, "").toLowerCase();
+        if (seen.has(key)) return false;
+        seen.add(key);
+        return true;
+    });
+    return unique.length === clauses.length ? text : unique.join("；");
+}
+
+const BODY_REGION = /(?:额头|脸颊|面部|眼部|颈部|脖颈|肩膀|肩头|肩部|手腕|腕部|手臂|胳膊|上臂|前臂|手背|手心|掌心|手指|指尖|胸口|胸前|胸部|腹部|小腹|腰部|背部|后背|膝盖|膝部|大腿|小腿|脚踝|踝部|脚背|脚底|皮肤|身体|浑身|全身)/;
+const BODY_MARK = /(?:勒痕|红痕|伤痕|淤青|淤痕|瘀青|瘀痕|擦伤|划伤|伤口|肿胀|肿痛|红肿|疼痛|酸痛|发红|出血|血痕|疤痕|烫伤|烧伤|冻伤|青紫|麻木|颤抖)/;
+const BODY_STATE_CLAUSE = new RegExp("^(?:左|右|双|两侧)?" + BODY_REGION.source + "(?:处|的|上|周围|附近)*(?:仍|还|尚|依旧)*(?:有|存在|留有|残留)?(?:一[道圈片块条])?(?:浅|淡|深|红|青|紫|色|的)*"
+    + BODY_MARK.source + "(?:(?:已(?:经)?|均已|现已|完全|彻底|仍|尚未|未|正在|逐渐)*(?:消退|消失|愈合|痊愈|恢复正常|加重|减轻|缓解|出血|裂开|疼痛|肿胀|红肿))?$");
+const GARMENT_STATE_CLAUSE = /^(?:(?:领口|袖口|衣领|衣摆|袖子|下摆|纽扣|扣子|拉链).*(?:解开|敞开|松开|扣好|扣上|打开|拉开|拉上|挽起|卷起|放下)|(?:已|被)?(?:湿透|浸湿|沾湿|破损|撕破|染血|沾血|弄脏|皱起)|(?:半|完全)?敞开)$/;
+
+function wearItemIdentity(value) {
+    const text = String(value || "").normalize("NFKC").replace(WEAR_ON_PREFIX, "")
+        .replace(/\(([^()]*)\)/g, (_, detail) => {
+            const kept = splitCurrentClauses(detail).filter(clause => !GARMENT_STATE_CLAUSE.test(clause));
+            return kept.length ? "(" + kept.join(",") + ")" : "";
+        });
+    return ledgerItemIdentity(text);
+}
+
+function currentWearClause(clause) {
+    const text = String(clause || "").normalize("NFKC");
+    const name = text.replace(/\([^()]*\)/g, "").replace(/(?:仍|还|依旧|依然)在(?:身上|肩上|腰间|手腕上)/g, "");
+    if (WEAR_OFF_CLAUSE.test(name)) return false;
+    return ![...text.matchAll(/\(([^()]*)\)/g)].some(([, detail]) =>
+        /^(?:(?:已|现|仍|还|尚|当前|暂时))*\s*(?:脱下|脱掉|摘下|卸下|褪下|褪去|解下|取下|未穿|未戴|(?:未|没|不)系(?![好紧]?(?:衣扣|纽扣|扣|鞋带|带))|不在身上)/.test(detail));
+}
+
+function normalizeWearText(value) {
+    const text = typeof value === "string" ? value.trim().slice(0, 500) : "";
+    const clauses = splitCurrentClauses(text);
+    const latest = new Map();
+    for (const clause of clauses.filter(currentWearClause)) latest.set(wearItemIdentity(clause), clause);
+    return latest.size === clauses.length ? text : [...latest.values()].join("、");
+}
+
+function activeBodyText(value) {
+    const text = dedupeCurrentText(value);
+    const clauses = splitCurrentClauses(text);
+    const resolved = new RegExp("^(?:" + BODY_REGION.source + ")?(?:处|的|上|周围|附近)*(?:有|存在)?"
+        + BODY_MARK.source + "(?:(?:已(?:经)?|均已|现已|完全|彻底){1,3})(?:完全|彻底)?(?:消退|消失|愈合|痊愈|恢复正常)$");
+    const active = clauses.filter(clause => !resolved.test(clause));
+    return active.length === clauses.length ? text : active.join("；");
+}
+
+// Legacy bodily notes are moved only with an explicit body part and physical sign.
+// Clothing colors, numbers, damage and ambiguous prose stay attached to the garment.
+export function normalizeCharacterAppearance(info = {}) {
+    const bodyNotes = [];
+    const splitBody = value => {
+        const text = typeof value === "string" ? value.trim().slice(0, 500) : "";
+        const moved = text.replace(/[（(]([^()（）]*)[）)]/g, (match, detail) => {
+            const clauses = splitCurrentClauses(detail);
+            const kept = clauses.filter(clause => {
+                if (BODY_STATE_CLAUSE.test(clause) && !GARMENT_ITEM.test(clause)) {
+                    bodyNotes.push(clause);
+                    return false;
+                }
+                return true;
+            });
+            return kept.length === clauses.length ? match : kept.length ? "（" + kept.join("，") + "）" : "";
+        });
+        const clauses = splitCurrentClauses(moved);
+        const kept = clauses.filter(clause => {
+            if (BODY_STATE_CLAUSE.test(clause) && !GARMENT_ITEM.test(clause)) {
+                bodyNotes.push(clause);
+                return false;
+            }
+            return true;
+        });
+        return kept.length === clauses.length ? moved : kept.join("；");
+    };
+    const wear = normalizeWearText(splitBody(typeof info.wear === "string" ? info.wear : "日常衣着"));
+    const statusAndAction = dedupeCurrentText(splitBody(info.statusAndAction));
+    // An explicit field, including an empty value, is authoritative over leftover legacy notes.
+    const bodyStatus = activeBodyText(typeof info.bodyStatus === "string" ? info.bodyStatus : bodyNotes.join("；"));
+    return { bodyStatus, statusAndAction, wear: removeLockedWear(wear, uniqueLedgerItems(info.removedItemsLock)) };
+}
+
+function mergeCharacterAppearance(oldInfo, incoming) {
+    const previous = normalizeCharacterAppearance(oldInfo || {});
+    if (!incoming) return previous;
+    for (const field of ["bodyStatus", "statusAndAction", "wear"]) {
+        if (incoming[field] !== undefined && typeof incoming[field] !== "string") throw Error("人物字段类型无效：" + field);
+    }
+    const next = normalizeCharacterAppearance({ ...incoming, removedItemsLock: [] });
+    return {
+        bodyStatus: typeof incoming.bodyStatus === "string" ? next.bodyStatus
+            : activeBodyText([previous.bodyStatus, next.bodyStatus].filter(Boolean).join("；")),
+        statusAndAction: typeof incoming.statusAndAction === "string" ? next.statusAndAction : previous.statusAndAction,
+        wear: typeof incoming.wear === "string" ? next.wear : previous.wear,
+    };
+}
+
+function removeLockedWear(wear, removedItems) {
+    const clauses = splitCurrentClauses(wear);
+    const removed = new Set();
+    for (const item of removedItems) {
+        const identity = ledgerItemIdentity(item);
+        const exact = clauses.filter(clause => wearItemIdentity(clause) === identity);
+        const matches = exact.length ? exact : clauses.filter(clause =>
+            !/[与和及]/.test(clause) && isNamedInWear(identity, wornWearClauses(clause)));
+        if (exact.length || matches.length === 1) for (const clause of matches) removed.add(clause);
+    }
+    return removed.size ? clauses.filter(clause => !removed.has(clause)).join("、") : wear;
+}
+
+function normalizeStateLedger(value, { preserveLegacyAppearance = false } = {}) {
     const source = value && typeof value === "object" && !Array.isArray(value)
         ? value
         : {};
@@ -2523,8 +2685,10 @@ function normalizeStateLedger(value) {
                     addressing: asString(info.addressing, ""),
                     addressingEvidence: asString(info.addressingEvidence, "", 600),
                     addressingRound: Math.max(0, numOr(info.addressingRound, 0)),
-                    statusAndAction: asString(info.statusAndAction, "平静"),
-                    wear: asString(info.wear, "日常衣着"),
+                    ...(preserveLegacyAppearance && typeof info.bodyStatus !== "string"
+                        ? { statusAndAction: typeof info.statusAndAction === "string" ? info.statusAndAction.trim().slice(0, 500) : "",
+                            wear: typeof info.wear === "string" ? info.wear.trim().slice(0, 500) : "日常衣着" }
+                        : normalizeCharacterAppearance(info)),
                     viewTarget: asString(info.viewTarget, ""),
                     viewTargetVisible: info.viewTargetVisible === true,
                     viewSeenRound: numOr(info.viewSeenRound, 0),
@@ -2710,11 +2874,30 @@ function findCharacterKey(previousChars, incomingName, incomingInfo) {
     return matches.length === 1 ? matches[0] : null;
 }
 
-function mergeCharacterRecord(previousName, oldInfo, incoming, incomingName, roundNumber, baseInfo = oldInfo) {
-    const wear = asString(incoming?.wear, asString(oldInfo?.wear, "日常衣着"));
+function characterIdentityIndex(previous, incoming) {
+    const characters = { ...previous };
+    for (const [name, info] of Object.entries(incoming || {})) {
+        if (!isSafeObjectKey(name) || !isPlainObject(info)) continue;
+        const key = findCharacterKey(characters, name, info) || name;
+        const old = characters[key] || {};
+        characters[key] = { ...old, canonicalName: asString(info.canonicalName, asString(old.canonicalName, key)),
+            aliases: [...new Set([...characterAliases(key, old), ...characterAliases(name, info)])] };
+    }
+    return characters;
+}
+
+function stableGrowthTargets(entries, characters) {
+    return entries.map(entry => entry.dimension === "relationship"
+        ? { ...entry, target: findCharacterKey(characters, entry.target, {}) || entry.target } : entry);
+}
+
+function mergeCharacterRecord(previousName, oldInfo, incoming, incomingName, roundNumber, baseInfo = oldInfo, characters = {}) {
+    const appearance = mergeCharacterAppearance(oldInfo, incoming);
+    const wear = appearance.wear;
     const items = normalizeCharacterItems({
         removedItemsLock: mergeRemovedItems(oldInfo, incoming, baseInfo, wear),
         inventory: Array.isArray(incoming?.inventory) ? incoming.inventory : oldInfo?.inventory,
+        wear,
     });
     const oldCanonicalName = asString(oldInfo?.canonicalName, previousName) || incomingName;
     const proposedName = asString(incoming?.canonicalName, "", 200);
@@ -2782,8 +2965,11 @@ function mergeCharacterRecord(previousName, oldInfo, incoming, incomingName, rou
     const addressingRound = addressingEvidenceChanged
         ? numOr(roundNumber, numOr(oldInfo?.addressingRound, 0)) : numOr(oldInfo?.addressingRound, 0);
     const characterMemory = normalizeCharacterMemory({ ...oldInfo, ...incoming });
-    const growth = mergeGrowth(oldInfo?.growth, incoming?.growth, roundNumber);
+    const growth = mergeGrowth(stableGrowthTargets(normalizeGrowth(oldInfo?.growth), characters),
+        stableGrowthTargets(normalizeGrowth(incoming?.growth, { strict: true }), characters), roundNumber,
+        stableGrowthTargets(normalizeGrowthRemovals(incoming?.growthRemove, { strict: true }), characters));
     if (growth.length) characterMemory.growth = growth;
+    else delete characterMemory.growth;
     return {
         ...characterMemory,
         canonicalName,
@@ -2794,8 +2980,8 @@ function mergeCharacterRecord(previousName, oldInfo, incoming, incomingName, rou
         addressing,
         addressingEvidence,
         addressingRound,
-        statusAndAction: asString(incoming?.statusAndAction, asString(oldInfo?.statusAndAction, "平静")),
-        wear,
+        ...appearance,
+        wear: removeLockedWear(wear, items.removedItemsLock),
         viewTarget,
         viewTargetVisible,
         viewSeenRound,
@@ -2835,6 +3021,7 @@ export function mergeStateLedger(oldLedger, parsedLedger, roundNumber = 0) {
 
     const mergedChars = {};
     const knownChars = { ...previousChars };
+    const identityChars = characterIdentityIndex(previousChars, nextChars);
     const consumedPreviousKeys = new Set();
 
     // 先按稳定身份匹配本轮返回的个体，命中别名时沿用旧键名。
@@ -2855,6 +3042,7 @@ export function mergeStateLedger(oldLedger, parsedLedger, roundNumber = 0) {
             incomingName,
             roundNumber,
             matchedKey && Object.prototype.hasOwnProperty.call(previousChars, matchedKey) ? previousChars[matchedKey] : null,
+            identityChars,
         );
         knownChars[previousName] = mergedChars[previousName];
     }
@@ -3011,6 +3199,8 @@ ${SUMMARY_FACTS_ONLY_RULE}
 
 ${CHARACTER_MEMORY_RULES}
 
+${CURRENT_CHARACTER_STATE_RULES}
+
 1. **纯叙事时间线微摘要 (l0_summary)**：
    - 必须采用清楚的事实型时间线口吻（拒绝任何代码感或“第X楼”等机械字眼）。
    - 范例：“十月十四日上午，在客厅里，甲将密信交给乙，乙答应周五前送达并当场收好火漆封条。”
@@ -3021,14 +3211,15 @@ ${l0SelectionAndLengthRule}
    - 尚未公开的私密视角只写入对应角色的 viewTarget，不要写进 l0_summary、公共时间线或其他角色条目。
 2. **按重要人物追踪物理状态与长期成长 (characters)**：
    - 仅收录上方人物收录规则允许的个体。重要的无名人物必须注明持续主线作用；背景人物只在摘要中叙述必要事件。
-   - importance、importanceReason、named 按实际身份和剧情分量填写；growth 只返回本段有明确依据的新状态或变化项，省略的旧成长继续保留。
+   - importance、importanceReason、named 按实际身份和剧情分量填写；growth 只返回本段有明确依据的新状态或变化项，state 简洁表达当前结果，不追加成长经过。省略的旧成长继续保留；growthRemove 用旧项的 dimension、target、key 精确移除被替代、重复或失效的项，先删除再写入新状态。
    - 同一人物沿用上一段账本中的键名；上一段账本中的条目若本段未明确离场，应继续增量更新，不要无故删除。
      * **location**：该个体当前具体所在的地点/房间；只在原文明示当前所在或明确迁移时更新，区分常住地、临时所在和计划目的地。
      * **locationEvidence**：支持本段地点更新的原文短句；没有新证据时沿用旧地点。
      * **addressing**：稳定的自称及说话者对对象的称呼关系，明确对象，例如“甲自称「本少爷」；手下乙称甲「少爷」”。不要把它当作身份别名。
      * **addressingEvidence**：支持本段新增/改变称呼习惯的原文对话；单次措辞或文风变化不算改变。
-     * **statusAndAction**：当前可观察的动作或正在进行的行动，不推测心理，不写“尚未回应/等待玩家”等收尾。
-     * **wear**：当前身上实际穿着的完整衣着与佩戴（根据剧情穿脱实时更新）；已脱下的物品不写进 wear。
+     * **bodyStatus**：本段结束时仍有效的身体状态，如伤痕、疼痛或疲劳；明确消退的状态删去，全部消退时返回空字符串，不因未提及推断康复。
+     * **statusAndAction**：当前可观察且仍在持续的动作或行动；完成的旧行动不保留，无持续行动时返回空字符串，不推测心理，不写“尚未回应/等待玩家”等收尾。
+     * **wear**：当前身上实际穿着的完整衣着与佩戴（根据剧情穿脱实时更新），同件只写一项；已脱下的物品不写进 wear，皮肤伤痕等写入 bodyStatus。
      * **removedItemsLock（卸下状态防回滚）**：
        - 记录当前这身穿着中已脱下/摘下、尚未重新穿戴的衣物或饰品，注明最新状态；这不是随身道具清单。
        - 每件实物只保留一条，物品名称保持稳定，括号只更新为最新位置/持有人；同一件外套从衣架移到别人手中时更新原条目，禁止另加一条。不得同时放进 inventory 和 removedItemsLock；不要合并确为不同的两件实物。
@@ -3056,13 +3247,15 @@ ${l0SelectionAndLengthRule}
         "importance": "supporting",
         "importanceReason": "已发生的持续主线作用、稳定关系或后续可用事实",
         "named": true,
-        "growth": [{"key":"该方面稳定名称","dimension":"cognition","target":"","state":"有依据的当前判断与选择方式","evidence":"本段具体事实或明确对话"}],
+        "growth": [{"key":"该方面稳定名称","dimension":"cognition","target":"","state":"简洁的当前判断与选择方式","evidence":"本段具体事实或明确对话"}],
+        "growthRemove": [],
         "location": "当前具体地点或有明确依据的常住地",
         "locationEvidence": "本段支持地点的原文短句；未变化时沿用旧账本",
         "addressing": "稳定自称及说话者—对象称呼关系；未变化时沿用旧账本",
         "addressingEvidence": "支持本段称呼变化的原文对话；未变化时留空",
-        "statusAndAction": "神态动作与当前正在做的事",
-        "wear": "当前衣着与佩戴",
+        "bodyStatus": "仍有效的身体状态；全部消退时清空",
+        "statusAndAction": "当前仍在持续的可观察行动；结束时清空",
+        "wear": "当前衣着与佩戴，不含身体痕迹",
         "removedItemsLock": ["当前穿着中已摘下/脱下、尚未重新穿戴的饰品或衣物"],
         "unlockedItems": ["本段明确重新戴上的物品；没有则留空数组"],
         "inventory": ["非穿戴类随身道具/信物"],
@@ -3244,7 +3437,7 @@ ${dialogueText}
         || currentRound % STATE_KEYFRAME_INTERVAL === 0;
     const previousArchived = getLatestL0Entry(working);
     const archiveBase = previousArchived ? resolveStateLedgerAfterEntry(working, previousArchived) : previousStateLedger;
-    const stateDelta = isStateKeyframe ? null : buildStateDelta(archiveBase || previousStateLedger, summaryState);
+    const stateDelta = isStateKeyframe ? null : buildCurrentStateDelta(archiveBase || previousStateLedger, summaryState);
     const l0Entry = {
         id: `L0_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
         level: 0,
@@ -3563,6 +3756,8 @@ export function buildInjectedMemoryPrompt(
     if (!options || typeof options !== "object") options = legacyOptions || {};
     const ledger = memoryData.stateLedger || {};
     const chars = ledger.characters || {};
+    // Keep machine identities exact even when prompt delimiters are stripped from story data.
+    const identityJson = value => JSON.stringify(value).replace(/</g, "\\u003c").replace(/>/g, "\\u003e");
 
     const charBlocks = [];
     const entries = Object.entries(chars).filter(([name, info]) => shouldTrackCharacter(name, info, { existing: true }));
@@ -3582,7 +3777,7 @@ export function buildInjectedMemoryPrompt(
     const primaryKey = primaryName && chars[primaryName] ? primaryName : "";
     for (const [name, original] of limitedEntries) {
         if (!original) continue;
-        const info = { ...original, ...normalizeCharacterItems(original) };
+        const info = { ...original, ...normalizeCharacterItems(original), ...normalizeCharacterAppearance(original) };
         const removed = (info.removedItemsLock || []).length > 0
             ? `\n    - 已脱下/摘下记录（防回滚，不是随身道具）: ${info.removedItemsLock.join("; ")} [未描写重穿/重戴前严禁视为已穿戴]`
             : "";
@@ -3603,17 +3798,23 @@ export function buildInjectedMemoryPrompt(
             ? `\n    - 别名/称号: ${displayAliases.join("; ")}`
             : "";
         const presence = info.present === false ? "（暂离场）" : "";
-        const growthText = formatCharacterGrowth(info, chars).map(entry =>
+        const characterIdentity = options.includeGrowthIdentity
+            ? `\n    - 账本人物键（更新时沿用）: ${identityJson(name)}` : "";
+        const growthIdentities = options.includeGrowthIdentity
+            ? normalizeGrowth(info.growth).map(({ key, dimension, target }) => identityJson({ key, dimension, target })) : [];
+        const growthText = formatCharacterGrowth(info, chars).map((entry, index) =>
             `\n    - 长期成长·${entry.label}${entry.sourceRound ? `（第 ${entry.sourceRound} 轮确认）` : ""}: ${entry.state}；依据（仅该角色演绎使用）: ${entry.evidence}`
+            + (growthIdentities[index] ? `；更新标识: ${growthIdentities[index]}` : "")
         ).join("");
 
         charBlocks.push({
             primary: name === primaryKey,
             away: info.present === false,
-            text: `- **【${displayName}】**${presence}${aliasText}
+            text: `- **【${displayName}】**${presence}${aliasText}${characterIdentity}
     - 归档时地点: ${info.location || "未知"}${locationSource}
-    - 状态与行动: ${info.statusAndAction || "无"}
-    - 归档时穿戴: ${info.wear || "常规穿戴"}${removed}${inv}${view}${addressingText}${growthText}`,
+    - 身体状态: ${info.bodyStatus || "未记录"}
+    - 当前行动: ${info.statusAndAction || "无持续行动"}
+    - 归档时穿戴: ${info.wear || "未记录"}${removed}${inv}${view}${addressingText}${growthText}`,
         });
     }
 
@@ -3793,7 +3994,8 @@ export function buildNarrativeStoryView(memoryData) {
         const presence = info.present === false ? "（暂离场）" : "";
         return `【${characterDisplayName(name, info)}】${presence}${alias}
   - 所在地点: ${info.location || "未知"}${info.locationRound ? `（第 ${info.locationRound} 轮更新；依据：${info.locationEvidence || "剧情原文"}）` : ""}
-  - 状态与行动: ${info.statusAndAction || "正常"}
+  - 身体状态: ${info.bodyStatus || "未记录"}
+  - 当前行动: ${info.statusAndAction || "无持续行动"}
   - 当前衣着: ${info.wear || "未记录"}${inv}${removed}${info.addressing ? `
   - 稳定自称/关系称呼: ${info.addressing}` : ""}${formatCharacterGrowth(info, chars).map(entry => `\n  - 长期成长·${entry.label}: ${entry.state}（依据：${entry.evidence}${entry.sourceRound ? `；第 ${entry.sourceRound} 轮` : ""}）`).join("")}`;
     }).join("\n\n");

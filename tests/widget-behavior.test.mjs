@@ -1763,23 +1763,107 @@ for (const [enabled, type] of [[false, 'normal'], [true, 'normal'], [true, 'quie
     });
 }
 
-test("character growth renders inside the existing card with escaped facts and source rounds", () => {
+test("character growth shows current states with evidence and rounds collapsed per entry", () => {
     const h = harness();
     const memory = h.current().chatMetadata.tiandao_memory;
     memory.stateLedger.characters.旅人.inventory = ["铜钥匙"];
     memory.stateLedger.characters.旅人.growth = [{
-        key: "对导师的判断", dimension: "relationship", target: "导师", state: '<img src=x onerror="bad()">先核实命令',
-        evidence: "明确要求先查卷宗 & 再行动", sourceRound: 7,
+        key: "对导师的判断", dimension: "relationship", target: '导师 <林舟> & 同伴', state: '<img src=x onerror="bad()">先核实命令',
+        evidence: '明确要求先查 <卷宗> & 再行动 "一起核对"', sourceRound: 7,
+    }, {
+        key: "处理承诺", dimension: "values", target: "", state: "先确认代价，再作承诺",
+        evidence: "询问新约定的条件后才同意同行", sourceRound: 12,
     }];
     const html = h.api.buildLedgerHtml(memory);
-    assert.match(html, /<details class="tiandao-char-growth"><summary>长期成长 · 1 项<\/summary>/);
-    assert.match(html, /关系与信任 · 导师/);
-    assert.match(html, /第 7 轮确认/);
-    assert.match(html, /&lt;img/);
-    assert.match(html, /&amp; 再行动/);
-    assert.doesNotMatch(html, /<img src=x/);
+    assert.match(html, /<details class="tiandao-char-growth"><summary>长期成长 · 2 项<\/summary>/);
+    const entries = [...html.matchAll(/<div class="tiandao-char-growth-entry">([\s\S]*?)<\/details>\s*<\/div>/g)];
+    assert.equal(entries.length, 2);
+    const [firstState, firstEvidence] = entries[0][1].split('<details class="tiandao-char-growth-evidence">');
+    assert.match(firstState, /<b>关系与信任 · 导师 &lt;林舟&gt; &amp; 同伴<\/b>: &lt;img src=x onerror=&quot;bad\(\)&quot;&gt;先核实命令/);
+    assert.doesNotMatch(firstState, /依据：|第 7 轮确认/);
+    assert.match(firstEvidence, /<summary>依据与确认轮次<\/summary>/);
+    assert.match(firstEvidence, /依据：明确要求先查 &lt;卷宗&gt; &amp; 再行动 &quot;一起核对&quot;/);
+    assert.match(firstEvidence, /第 7 轮确认/);
+    const [secondState, secondEvidence] = entries[1][1].split('<details class="tiandao-char-growth-evidence">');
+    assert.match(secondState, /<b>价值与动机<\/b>: 先确认代价，再作承诺/);
+    assert.doesNotMatch(secondState, /依据：|第 12 轮确认/);
+    assert.match(secondEvidence, /依据：询问新约定的条件后才同意同行/);
+    assert.match(secondEvidence, /第 12 轮确认/);
+    assert.doesNotMatch(html, /<img src=x|<卷宗>|<林舟>/);
     assert.match(html, /随身道具/);
     assert.match(html, /铜钥匙/);
+});
+
+test("character appearance renders body, action and wear on separate rows without mutating the ledger", () => {
+    const h = harness();
+    const memory = h.current().chatMetadata.tiandao_memory;
+    Object.assign(memory.stateLedger.characters.旅人, {
+        bodyStatus: "左前臂擦伤已包扎", statusAndAction: "正在核对渡口地图", wear: "靛蓝外套、灰色长裤",
+    });
+    const before = structuredClone(memory.stateLedger);
+    const html = h.api.buildLedgerHtml(memory);
+    assert.match(html, /<div class="tiandao-char-prop"><b>身体状态<\/b>: 左前臂擦伤已包扎<\/div>\s*<div class="tiandao-char-prop"><b>当前行动<\/b>: 正在核对渡口地图<\/div>\s*<div class="tiandao-char-prop"><b>当前衣着<\/b>: 靛蓝外套、灰色长裤<\/div>/);
+    assert.doesNotMatch(html, /状态行动/);
+    assert.deepEqual(memory.stateLedger, before);
+});
+
+test("legacy mixed body notes display once and cannot revive an explicitly cleared body status", () => {
+    const h = harness();
+    const memory = h.current().chatMetadata.tiandao_memory;
+    const person = memory.stateLedger.characters.旅人;
+    Object.assign(person, {
+        statusAndAction: "正在查看地图；左前臂擦伤", wear: "白衬衫；左前臂擦伤",
+    });
+    const html = h.api.buildLedgerHtml(memory);
+    assert.match(html, /<b>身体状态<\/b>: 左前臂擦伤<\/div>/);
+    assert.match(html, /<b>当前行动<\/b>: 正在查看地图<\/div>/);
+    assert.match(html, /<b>当前衣着<\/b>: 白衬衫<\/div>/);
+    assert.equal(html.split("左前臂擦伤").length - 1, 1);
+    person.bodyStatus = "";
+    const cleared = h.api.buildLedgerHtml(memory);
+    assert.match(cleared, /<b>身体状态<\/b>: 未记录<\/div>/);
+    assert.match(cleared, /<b>当前行动<\/b>: 正在查看地图<\/div>/);
+    assert.match(cleared, /<b>当前衣着<\/b>: 白衬衫<\/div>/);
+    assert.doesNotMatch(cleared, /左前臂擦伤/);
+});
+
+test("explicitly cleared appearance fields do not revive prior body, action or wear", () => {
+    const h = harness();
+    const memory = h.current().chatMetadata.tiandao_memory;
+    Object.assign(memory.stateLedger.characters.旅人, {
+        bodyStatus: "左臂擦伤", statusAndAction: "正在查看地图", wear: "白衬衫",
+    });
+    const before = h.api.buildLedgerHtml(memory);
+    assert.match(before, /左臂擦伤/);
+    assert.match(before, /正在查看地图/);
+    assert.match(before, /白衬衫/);
+    memory.stateLedger = engine.applyStateChanges(memory.stateLedger, {
+        version: 1, baseRound: 0,
+        changes: { characters: { 旅人: { bodyStatus: "", statusAndAction: "", wear: "" } } },
+    }, 1);
+    for (const ledger of [memory.stateLedger, JSON.parse(JSON.stringify(memory.stateLedger))]) {
+        memory.stateLedger = ledger;
+        const html = h.api.buildLedgerHtml(memory);
+        assert.match(html, /<b>身体状态<\/b>: 未记录<\/div>/);
+        assert.match(html, /<b>当前行动<\/b>: 无持续行动<\/div>/);
+        assert.match(html, /<b>当前衣着<\/b>: 未记录<\/div>/);
+        assert.doesNotMatch(html, /左臂擦伤|正在查看地图|白衬衫|平静|常规穿戴|日常衣着|健康|赤裸/);
+    }
+});
+
+test("all three appearance rows escape HTML and quotes", () => {
+    const h = harness();
+    const memory = h.current().chatMetadata.tiandao_memory;
+    Object.assign(memory.stateLedger.characters.旅人, {
+        bodyStatus: '<b title="伤情">擦伤 & 包扎</b>',
+        statusAndAction: '<script>alert("行动")</script>',
+        wear: '<img src=x onerror="bad()">蓝外套 & 长裤',
+    });
+    const html = h.api.buildLedgerHtml(memory);
+    assert.match(html, /<b>身体状态<\/b>: &lt;b title=&quot;伤情&quot;&gt;擦伤 &amp; 包扎&lt;\/b&gt;<\/div>/);
+    assert.match(html, /<b>当前行动<\/b>: &lt;script&gt;alert\(&quot;行动&quot;\)&lt;\/script&gt;<\/div>/);
+    assert.match(html, /<b>当前衣着<\/b>: &lt;img src=x onerror=&quot;bad\(\)&quot;&gt;蓝外套 &amp; 长裤<\/div>/);
+    assert.doesNotMatch(html, /<script>|<img src=x|<b title=/);
 });
 
 test("wear and removed clothing stay separate from carried props", () => {

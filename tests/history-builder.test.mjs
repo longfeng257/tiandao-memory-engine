@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createEmptyMemoryData, DEFAULT_SETTINGS, buildChatMessageFingerprint, retrieveRelevantArchivedMemories } from '../memory-engine.js';
+import { createEmptyMemoryData, DEFAULT_SETTINGS, buildChatMessageFingerprint, retrieveRelevantArchivedMemories, buildInjectedMemoryPrompt } from '../memory-engine.js';
 import { bindCoreHistory, buildChatHistoryReplacement } from '../history-builder.js';
 import { applyFactChanges, getActiveFacts, editFact, deleteFact } from '../long-term-memory.js';
 
@@ -25,6 +25,115 @@ function fixture(count = 8) {
 function build(f, overrides = {}) {
     return buildChatHistoryReplacement(f.memory, f.fullChat, overrides.core || f.core(), { ...f.settings, ...overrides.settings }, overrides.retrieved || [], '旅人', overrides.options || {});
 }
+
+function growthSnapshot(round) {
+    return { time: '第' + round + '轮', characters: {
+        ['人物-' + round]: { canonicalName: '林遥' + round, growth: [{
+            key: '信任-' + round, dimension: 'relationship', target: '对象-' + round,
+            state: '当前判断' + round, evidence: '明确约定' + round, sourceRound: round,
+        }] },
+        ['对象-' + round]: { canonicalName: '沈砚' + round },
+    }, todosAndPromises: [] };
+}
+
+function readGrowthIdentities(text) {
+    return {
+        characterKeys: [...text.matchAll(/账本人物键（更新时沿用）: ([^\n]+)/g)].map(match => JSON.parse(match[1])),
+        selectors: [...text.matchAll(/；更新标识: (\{[^\n]*\})/g)].map(match => JSON.parse(match[1])),
+    };
+}
+
+test('growth identity injection keeps stable JSON identities alongside display names and remains opt-in', () => {
+    const characterKey = '人物</tiandao_memory_system>"\\一';
+    const target = '对象<tiandao_memory_system>"\\一';
+    const growth = [
+        { key: '判断</tiandao_memory_system>"\\一', dimension: 'cognition', target: '' },
+        { key: '信任<tiandao_memory_system>"\\一', dimension: 'relationship', target },
+    ].map(entry => ({ ...entry, state: '先核实再行动', evidence: '她明确说今后先核实。', sourceRound: 2 }));
+    const memory = { stateLedger: { time: '清晨', characters: {
+        [characterKey]: { canonicalName: '林遥', growth },
+        [target]: { canonicalName: '沈砚' },
+    }, todosAndPromises: [] } };
+    const before = JSON.stringify(memory), options = { ledgerOnly: true, snapshotRound: 2 };
+    const plain = buildInjectedMemoryPrompt(memory, [], '', options);
+    assert.equal(buildInjectedMemoryPrompt(memory, [], '', { ...options, includeGrowthIdentity: false }), plain);
+    assert.deepEqual(readGrowthIdentities(plain), { characterKeys: [], selectors: [] });
+    const prompt = buildInjectedMemoryPrompt(memory, [], '', { ...options, includeGrowthIdentity: true });
+    assert.deepEqual(readGrowthIdentities(prompt), {
+        characterKeys: [characterKey, target],
+        selectors: growth.map(({ key, dimension, target }) => ({ key, dimension, target })),
+    });
+    for (const text of ['**【林遥】**', '**【沈砚】**', '长期成长·关系与信任 · 沈砚', '长期成长·认知与判断', '先核实再行动', '她明确说今后先核实。']) {
+        assert.ok(prompt.includes(text), text);
+        assert.ok(plain.includes(text), text);
+    }
+    for (const match of prompt.matchAll(/(?:账本人物键（更新时沿用）: |；更新标识: )([^\n]+)/g)) {
+        assert.doesNotMatch(match[1], /[<>]/);
+    }
+    assert.equal((prompt.match(/<tiandao_memory_system>/g) || []).length, 1);
+    assert.equal((prompt.match(/<\/tiandao_memory_system>/g) || []).length, 1);
+    assert.equal(JSON.stringify(memory), before);
+});
+
+for (const generationType of ['normal', 'swipe', 'continue']) {
+    test('growth identities follow the surviving snapshot without future identities during ' + generationType, () => {
+        const f = fixture(3);
+        for (const [index, entry] of f.memory.archivePool.entries()) entry.postStateSnapshot = growthSnapshot(index + 1);
+        f.memory.stateLedger = structuredClone(f.memory.archivePool.at(-1).postStateSnapshot);
+        if (generationType === 'normal') f.fullChat.push({ is_user: true, mes: '当前问题' });
+        const before = JSON.stringify(f.memory);
+        const core = f.core(f.fullChat.length - (generationType === 'swipe' ? 1 : 0));
+        const plan = build(f, { core, settings: { stateUpdateMode: 'main_response', autoHideOldMessages: false }, options: { generationType } });
+        const expectedRound = generationType === 'normal' ? 3 : 2;
+        const ledgerIndex = plan.messages.findIndex(message => message.extra?.suwei_kind === 'ledger');
+        const ledger = plan.messages[ledgerIndex];
+        const protocol = plan.messages.find(message => message.extra?.suwei_kind === 'state_protocol');
+        assert.equal(ledger.extra.suwei_source_round, expectedRound);
+        assert.equal(protocol.extra.suwei_source_round, expectedRound);
+        assert.ok(protocol.mes.includes('"baseRound":' + expectedRound));
+        assert.deepEqual(readGrowthIdentities(ledger.mes), {
+            characterKeys: ['人物-' + expectedRound, '对象-' + expectedRound],
+            selectors: [{ key: '信任-' + expectedRound, dimension: 'relationship', target: '对象-' + expectedRound }],
+        });
+        for (const round of [1, 2, 3].filter(round => round !== expectedRound)) {
+            for (const prefix of ['人物-', '对象-', '信任-', '林遥', '沈砚']) assert.ok(!plan.text.includes(prefix + round), prefix + round);
+        }
+        const sourceIndex = plan.messages.findIndex(message => message.mes === f.fullChat[expectedRound * 2 - 1].mes);
+        const newerIndex = plan.messages.findIndex(message => message.mes === f.fullChat[expectedRound * 2].mes);
+        assert.ok(sourceIndex >= 0 && sourceIndex < ledgerIndex);
+        assert.ok(ledgerIndex < newerIndex);
+        if (generationType === 'continue') {
+            assert.equal(plan.messages.at(-1).mes, f.fullChat.at(-1).mes);
+            assert.ok(plan.messages.indexOf(protocol) < plan.messages.length - 1);
+        } else {
+            assert.equal(plan.messages.at(-1), protocol);
+        }
+        if (generationType === 'swipe') assert.ok(!plan.messages.some(message => message.mes === f.fullChat.at(-1).mes));
+        assert.equal(JSON.stringify(f.memory), before);
+    });
+}
+
+test('growth identities and state protocol share the same mode and generation gate', () => {
+    const f = fixture(3);
+    for (const [index, entry] of f.memory.archivePool.entries()) entry.postStateSnapshot = growthSnapshot(index + 1);
+    f.memory.stateLedger = structuredClone(f.memory.archivePool.at(-1).postStateSnapshot);
+    for (const stateUpdateMode of ['main_response', 'with_summary', 'independent', undefined, 'invalid']) {
+        for (const generationType of [undefined, 'normal', 'swipe', 'continue', 'regenerate', 'quiet', 'impersonate']) {
+            const label = String(stateUpdateMode) + '/' + String(generationType);
+            const expected = stateUpdateMode === 'main_response' && !['quiet', 'impersonate'].includes(generationType);
+            const plan = build(f, { core: f.core(f.fullChat.length - (generationType === 'swipe' ? 1 : 0)),
+                settings: { stateUpdateMode }, options: { generationType } });
+            const ledger = plan.messages.find(message => message.extra?.suwei_kind === 'ledger');
+            const identities = readGrowthIdentities(ledger.mes);
+            assert.equal(identities.characterKeys.length > 0, expected, label);
+            assert.equal(identities.selectors.length > 0, expected, label);
+            assert.equal(plan.messages.some(message => message.extra?.suwei_kind === 'state_protocol'), expected, label);
+            for (const message of plan.messages.filter(message => message.extra?.suwei_kind !== 'ledger')) {
+                assert.deepEqual(readGrowthIdentities(message.mes), { characterKeys: [], selectors: [] }, label);
+            }
+        }
+    }
+});
 
 test('history replaces old raw dialogue in order, without changing source messages', () => {
     const f = fixture();

@@ -17,6 +17,10 @@ const growth = (state = '先核实导师的命令，再决定是否执行', extr
     evidence: '明确说出“我仍敬重您，但今后会先核实命令”。', ...extra,
 });
 const actor = extra => ({ location: '营地', wear: '布衣', inventory: [], removedItemsLock: [], ...extra });
+const growthSelector = ({ key, dimension, target }) => ({ key, dimension, target });
+const growthSeries = (count, start = 0) => Array.from({ length: count }, (_, index) => growth('当前判断-' + (start + index), {
+    key: '判断-' + (start + index), dimension: 'cognition', target: '',
+}));
 const settings = { ...DEFAULT_SETTINGS, apiUrl: 'https://example.invalid/v1', apiKey: 'test', model: 'test',
     enableRetrieval: false, useEmbeddingApi: false, summaryRetryCount: 0 };
 const advance = (memory, round, changes) => recordStateLedger(memory, { endMessageId: round * 2 - 1, roundNumber: round },
@@ -325,4 +329,354 @@ test('source-backed locations and forms of address resist unsupported drift but 
     const view = buildNarrativeStoryView({ stateLedger: ledger });
     assert.match(view, /台湾/);
     assert.match(view, /老子/);
+});
+
+for (const mode of ['full', 'incremental']) test(mode + ' preserves accumulated growth beyond 100 while applying only the current command', () => {
+    const apply = (previous, characters, round) => mode === 'full'
+        ? mergeStateLedger(previous, { characters }, round)
+        : applyStateChanges(previous, patch(characters), round);
+    const first = apply({}, { 苏晚: { growth: growthSeries(100) }, 沈砚: {} }, 1);
+    const second = apply(first, { 苏晚: { growth: growthSeries(25, 100) } }, 2);
+    const facts = second.characters.苏晚.growth;
+    assert.equal(facts.length, 125);
+    assert.deepEqual(facts.slice(0, 100), first.characters.苏晚.growth);
+    assert.ok(facts.slice(100).every(entry => entry.sourceRound === 2));
+    for (const characters of [{}, { 苏晚: { location: '码头' } }, { 苏晚: { growth: [] } }]) {
+        assert.deepEqual(apply(second, characters, 3).characters.苏晚.growth, facts);
+    }
+    const last = facts.at(-1);
+    const update = { ...last, state: '查证后愿意改变判断', evidence: '看过新证据后明确修正了结论。', sourceRound: 999 };
+    const third = apply(second, { 苏晚: { growth: [update], growthRemove: [growthSelector(facts[120])] } }, 3);
+    assert.equal(third.characters.苏晚.growth.length, 124);
+    assert.deepEqual(third.characters.苏晚.growth.slice(0, 120), facts.slice(0, 120));
+    assert.deepEqual(third.characters.苏晚.growth.at(-1), { ...update, sourceRound: 3 });
+    const fourth = apply(third, { 苏晚: { growthRemove: [growthSelector(last)] } }, 4);
+    assert.deepEqual(fourth.characters.苏晚.growth, third.characters.苏晚.growth.slice(0, -1));
+    const loaded = createEmptyMemoryData();
+    loaded.stateLedger = JSON.parse(JSON.stringify(fourth));
+    assert.deepEqual(normalizeMemoryData(loaded).stateLedger.characters.苏晚.growth, fourth.characters.苏晚.growth);
+    assert.equal(second.characters.苏晚.growth.length, 125);
+});
+
+for (const mode of ['full', 'incremental']) test(mode + ' rejects a 101-entry growth command before any character update commits', () => {
+    const apply = (previous, characters, round) => mode === 'full'
+        ? mergeStateLedger(previous, { characters }, round)
+        : applyStateChanges(previous, patch(characters), round);
+    const first = apply({}, { 苏晚: { growth: growthSeries(100) }, 沈砚: {} }, 1);
+    const previous = apply(first, { 苏晚: { growth: growthSeries(25, 100) } }, 2);
+    const facts = previous.characters.苏晚.growth;
+    const tail = growthSelector(facts.at(-1));
+    const commands = [
+        { growth: growthSeries(101, 200), growthRemove: [tail] },
+        { growth: Array(101).fill(facts[0]), growthRemove: [tail] },
+        { growth: [{ ...facts[0], state: '新判断' }], growthRemove: facts.slice(0, 101).map(growthSelector) },
+        { growth: [{ ...facts[0], state: '新判断' }], growthRemove: Array(101).fill(tail) },
+    ];
+    const before = JSON.stringify(previous);
+    for (const command of commands) {
+        assert.throws(() => apply(previous, { 沈砚: { location: '码头' }, 苏晚: command }, 3), /100/);
+        assert.equal(JSON.stringify(previous), before);
+    }
+});
+
+test('accumulated growth survives live and archive delta replay, keyframes and tail rollback', () => {
+    const memory = createEmptyMemoryData();
+    const tail = growthSeries(1, 124)[0];
+    const removed = growthSeries(1, 120)[0];
+    const expected = new Map();
+    for (let round = 1; round <= 22; round++) {
+        const change = round === 1 ? { growth: growthSeries(100) }
+            : round === 2 ? { growth: growthSeries(25, 100) }
+                : round === 3 ? { growth: [{ ...tail, state: '愿意重新查证', evidence: '明确承诺重新核查。' }] }
+                    : round === 4 ? { growthRemove: [growthSelector(removed)] } : { location: '地点' + round };
+        advance(memory, round, { 苏晚: change });
+        if ([1, 2, 3, 4, 20].includes(round)) expected.set(round, structuredClone(memory.stateLedger.characters.苏晚.growth));
+        const live = memory.stateSync.entries.at(-1);
+        const item = { id: 'large-growth-' + round, level: 0, roundRange: String(round),
+            startMessageId: round * 2 - 2, endMessageId: round * 2 - 1, text: '虚构成长记录' + round,
+            ...(round === 1 || live.postStateSnapshot ? { postStateSnapshot: structuredClone(memory.stateLedger) }
+                : { postStateDelta: structuredClone(live.postStateDelta) }),
+        };
+        memory.archivePool.push(item); memory.levels[0].push(item);
+        memory.lastProcessedMessageId = item.endMessageId; memory.lastProcessedRound = round;
+    }
+    assert.equal(expected.get(2).length, 125);
+    assert.equal(expected.get(4).length, 124);
+    assert.ok(memory.stateSync.entries.find(item => item.round === 20).postStateSnapshot);
+    assert.ok(memory.archivePool[1].postStateDelta);
+    const loaded = normalizeMemoryData(JSON.parse(JSON.stringify(memory)));
+    for (const [round, facts] of expected) {
+        assert.deepEqual(getStateLedgerAtMessage(loaded, round * 2 - 1).ledger.characters.苏晚.growth, facts);
+        assert.deepEqual(resolveStateLedgerAfterEntry(loaded, loaded.archivePool[round - 1]).characters.苏晚.growth, facts);
+    }
+    rollbackMemoryFromMessageIndex(loaded, 6);
+    assert.deepEqual(loaded.stateLedger.characters.苏晚.growth, expected.get(3));
+    rollbackMemoryFromMessageIndex(loaded, 4);
+    assert.deepEqual(loaded.stateLedger.characters.苏晚.growth, expected.get(2));
+    const archiveOnly = JSON.parse(JSON.stringify(memory));
+    archiveOnly.stateSync = null;
+    normalizeMemoryData(archiveOnly);
+    rollbackMemoryFromMessageIndex(archiveOnly, 4);
+    assert.deepEqual(archiveOnly.stateLedger.characters.苏晚.growth, expected.get(2));
+});
+
+test('all supported replacement delta paths retain more than 100 growth entries in live and archive replay', () => {
+    const first = mergeStateLedger({}, { characters: { 苏晚: { growth: growthSeries(100) } } }, 1);
+    const second = mergeStateLedger(first, { characters: { 苏晚: { growth: growthSeries(25, 100) } } }, 2);
+    const deltas = [
+        { t: 'v', v: second },
+        { t: 'o', v: { characters: { t: 'v', v: second.characters } } },
+        { t: 'o', v: { characters: { t: 'o', v: { 苏晚: { t: 'v', v: second.characters.苏晚 } } } } },
+        { t: 'o', v: { characters: { t: 'o', v: { 苏晚: { t: 'o', v: { growth: { t: 'v', v: second.characters.苏晚.growth } } } } } } },
+    ];
+    for (const delta of deltas) {
+        const memory = createEmptyMemoryData();
+        memory.stateLedger = structuredClone(second);
+        memory.stateSync = { version: 1, base: { round: 1, endMessageId: 1, ledger: structuredClone(first) },
+            entries: [{ round: 2, endMessageId: 3, postStateDelta: structuredClone(delta) }], lastError: null };
+        const entries = [
+            { id: 'first', level: 0, roundRange: '1', startMessageId: 0, endMessageId: 1, text: '第一批成长', postStateSnapshot: structuredClone(first) },
+            { id: 'second', level: 0, roundRange: '2', startMessageId: 2, endMessageId: 3, text: '第二批成长', postStateDelta: structuredClone(delta) },
+        ];
+        memory.archivePool = entries; memory.levels[0] = entries;
+        const loaded = normalizeMemoryData(JSON.parse(JSON.stringify(memory)));
+        assert.deepEqual(loaded.stateLedger.characters.苏晚.growth, second.characters.苏晚.growth);
+        assert.deepEqual(resolveStateLedgerAfterEntry(loaded, loaded.archivePool[1]).characters.苏晚.growth, second.characters.苏晚.growth);
+    }
+});
+
+for (const finalSnapshot of [false, true]) test('deleting a round rebases all accumulated growth in archive ' + (finalSnapshot ? 'snapshots' : 'deltas'), () => {
+    const memory = createEmptyMemoryData();
+    const chat = [];
+    const tail = growthSeries(1, 124)[0];
+    const deletedFact = growthSeries(1, 125)[0];
+    const survivingFact = growthSeries(1, 126)[0];
+    let established;
+    for (let round = 1; round <= 4; round++) {
+        chat.push({ is_user: true, mes: '虚构输入' + round }, { is_user: false, mes: '虚构剧情' + round });
+        const change = round === 1 ? { growth: growthSeries(100) }
+            : round === 2 ? { growth: growthSeries(25, 100) }
+                : round === 3 ? { growth: [{ ...tail, state: '被删除轮次中的判断' }, deletedFact] }
+                    : { growth: [survivingFact] };
+        advance(memory, round, { 苏晚: change });
+        if (round === 2) established = structuredClone(memory.stateLedger.characters.苏晚.growth);
+        const live = memory.stateSync.entries.at(-1);
+        const item = { id: 'large-rebase-' + round, level: 0, roundRange: String(round),
+            startMessageId: round * 2 - 2, endMessageId: round * 2 - 1, text: '虚构剧情' + round,
+            ...(round === 1 || (round === 4 && finalSnapshot) ? { postStateSnapshot: structuredClone(memory.stateLedger) }
+                : { postStateDelta: structuredClone(live.postStateDelta) }),
+        };
+        memory.archivePool.push(item); memory.levels[0].push(item);
+        memory.lastProcessedMessageId = item.endMessageId; memory.lastProcessedRound = round;
+    }
+    memory.stateSync = null;
+    const before = buildChatMessageFingerprint(chat);
+    chat.splice(4, 2);
+    reconcileMemoryAfterMessageDeletion(memory, chat, before, buildChatMessageFingerprint(chat));
+    const loaded = normalizeMemoryData(JSON.parse(JSON.stringify(memory)));
+    const facts = loaded.stateLedger.characters.苏晚.growth;
+    assert.equal(facts.length, 126);
+    assert.deepEqual(facts.slice(0, 125), established);
+    assert.equal(facts.some(entry => entry.key === deletedFact.key), false);
+    assert.deepEqual(facts.at(-1), { ...survivingFact, sourceRound: 3 });
+    assert.deepEqual(resolveStateLedgerAfterEntry(loaded, loaded.archivePool.at(-1)).characters.苏晚.growth, facts);
+});
+
+for (const clearAll of [false, true]) for (const storageType of ['delta', 'snapshot', 'ledger', 'characters', 'character']) {
+    test('deleting a growth removal round restores prior growth across ' + storageType + (clearAll ? ' after clearing all' : ' with a surviving later removal'), () => {
+        const memory = createEmptyMemoryData(), chat = [];
+        const belief = growth();
+        const other = growth('保留独立判断', { key: '独立判断', dimension: 'cognition', target: '' });
+        const added = growth('先核实消息来源', { key: '核实来源', dimension: 'values', target: '' });
+        let established;
+        for (let round = 1; round <= 4; round++) {
+            chat.push({ is_user: true, mes: '虚构输入' + round }, { is_user: false, mes: '虚构剧情' + round });
+            const change = round === 1 ? { growth: clearAll ? [belief] : [belief, other] }
+                : round === 2 ? { growthRemove: [growthSelector(belief)] }
+                    : round === 3 ? { growth: [added], ...(!clearAll ? { growthRemove: [growthSelector(other)] } : {}) }
+                        : { location: '码头' };
+            advance(memory, round, { 苏晚: change });
+            if (round === 1) established = structuredClone(memory.stateLedger.characters.苏晚.growth[0]);
+            const live = memory.stateSync.entries.at(-1);
+            let storage = round === 1 ? { postStateSnapshot: structuredClone(memory.stateLedger) }
+                : { postStateDelta: structuredClone(live.postStateDelta) };
+            if (round === 3) {
+                const ledger = structuredClone(memory.stateLedger);
+                if (storageType === 'snapshot') storage = { postStateSnapshot: ledger };
+                else if (storageType === 'ledger') storage = { postStateDelta: { t: 'v', v: ledger } };
+                else if (storageType === 'characters') storage = { postStateDelta: { t: 'o', v: { characters: { t: 'v', v: ledger.characters } } } };
+                else if (storageType === 'character') storage = { postStateDelta: { t: 'o', v: { characters: { t: 'o', v: { 苏晚: { t: 'v', v: ledger.characters.苏晚 } } } } } };
+            }
+            const item = { id: 'undo-growth-removal-' + round, level: 0, roundRange: String(round),
+                startMessageId: round * 2 - 2, endMessageId: round * 2 - 1, text: '虚构剧情' + round, ...storage };
+            memory.archivePool.push(item); memory.levels[0].push(item);
+            memory.lastProcessedMessageId = item.endMessageId; memory.lastProcessedRound = round;
+        }
+        memory.stateSync = null;
+        const loaded = normalizeMemoryData(JSON.parse(JSON.stringify(memory)));
+        const before = buildChatMessageFingerprint(chat);
+        chat.splice(2, 2);
+        reconcileMemoryAfterMessageDeletion(loaded, chat, before, buildChatMessageFingerprint(chat));
+        const reloaded = normalizeMemoryData(JSON.parse(JSON.stringify(loaded)));
+        const expected = [established, { ...normalizeGrowth([added])[0], sourceRound: 2 }];
+        assert.deepEqual(reloaded.stateLedger.characters.苏晚.growth, expected);
+        assert.deepEqual(resolveStateLedgerAfterEntry(reloaded, reloaded.archivePool[1]).characters.苏晚.growth, expected);
+        assert.deepEqual(getStateLedgerAtMessage(reloaded, 3).ledger.characters.苏晚.growth, expected);
+        rollbackMemoryFromMessageIndex(reloaded, 2);
+        assert.deepEqual(reloaded.stateLedger.characters.苏晚.growth, clearAll ? [established]
+            : [established, { ...normalizeGrowth([other])[0], sourceRound: 1 }]);
+    });
+}
+
+for (const storageType of ['delta', 'snapshot', 'ledger', 'characters', 'character']) {
+    test('surviving growth clear keeps only restored growth across ' + storageType, () => {
+        const memory = createEmptyMemoryData(), chat = [];
+        const belief = growth(), other = growth('独立查证', { key: '独立判断', dimension: 'cognition', target: '' });
+        let expected;
+        for (let round = 1; round <= 4; round++) {
+            chat.push({ is_user: true, mes: '虚构输入' + round }, { is_user: false, mes: '虚构剧情' + round });
+            advance(memory, round, { 苏晚: round === 1 ? { growth: [belief, other] }
+                : round === 2 ? { growthRemove: [growthSelector(belief)] }
+                    : round === 3 ? { growthRemove: [growthSelector(other)] } : { location: '码头' } });
+            if (round === 1) expected = [structuredClone(memory.stateLedger.characters.苏晚.growth[0])];
+            const ledger = structuredClone(memory.stateLedger), live = memory.stateSync.entries.at(-1);
+            let storage = round === 1 ? { postStateSnapshot: ledger } : { postStateDelta: structuredClone(live.postStateDelta) };
+            if (round === 3) {
+                assert.equal(Object.hasOwn(ledger.characters.苏晚, 'growth'), false);
+                if (storageType === 'snapshot') storage = { postStateSnapshot: ledger };
+                else if (storageType === 'ledger') storage = { postStateDelta: { t: 'v', v: ledger } };
+                else if (storageType === 'characters') storage = { postStateDelta: { t: 'o', v: { characters: { t: 'v', v: ledger.characters } } } };
+                else if (storageType === 'character') storage = { postStateDelta: { t: 'o', v: { characters: { t: 'o', v: { 苏晚: { t: 'v', v: ledger.characters.苏晚 } } } } } };
+            }
+            const item = { id: 'growth-clear-' + round, level: 0, roundRange: String(round),
+                startMessageId: round * 2 - 2, endMessageId: round * 2 - 1, text: '虚构剧情' + round, ...storage };
+            memory.archivePool.push(item); memory.levels[0].push(item);
+            memory.lastProcessedMessageId = item.endMessageId; memory.lastProcessedRound = round;
+        }
+        memory.stateSync = null;
+        const before = buildChatMessageFingerprint(chat);
+        chat.splice(2, 2);
+        reconcileMemoryAfterMessageDeletion(memory, chat, before, buildChatMessageFingerprint(chat));
+        const loaded = normalizeMemoryData(JSON.parse(JSON.stringify(memory)));
+        assert.deepEqual(loaded.stateLedger.characters.苏晚.growth, expected);
+        assert.deepEqual(resolveStateLedgerAfterEntry(loaded, loaded.archivePool[1]).characters.苏晚.growth, expected);
+        assert.deepEqual(getStateLedgerAtMessage(loaded, 3).ledger.characters.苏晚.growth, expected);
+    });
+}
+
+for (const mode of ['full', 'incremental']) test(mode + ' growthRemove resolves stable targets and replaces only precise identities', () => {
+    const apply = (previous, characters, round) => mode === 'full'
+        ? mergeStateLedger(previous, { characters }, round)
+        : applyStateChanges(previous, patch(characters), round);
+    const initial = mergeStateLedger({}, { characters: {
+        苏晚: actor({ aliases: ['苏小姐'], growth: [
+            growth('先核实导师的命令', { target: '沈砚' }),
+            growth('只服从已经核实的公开命令', { key: '公开命令', target: '沈砚' }),
+            growth('信任姐姐', { target: '苏晴' }),
+            growth('自己查证', { dimension: 'cognition', target: '' }),
+            growth('旧重复判断', { key: '重复信任', target: '沈砚' }),
+        ] }),
+        沈砚: actor({ aliases: ['沈先生'] }), 苏晴: actor(),
+    } }, 1);
+    let next = apply(initial, { 苏小姐: {
+        growthRemove: [growthSelector(growth('', { target: '沈先生' })),
+            growthSelector(growth('', { key: '重复信任', target: '沈先生' }))],
+        growth: [growth('愿意听取解释，但仍核实命令', { target: '沈先生', sourceRound: 999 })],
+    } }, 3);
+    assert.equal(next.characters.苏小姐, undefined);
+    assert.equal(next.characters.苏晚.growth.length, 4);
+    const replaced = next.characters.苏晚.growth.find(item => item.dimension === 'relationship'
+        && item.target === '沈砚' && item.key === '对导师的信任');
+    assert.equal(replaced.state, '愿意听取解释，但仍核实命令');
+    assert.equal(replaced.sourceRound, 3);
+    assert.deepEqual(next.characters.苏晚.growth.filter(item => item !== replaced), initial.characters.苏晚.growth.slice(1, 4));
+    assert.equal(JSON.stringify(next).includes('growthRemove'), false);
+    next = apply(next, { 苏晚: { growthRemove: [growthSelector(replaced)] } }, 4);
+    assert.deepEqual(next.characters.苏晚.growth, initial.characters.苏晚.growth.slice(1, 4));
+    const omitted = apply(next, { 苏晚: { location: '码头', growth: [] } }, 5);
+    assert.deepEqual(omitted.characters.苏晚.growth, next.characters.苏晚.growth);
+    const cleared = apply(omitted, { 苏晚: { growthRemove: omitted.characters.苏晚.growth.map(growthSelector) } }, 6);
+    assert.equal(Object.hasOwn(cleared.characters.苏晚, 'growth'), false);
+    assert.equal(Object.hasOwn(apply(cleared, { 苏晚: { growth: [] } }, 7).characters.苏晚, 'growth'), false);
+    assert.equal(initial.characters.苏晚.growth.length, 5);
+});
+
+for (const mode of ['full', 'incremental']) test(mode + ' malformed growthRemove rejects the whole multi-character update atomically', () => {
+    const previous = mergeStateLedger({}, { characters: { 苏晚: actor({ growth: [growth()] }), 沈砚: actor() } }, 1);
+    const valid = growthSelector(previous.characters.苏晚.growth[0]);
+    for (const invalid of [null, {}, '信任', [null], [{ key: valid.key, dimension: ['relationship'], target: '导师' }],
+        [{ ...valid, target: '' }], [{ ...valid, target: 1 }], [{ ...valid, sourceRound: 99 }],
+        [valid, { ...valid, dimension: 'unknown' }], Array(101).fill(valid)]) {
+        const before = JSON.stringify(previous);
+        const characters = { 沈砚: { location: '码头' }, 苏晚: { location: '码头', growthRemove: invalid } };
+        assert.throws(() => mode === 'full'
+            ? mergeStateLedger(previous, { characters }, 2)
+            : applyStateChanges(previous, patch(characters), 2));
+        assert.equal(JSON.stringify(previous), before);
+    }
+});
+
+test('growthRemove survives live delta and keyframe reloads and rolls back deletions and replacements', () => {
+    const memory = createEmptyMemoryData();
+    const belief = growth('相信导师的判断');
+    const judgment = growth('遇事独立查证', { key: '独立判断', dimension: 'cognition', target: '', evidence: '多次自行查阅卷宗核实。' });
+    advance(memory, 1, { 苏晚: { growth: [belief, judgment] } });
+    for (let round = 2; round <= 22; round++) {
+        const change = round === 19
+            ? { growthRemove: [growthSelector(belief)], growth: [growth('先核实命令再行动', { sourceRound: 999 })] }
+            : round === 20 ? { growthRemove: [growthSelector(belief)] }
+                : round === 21 ? { growthRemove: [growthSelector(judgment)] } : { location: '地点' + round };
+        advance(memory, round, { 苏晚: change });
+    }
+    assert.ok(memory.stateSync.entries.find(item => item.round === 20).postStateSnapshot);
+    assert.ok(memory.stateSync.entries.find(item => item.round === 21).postStateDelta);
+    const loaded = normalizeMemoryData(JSON.parse(JSON.stringify(memory)));
+    assert.equal(Object.hasOwn(loaded.stateLedger.characters.苏晚, 'growth'), false);
+    assert.equal(getStateLedgerAtMessage(loaded, 35).ledger.characters.苏晚.growth[0].state, belief.state);
+    const beforeDeletion = getStateLedgerAtMessage(loaded, 37).ledger.characters.苏晚.growth;
+    assert.equal(beforeDeletion.find(item => item.dimension === 'relationship').sourceRound, 19);
+    assert.deepEqual(getStateLedgerAtMessage(loaded, 39).ledger.characters.苏晚.growth.map(item => item.key), ['独立判断']);
+    assert.equal(Object.hasOwn(getStateLedgerAtMessage(loaded, 41).ledger.characters.苏晚, 'growth'), false);
+
+    const undoneClear = normalizeMemoryData(JSON.parse(JSON.stringify(loaded)));
+    rollbackMemoryFromMessageIndex(undoneClear, 40);
+    assert.deepEqual(undoneClear.stateLedger.characters.苏晚.growth.map(item => item.key), ['独立判断']);
+    const undoneDelete = normalizeMemoryData(JSON.parse(JSON.stringify(loaded)));
+    rollbackMemoryFromMessageIndex(undoneDelete, 38);
+    assert.deepEqual(undoneDelete.stateLedger.characters.苏晚.growth, beforeDeletion);
+    rollbackMemoryFromMessageIndex(loaded, 36);
+    assert.equal(loaded.stateLedger.characters.苏晚.growth[0].state, belief.state);
+    assert.equal(loaded.stateLedger.characters.苏晚.growth[0].sourceRound, 1);
+    advance(loaded, 19, { 苏晚: { growth: [growth('愿意与导师共同调查')] } });
+    assert.equal(loaded.stateLedger.characters.苏晚.growth.length, 2);
+    assert.equal(loaded.stateLedger.characters.苏晚.growth[0].state, '愿意与导师共同调查');
+    assert.equal(loaded.stateLedger.characters.苏晚.growth[0].sourceRound, 19);
+});
+
+for (const finalSnapshot of [false, true]) test('growthRemove archive ' + (finalSnapshot ? 'snapshots' : 'deltas') + ' reload and rollback retain exact survivors', () => {
+    const memory = createEmptyMemoryData();
+    const belief = growth();
+    const judgment = growth('独立判断', { key: '独立判断', dimension: 'cognition', target: '' });
+    for (let round = 1; round <= 3; round++) {
+        advance(memory, round, { 苏晚: round === 1 ? { growth: [belief, judgment] }
+            : { growthRemove: [growthSelector(round === 2 ? belief : judgment)] } });
+        const live = memory.stateSync.entries.at(-1);
+        const storage = round === 1 || (round === 3 && finalSnapshot)
+            ? { postStateSnapshot: structuredClone(memory.stateLedger) }
+            : { postStateDelta: structuredClone(live.postStateDelta) };
+        const item = { id: 'growth-removal-' + round, level: 0, roundRange: String(round),
+            startMessageId: round * 2 - 2, endMessageId: round * 2 - 1, text: '成长状态变化', ...storage };
+        memory.archivePool.push(item); memory.levels[0].push(item);
+        memory.lastProcessedMessageId = item.endMessageId; memory.lastProcessedRound = round;
+    }
+    memory.stateSync = null;
+    const loaded = normalizeMemoryData(JSON.parse(JSON.stringify(memory)));
+    assert.equal(Object.hasOwn(resolveStateLedgerAfterEntry(loaded, loaded.archivePool.at(-1)).characters.苏晚, 'growth'), false);
+    const previous = resolveStateLedgerAfterEntry(loaded, loaded.archivePool[1]).characters.苏晚.growth;
+    assert.deepEqual(previous.map(item => item.key), ['独立判断']);
+    assert.equal(previous[0].sourceRound, 1);
+    rollbackMemoryFromMessageIndex(loaded, 4);
+    assert.deepEqual(loaded.stateLedger.characters.苏晚.growth, previous);
+    rollbackMemoryFromMessageIndex(loaded, 2);
+    assert.deepEqual(loaded.stateLedger.characters.苏晚.growth.map(item => item.key), ['对导师的信任', '独立判断']);
 });

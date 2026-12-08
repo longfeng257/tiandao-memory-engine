@@ -235,14 +235,15 @@ export function buildChatHistoryReplacement(memory, fullChat, coreChat, settings
     const ledger = ledgerSource.ledger;
     const ledgerEnd = ledgerSource.endMessageId;
     const ledgerRound = ledgerSource.round;
+    const expectsStateUpdate = resolveStateUpdateMode(settings) === "main_response" && !["quiet", "impersonate"].includes(options.generationType);
     const hasLedger = ledger && (Object.keys(ledger.characters || {}).length || ledger.todosAndPromises?.some(item => !item.completed) || (ledger.time && !/^未知/.test(ledger.time)));
     if (hasLedger) {
-        const text = buildInjectedMemoryPrompt({ stateLedger: ledger }, [], primaryName, { ledgerOnly: true, snapshotRound: ledgerRound });
+        const text = buildInjectedMemoryPrompt({ stateLedger: ledger }, [], primaryName, { ledgerOnly: true, snapshotRound: ledgerRound, includeGrowthIdentity: expectsStateUpdate });
         // A snapshot is inserted after its source round and before newer raw dialogue.
         const position = ledgerEnd >= 0 ? ledgerEnd + 0.5 : -0.5;
         events.push({ position, sequence: events.length, message: narrator(text, 'ledger', ledgerRound) });
     }
-    if (resolveStateUpdateMode(settings) === "main_response" && !["quiet", "impersonate"].includes(options.generationType)) {
+    if (expectsStateUpdate) {
         const protocol = narrator(buildStateUpdateInstruction(ledgerRound, true), 'state_protocol', ledgerRound);
         events.push({ position: generationEnd + (preservesAssistantTail ? -0.1 : 1), sequence: events.length, message: protocol });
     }
