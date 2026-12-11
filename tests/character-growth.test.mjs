@@ -255,6 +255,6 @@ test('101-entry update and removal commands reject atomically even when identiti
 });
 
 test('growth instructions require concise replacement states and explicit precise removal commands', () => {
-    for (const rule of ['简洁当前状态', '整体替换旧状态', '不逐轮追加', 'growthRemove', '不按相似文案猜测合并',
+    for (const rule of ['简洁当前状态', '整体替换旧状态', '不逐轮追加', '一句简短、可核对的事实或短对话', 'growthRemove', '不按相似文案猜测合并',
         '全部清空也须逐项列出 selector', 'sourceRound 由插件记录']) assert.ok(CHARACTER_MEMORY_RULES.includes(rule), rule);
 });

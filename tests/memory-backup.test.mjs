@@ -147,7 +147,30 @@ test("versioned backups round trip with the export time and advisory chat signat
     assert.equal(backup.parseMemoryBackup(text, recovery.recoveryChatSignature(makeChat("门关上了"))).sourceVerified, false);
 });
 
-test("backups round trip accumulated growth beyond 100 in current, archived and live ledgers", () => {
+test("backups validate and round trip placed item lists in live and snapshot ledgers", () => {
+    const memory = makeMemory();
+    memory.stateLedger.characters = { 旅人: {
+        named: true,
+        inventory: ["铜钥匙：随身携带"],
+        placedItems: ["黄铜提灯：炼金室墙柱铁钩"],
+        removedItemsLock: [],
+    } };
+    memory.stateSync = {
+        version: 1,
+        base: { round: 1, endMessageId: 1, ledger: structuredClone(memory.stateLedger) },
+        entries: [],
+        lastError: null,
+    };
+    const parsed = backup.parseMemoryBackup(JSON.stringify(backup.createMemoryBackup(memory, "placed-items", 10)), "placed-items");
+    assert.deepEqual(parsed.memory.stateLedger.characters.旅人.placedItems, ["黄铜提灯：炼金室墙柱铁钩"]);
+    assert.deepEqual(parsed.memory.stateSync.base.ledger.characters.旅人.placedItems, ["黄铜提灯：炼金室墙柱铁钩"]);
+
+    const invalid = structuredClone(memory);
+    invalid.stateLedger.characters.旅人.placedItems = [{}];
+    assert.throws(() => backup.parseMemoryBackup(JSON.stringify(invalid), ""), /stateLedger.*placedItems|placedItems/);
+});
+
+test('backups round trip accumulated growth beyond 100 in current, archived and live ledgers', () => {
     const memory = makeMemory();
     const snapshots = [];
     for (let round = 1; round <= 2; round++) {

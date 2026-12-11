@@ -511,6 +511,10 @@ test("character cards and their inventory lists are collapsed disclosures", () =
     assert.match(indexSource, /class="tiandao-char-body" \$\{characterExpanded \? "" : "hidden"\}/);
     assert.match(indexSource, /data-item-toggle="\$\{escapeHTML\(name\)\}"/);
     assert.match(indexSource, /class="tiandao-item-list" \$\{inventoryExpanded \? "" : "hidden"\}/);
+    assert.match(indexSource, /data-item-toggle="placed:\$\{escapeHTML\(name\)\}"/);
+    assert.match(indexSource, /const key = `\$\{getChatKey\(\)\}::\$\{itemToggle\.dataset\.itemToggle \|\| ""\}`/);
+    assert.match(indexSource, /expandedInventoryCards\.add\(key\)/);
+    assert.match(indexSource, /<b>放置物品<\/b>/);
     assert.match(styleSource, /\.tiandao-char-body\[hidden\][\s\S]{0,80}display:\s*none/);
     assert.match(styleSource, /\.tiandao-item-list\[hidden\][\s\S]{0,80}display:\s*none/);
 });
@@ -519,6 +523,7 @@ test("ledger items can be deleted after confirmation and refresh injection", () 
     assert.match(indexSource, /data-delete-item="\$\{kind\}"/);
     assert.match(indexSource, /class="tiandao-item-delete"/);
     assert.match(indexSource, /async function deleteLedgerItem\(characterName, itemKind, itemIndex, button = null\)/);
+    assert.match(indexSource, /itemKind === "placed" \? "placedItems"/);
     assert.match(indexSource, /只会修改当前状态账本，不会改动历史剧情/);
     assert.match(indexSource, /currentInfo\[field\] = previousList/);
     assert.match(indexSource, /await refreshPromptInjection\("", \{ skipRetrieval: true \}\)/);

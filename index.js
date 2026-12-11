@@ -5003,15 +5003,17 @@ function buildLedgerHtml(memoryData, freshness = getLedgerFreshness(memoryData),
     for (const [name, info] of entries) {
         if (!info) continue;
         const inventoryItems = Array.isArray(info.inventory) ? info.inventory : [];
+        const placedItems = Array.isArray(info.placedItems) ? info.placedItems : [];
         const removedItems = Array.isArray(info.removedItemsLock) ? info.removedItemsLock : [];
         const renderItemChips = (items, kind, removed = false) => items.map((text, index) => {
             const rawText = String(text);
             const label = removed && !/已摘|未佩戴|已脱/.test(rawText)
                 ? `${rawText}（已脱下/摘下）`
                 : rawText;
+            const category = kind === "placed" ? "放置物品" : (removed ? "已脱下/摘下记录" : "随身道具");
             const deleteTitle = memoryBusy
                 ? "总结进行中，完成后再删除记录"
-                : (removed ? "从当前状态账本删除这条卸下记录" : "从当前状态账本删除这件随身道具");
+                : `从${category}删除这条记录`;
             return `<span class="tiandao-item-chip${removed ? " tiandao-item-off" : ""}">
                 <span class="tiandao-item-text">${escapeHTML(label)}</span>
                 <button type="button"
@@ -5020,13 +5022,14 @@ function buildLedgerHtml(memoryData, freshness = getLedgerFreshness(memoryData),
                     data-delete-item="${kind}"
                     data-item-index="${index}"
                     title="${deleteTitle}"
-                    aria-label="${removed ? "删除卸下记录" : "删除随身道具"}：${escapeHTML(rawText)}"
+                    aria-label="删除${category}：${escapeHTML(rawText)}"
                     ${memoryBusy ? "disabled" : ""}>
                     <i class="fa-solid fa-trash-can" aria-hidden="true"></i>
                 </button>
             </span>`;
         }).join("");
         const itemListId = `tiandao-char-items-${charCards.length}`;
+        const placedListId = `tiandao-char-placed-items-${charCards.length}`;
         const itemHtml = inventoryItems.length > 0
             ? (() => {
                 const inventoryExpanded = expandedInventoryCards.has(`${chatKey}::${name}`);
@@ -5047,6 +5050,30 @@ function buildLedgerHtml(memoryData, freshness = getLedgerFreshness(memoryData),
                     <div id="${itemListId}" class="tiandao-item-list" ${inventoryExpanded ? "" : "hidden"}>${chips}</div>
                 </div>`;
             })()
+            : "";
+        const placedHtml = placedItems.length > 0
+            ? (() => {
+                const placedExpanded = expandedInventoryCards.has(`${chatKey}::placed:${name}`);
+                const chips = renderItemChips(placedItems, "placed");
+                return `<div class="tiandao-char-item-section">
+                    <button type="button"
+                        class="tiandao-item-toggle"
+                        data-item-toggle="placed:${escapeHTML(name)}"
+                        aria-expanded="${placedExpanded ? "true" : "false"}"
+                        aria-controls="${placedListId}">
+                        <span class="tiandao-item-heading">
+                            <i class="fa-solid fa-box-open"></i>
+                            <b>放置物品</b>
+                            <span class="tiandao-item-count">${placedItems.length} 件</span>
+                        </span>
+                        <i class="fa-solid fa-chevron-down tiandao-item-chevron${placedExpanded ? " expanded" : ""}" aria-hidden="true"></i>
+                    </button>
+                    <div id="${placedListId}" class="tiandao-item-list" ${placedExpanded ? "" : "hidden"}>${chips}</div>
+                </div>`;
+            })()
+            : "";
+        const itemTrackingHtml = inventoryItems.length || placedItems.length
+            ? `<div class="tiandao-char-prop"><b>物品追踪</b></div>${itemHtml}${placedHtml}`
             : "";
         const removedHtml = removedItems.length > 0
             ? `<details class="tiandao-char-removed-section">
@@ -5098,11 +5125,12 @@ function buildLedgerHtml(memoryData, freshness = getLedgerFreshness(memoryData),
                     ${aliasHtml}
                     <div class="tiandao-char-prop"><b>身体状态</b>: ${escapeHTML(appearance.bodyStatus || "未记录")}</div>
                     <div class="tiandao-char-prop"><b>当前行动</b>: ${escapeHTML(appearance.statusAndAction || "无持续行动")}</div>
-                    <div class="tiandao-char-prop"><b>当前衣着</b>: ${escapeHTML(appearance.wear || "未记录")}</div>
+                    <div class="tiandao-char-prop"><b>衣物追踪</b></div>
+                    <div class="tiandao-char-prop"><b>当前穿着</b>: ${escapeHTML(appearance.wear || "未记录")}</div>
+                    ${removedHtml}
                     ${viewHtml}
                     ${growthHtml}
-                    ${itemHtml}
-                    ${removedHtml}
+                    ${itemTrackingHtml}
                 </div>
             </div>
         `);
@@ -5159,7 +5187,7 @@ async function deleteLedgerItem(characterName, itemKind, itemIndex, button = nul
     const info = memoryData.stateLedger?.characters?.[characterName];
     const field = itemKind === "removed"
         ? "removedItemsLock"
-        : (itemKind === "inventory" ? "inventory" : "");
+        : (itemKind === "inventory" ? "inventory" : (itemKind === "placed" ? "placedItems" : ""));
     if (!info || !field || !Number.isInteger(itemIndex)) {
         updateFloatingWidgetUI();
         updateStatusBar("⚠️ 该人物的状态记录已变化，请刷新后重试", true);
@@ -5173,7 +5201,8 @@ async function deleteLedgerItem(characterName, itemKind, itemIndex, button = nul
         return;
     }
 
-    const fieldLabel = itemKind === "removed" ? "已摘下记录" : "随身道具";
+    const fieldLabel = itemKind === "removed" ? "衣物追踪中的已脱下记录"
+        : (itemKind === "placed" ? "放置物品" : "随身道具");
     const confirmed = confirm(
         `确定从「${characterName}」的${fieldLabel}中删除「${itemText}」吗？\n\n`
         + "只会修改当前状态账本，不会改动历史剧情。",
@@ -5182,7 +5211,7 @@ async function deleteLedgerItem(characterName, itemKind, itemIndex, button = nul
 
     const previousList = list.slice();
     const stateStorageCapture = captureLatestL0StateStorage(memoryData);
-    const checkpoint = checkpointBeforeChange("删除随身物品", memoryData);
+    const checkpoint = checkpointBeforeChange(`删除${fieldLabel}`, memoryData);
     if (!checkpoint) return;
     button?.setAttribute("disabled", "");
     try {

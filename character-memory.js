@@ -19,7 +19,7 @@ export const CHARACTER_MEMORY_RULES = [
     '角色成长：growth 只保存已经成立的简洁当前状态数组，每项使用稳定 key、dimension、target、state、evidence。dimension 只能为 lifeStage、nature、cognition、personality、values、relationship；target 仅用于关系对象，其他维度留空。沿用同一 key 更新该方面，state 和 evidence 写完整最新值，整体替换旧状态，不拼接历次变化、不逐轮追加或另起 key；lifeStage 和 nature 的 key 分别固定为 lifeStage、nature。',
     '成长删除：growthRemove 是精确身份 selector 数组，每项只允许 key、dimension、可选 target；relationship 必须填写原成长项的关系对象 target。清除错误、重复或被替代的旧项时，逐项填写其原 key、dimension、target；不按相似文案猜测合并，不连带删除其他方面或关系对象。替换旧 key 时同时给出 growthRemove 和完整的新 growth 项，先删后写。未返回 growth 或 growth=[] 都保留未明确删除的旧项；全部清空也须逐项列出 selector。growthRemove 只是本次命令，不是成长状态，不写入长期档案。',
     'lifeStage 仅依据明确年龄、时间跳跃或发育/衰老事实；nature 记录剧情已明确的存在方式、感知和认知边界，不能仅凭“机械/人类/神明”套用刻板认知或擅自增加能力。不同存在不必遵循人类年龄阶段。',
-    '认知、价值、性格与关系的持久变化必须有原文明确表态或后续多次行为支持。evidence 写本段具体事实或可核对的明确对话，不把单次愤怒、恐惧、悲伤、受伤、重大事件本身直接推成永久性格改变；可以先只记事件，待有依据再更新成长。允许恢复、反复和关系缓和，不强制成长或全盘改写旧性格。',
+    '认知、价值、性格与关系的持久变化必须有原文明确表态或后续多次行为支持。evidence 只写一句简短、可核对的事实或短对话，不复述成长过程或展开分析；不把单次愤怒、恐惧、悲伤、受伤、重大事件本身直接推成永久性格改变；可以先只记事件，待有依据再更新成长。允许恢复、反复和关系缓和，不强制成长或全盘改写旧性格。',
     'growth 的 state 描述当前具体判断/选择方式和适用范围；关系变化只作用于对应 target。私密成长及 evidence 仅供该角色演绎，不能让其他角色自动知道，也不写入公共剧情摘要。sourceRound 由插件记录，不要生成轮次或照抄示例。没有依据时省略 growth。',
 ].join('\n');
 
@@ -147,8 +147,8 @@ export function shouldTrackCharacter(name, info = {}, { existing = false } = {})
     const identity = text(info.canonicalName) || name;
     if (info.named === false || anonymousName(identity)) {
         // Legacy unnamed quest holders are retained conservatively until classified.
-        return existing && info.importance === undefined && info.named === undefined
-            && Boolean(info.inventory?.length || info.removedItemsLock?.length || info.viewTarget || normalizeGrowth(info.growth).length);
+            return existing && info.importance === undefined && info.named === undefined
+            && Boolean(info.inventory?.length || info.placedItems?.length || info.removedItemsLock?.length || info.viewTarget || normalizeGrowth(info.growth).length);
     }
     return true; // Existing named records remain compatible; the model classifies significance as it reads story.
 }

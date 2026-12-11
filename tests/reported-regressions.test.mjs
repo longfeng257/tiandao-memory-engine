@@ -35,6 +35,11 @@ test('item identity preserves distinguishing descriptions and separate coloured 
     assert.equal(normalizeCharacterItems({ inventory: ['戒指（红宝石镶嵌在戒面上）', '戒指（蓝宝石镶嵌在戒面上）'] }).inventory.length, 2);
     assert.equal(normalizeCharacterItems({ inventory: ['徽章（系在蓝色缎带上的红色银鹰）', '徽章（系在蓝色缎带上的白色银鹰）'] }).inventory.length, 2);
     assert.equal(ledgerItemIdentity('外套（尚未脱下）'), ledgerItemIdentity('外套（已脱下）'));
+    assert.equal(ledgerItemIdentity('黄铜提灯：左手提握'), '黄铜提灯');
+    assert.equal(ledgerItemIdentity('黄铜提灯：挂于墙柱铁钩'), '黄铜提灯');
+    assert.notEqual(ledgerItemIdentity('戒指（红宝石）：当前随身'), ledgerItemIdentity('戒指（蓝宝石）：当前随身'));
+    assert.deepEqual(normalizeCharacterItems({ inventory: ['黄铜提灯：手持', '黄铜提灯：左手提握'] }).inventory,
+        ['黄铜提灯：左手提握']);
     assert.notEqual(ledgerItemIdentity('小型脱水机的钥匙'), ledgerItemIdentity('钥匙'));
     assert.equal(normalizeCharacterItems({ removedItemsLock: ['外套（黑色，已脱下）', '外套（白色，已脱下）'] }).removedItemsLock.length, 2);
 });
@@ -119,22 +124,31 @@ test('chronological item order keeps latest state even across JSON round-trip an
     assert.equal(reversed.inventory.length, 2);
 });
 
-test('per-reply item changes keep one row per physical object, not one row per wording', () => {
+test('per-reply item changes move named objects between carried and placed states', () => {
     let ledger = { time: '未知时间', todosAndPromises: [], characters: {
-        旅人: { named: true, location: '营地', wear: '西装', inventory: [], removedItemsLock: [] },
+        旅人: { named: true, location: '营地', wear: '西装', inventory: [], placedItems: [], removedItemsLock: [] },
     } };
     const step = (round, change) => {
         ledger = applyStateChanges(ledger, { version: 1, baseRound: round - 1, changes: { characters: { 旅人: change } } }, round);
     };
-    step(1, { inventoryAdd: ['深灰色定制西装（挂于主卧衣帽间外侧黄铜衣架上）'] });
-    step(2, { inventoryAdd: ['深灰色定制西装（穿在身上）'] });
-    step(3, { inventoryAdd: ['手机（转移至深灰西装内侧口袋）'] });
-    step(4, { inventoryAdd: ['手机（放在床头柜上）'] });
-    assert.deepEqual(ledger.characters.旅人.inventory, ['深灰色定制西装（穿在身上）', '手机（放在床头柜上）']);
-    step(5, { removedItemsLockAdd: ['深灰色定制西装（已脱下搭在沙发扶手上）'] });
-    step(6, { removedItemsLockAdd: ['深灰色定制西装（已脱下搭在二层包厢沙发上）'] });
-    assert.deepEqual(ledger.characters.旅人.inventory, ['手机（放在床头柜上）']);
-    assert.deepEqual(ledger.characters.旅人.removedItemsLock, ['深灰色定制西装（已脱下搭在二层包厢沙发上）']);
+    step(1, { inventoryAdd: ['黄铜提灯：维安诺左手提握'] });
+    step(2, { placedItemsAdd: ['黄铜提灯：药剂炼金室盥洗间墙柱铁钩'] });
+    assert.deepEqual(ledger.characters.旅人.inventory, []);
+    assert.deepEqual(ledger.characters.旅人.placedItems, ['黄铜提灯：药剂炼金室盥洗间墙柱铁钩']);
+    step(3, { placedItemsAdd: ['黄铜提灯：药剂炼金室盥洗间桌面'] });
+    assert.deepEqual(ledger.characters.旅人.placedItems, ['黄铜提灯：药剂炼金室盥洗间桌面']);
+    step(4, { inventoryAdd: ['黄铜提灯：维安诺左手重新提握'] });
+    assert.deepEqual(ledger.characters.旅人.inventory, ['黄铜提灯：维安诺左手重新提握']);
+    assert.deepEqual(ledger.characters.旅人.placedItems, []);
+    step(5, { removedItemsLockAdd: ['深灰色定制西装：挂在主卧衣帽间外侧黄铜衣架上'] });
+    step(6, { removedItemsLockAdd: ['深灰色定制西装：搭在二层包厢沙发上'] });
+    assert.deepEqual(ledger.characters.旅人.inventory, ['黄铜提灯：维安诺左手重新提握']);
+    assert.deepEqual(ledger.characters.旅人.placedItems, []);
+    assert.deepEqual(ledger.characters.旅人.removedItemsLock, ['深灰色定制西装：搭在二层包厢沙发上']);
+    const distinct = normalizeCharacterItems({ placedItems: [
+        '手机（编号1）：书桌上', '手机（编号2）：床头柜上',
+    ] });
+    assert.equal(distinct.placedItems.length, 2);
 });
 
 test('removed clothing ends with the outfit, while accessories stay locked until worn again', () => {
@@ -223,7 +237,7 @@ test('reworded belt/garment removal annotations across model switches stay one i
 for (const placement of ['拎在手里', '拿在手里', '捧在手中', '握在手中', '夹在臂弯里', '塞进口袋', '叠在桌上', '摆在桌上', '搁在床头']) {
     test(`item placement ${placement} updates one identity and unlocks on re-wear`, () => {
         const original = '眼镜（编号1，已摘下）';
-        const variants = [`眼镜（编号1，${placement}）`, `眼镜（编号1${placement}）`, `眼镜：编号1，现${placement}`];
+        const variants = [`眼镜（编号1，${placement}）`, `眼镜（编号1${placement}）`, `眼镜（编号1）：现${placement}`, `眼镜：编号1，现${placement}`];
         for (const variant of variants) assert.equal(ledgerItemIdentity(variant), ledgerItemIdentity(original));
         assert.notEqual(ledgerItemIdentity(`眼镜（编号2${placement}）`), ledgerItemIdentity(original));
 
@@ -252,8 +266,12 @@ test('organization-like identity words and state-prefix boundaries remain distin
         assert.equal(ledgerItemIdentity(`徽章（${organization}，已摘下放在桌上）`), `徽章(${organization})`);
     }
     const old = '徽章（编号1，红色，归真会，所有者甲，仪式专用，已摘下放在蓝色盒中）';
-    const latest = '徽章：已摘下的编号1，红色，归真会，所有者甲，仪式专用';
+    const latest = '徽章（编号1，红色，归真会，所有者甲，仪式专用）：已摘下放在蓝色盒中';
+    const legacyLatest = '徽章：已摘下的编号1，红色，归真会，所有者甲，仪式专用';
     assert.equal(ledgerItemIdentity(old), ledgerItemIdentity(latest));
+    assert.equal(ledgerItemIdentity(old), ledgerItemIdentity(legacyLatest));
+    assert.equal(ledgerItemIdentity('徽章（编号1，红色）：桌面'), ledgerItemIdentity('徽章（编号1，红色）：背包'));
+    assert.notEqual(ledgerItemIdentity('徽章（编号1，红色）：桌面'), ledgerItemIdentity('徽章（编号2，红色）：桌面'));
     assert.equal(ledgerItemIdentity('现已解下的徽章（编号1）'), ledgerItemIdentity('徽章（编号1）'));
     assert.equal(ledgerItemIdentity('先放在衣架上的徽章'), '徽章');
     assert.equal(ledgerItemIdentity('徽章（编号1，红色）'), ledgerItemIdentity('徽章（编号1放在桌上的红色）'));
@@ -304,8 +322,10 @@ test('identity text containing 由 or 被 keeps numbered objects separate throug
 
 test('state-side color, organization and temporary holder do not become item identity', () => {
     const original = '徽章（编号1，红色，归真会，所有者甲，仪式专用，已摘下放在蓝色盒中）';
-    const moved = '徽章：仪式专用，所有者甲，归真会，编号1，红色，现由收容局的深红色手套守卫保管';
+    const moved = '徽章（编号1，红色，归真会，所有者甲，仪式专用）：现由收容局的深红色手套守卫保管';
+    const legacyMoved = '徽章：仪式专用，所有者甲，归真会，编号1，红色，现由收容局的深红色手套守卫保管';
     assert.equal(ledgerItemIdentity(original), ledgerItemIdentity(moved));
+    assert.equal(ledgerItemIdentity(original), ledgerItemIdentity(legacyMoved));
     assert.equal(ledgerItemIdentity('徽章（编号1放在长裤口袋）'), ledgerItemIdentity('徽章（编号1放在客厅桌面）'));
     assert.equal(ledgerItemIdentity('徽章（已摘下的编号1）'), ledgerItemIdentity('徽章（编号1，已摘下）'));
 

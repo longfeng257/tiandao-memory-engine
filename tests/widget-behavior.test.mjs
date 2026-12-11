@@ -235,6 +235,26 @@ test("failed inventory persistence restores normalized items and permits a retry
     assert.equal(memory.stateLedger.characters.旅人.inventory.length, 0);
 });
 
+test("failed placed-item persistence restores the list and permits a retry", async () => {
+    const h = harness();
+    const memory = h.current().chatMetadata.tiandao_memory;
+    memory.stateLedger.characters.旅人.placedItems = ["黄铜提灯：炼金室墙柱铁钩"];
+    let rejectSave, startSave;
+    const started = new Promise(resolve => { startSave = resolve; });
+    h.current().saveMetadata = () => new Promise((resolve, reject) => { rejectSave = reject; startSave(); });
+    const pending = h.api.deleteLedgerItem("旅人", "placed", 0);
+    await started;
+    assert.equal(h.api.memoryOperationBusy(), true);
+    engine.normalizeMemoryData(memory);
+    h.current().saveMetadata = async () => {};
+    rejectSave(Error("disk full"));
+    await pending;
+    assert.deepEqual(Array.from(memory.stateLedger.characters.旅人.placedItems), ["黄铜提灯：炼金室墙柱铁钩"]);
+    assert.equal(h.api.memoryOperationBusy(), false);
+    await h.api.deleteLedgerItem("旅人", "placed", 0);
+    assert.deepEqual(memory.stateLedger.characters.旅人.placedItems, []);
+});
+
 test("a failed save after switching chats cannot save or report errors into the next chat", async () => {
     const h = harness();
     const original = h.current();
@@ -1802,7 +1822,7 @@ test("character appearance renders body, action and wear on separate rows withou
     });
     const before = structuredClone(memory.stateLedger);
     const html = h.api.buildLedgerHtml(memory);
-    assert.match(html, /<div class="tiandao-char-prop"><b>身体状态<\/b>: 左前臂擦伤已包扎<\/div>\s*<div class="tiandao-char-prop"><b>当前行动<\/b>: 正在核对渡口地图<\/div>\s*<div class="tiandao-char-prop"><b>当前衣着<\/b>: 靛蓝外套、灰色长裤<\/div>/);
+    assert.match(html, /<div class="tiandao-char-prop"><b>身体状态<\/b>: 左前臂擦伤已包扎<\/div>\s*<div class="tiandao-char-prop"><b>当前行动<\/b>: 正在核对渡口地图<\/div>\s*<div class="tiandao-char-prop"><b>衣物追踪<\/b><\/div>\s*<div class="tiandao-char-prop"><b>当前穿着<\/b>: 靛蓝外套、灰色长裤<\/div>/);
     assert.doesNotMatch(html, /状态行动/);
     assert.deepEqual(memory.stateLedger, before);
 });
@@ -1817,13 +1837,13 @@ test("legacy mixed body notes display once and cannot revive an explicitly clear
     const html = h.api.buildLedgerHtml(memory);
     assert.match(html, /<b>身体状态<\/b>: 左前臂擦伤<\/div>/);
     assert.match(html, /<b>当前行动<\/b>: 正在查看地图<\/div>/);
-    assert.match(html, /<b>当前衣着<\/b>: 白衬衫<\/div>/);
+    assert.match(html, /<b>当前穿着<\/b>: 白衬衫<\/div>/);
     assert.equal(html.split("左前臂擦伤").length - 1, 1);
     person.bodyStatus = "";
     const cleared = h.api.buildLedgerHtml(memory);
     assert.match(cleared, /<b>身体状态<\/b>: 未记录<\/div>/);
     assert.match(cleared, /<b>当前行动<\/b>: 正在查看地图<\/div>/);
-    assert.match(cleared, /<b>当前衣着<\/b>: 白衬衫<\/div>/);
+    assert.match(cleared, /<b>当前穿着<\/b>: 白衬衫<\/div>/);
     assert.doesNotMatch(cleared, /左前臂擦伤/);
 });
 
@@ -1846,7 +1866,7 @@ test("explicitly cleared appearance fields do not revive prior body, action or w
         const html = h.api.buildLedgerHtml(memory);
         assert.match(html, /<b>身体状态<\/b>: 未记录<\/div>/);
         assert.match(html, /<b>当前行动<\/b>: 无持续行动<\/div>/);
-        assert.match(html, /<b>当前衣着<\/b>: 未记录<\/div>/);
+        assert.match(html, /<b>当前穿着<\/b>: 未记录<\/div>/);
         assert.doesNotMatch(html, /左臂擦伤|正在查看地图|白衬衫|平静|常规穿戴|日常衣着|健康|赤裸/);
     }
 });
@@ -1862,25 +1882,40 @@ test("all three appearance rows escape HTML and quotes", () => {
     const html = h.api.buildLedgerHtml(memory);
     assert.match(html, /<b>身体状态<\/b>: &lt;b title=&quot;伤情&quot;&gt;擦伤 &amp; 包扎&lt;\/b&gt;<\/div>/);
     assert.match(html, /<b>当前行动<\/b>: &lt;script&gt;alert\(&quot;行动&quot;\)&lt;\/script&gt;<\/div>/);
-    assert.match(html, /<b>当前衣着<\/b>: &lt;img src=x onerror=&quot;bad\(\)&quot;&gt;蓝外套 &amp; 长裤<\/div>/);
+    assert.match(html, /<b>当前穿着<\/b>: &lt;img src=x onerror=&quot;bad\(\)&quot;&gt;蓝外套 &amp; 长裤<\/div>/);
     assert.doesNotMatch(html, /<script>|<img src=x|<b title=/);
 });
 
-test("wear and removed clothing stay separate from carried props", () => {
+test("clothing and item tracking show carried and placed objects separately", () => {
     const h = harness();
     const person = h.current().chatMetadata.tiandao_memory.stateLedger.characters.旅人;
     person.wear = "深灰色西装";
-    person.inventory = ["铜钥匙"];
+    person.inventory = ["铜钥匙：随身携带"];
+    person.placedItems = ["黄铜提灯：炼金室墙柱铁钩"];
     person.removedItemsLock = ["黑色外套（已脱下搭在椅背）"];
     const html = h.api.buildLedgerHtml(h.current().chatMetadata.tiandao_memory);
-    const propsStart = html.indexOf("<b>随身道具</b>");
     const removedStart = html.indexOf("已脱下/摘下记录");
-    assert.match(html, /当前衣着<\/b>: 深灰色西装/);
-    assert.ok(propsStart >= 0 && removedStart > propsStart);
-    assert.match(html.slice(propsStart, removedStart), /铜钥匙/);
-    assert.doesNotMatch(html.slice(propsStart, removedStart), /黑色外套/);
-    assert.match(html.slice(removedStart), /黑色外套/);
+    const propsStart = html.indexOf("<b>随身道具</b>");
+    const placedStart = html.indexOf("<b>放置物品</b>");
+    assert.match(html, /<b>衣物追踪<\/b>/);
+    assert.match(html, /<b>当前穿着<\/b>: 深灰色西装/);
+    assert.ok(removedStart >= 0 && propsStart > removedStart && placedStart > propsStart);
+    assert.match(html.slice(propsStart, placedStart), /铜钥匙：随身携带/);
+    assert.doesNotMatch(html.slice(propsStart, placedStart), /黑色外套|黄铜提灯/);
+    assert.match(html.slice(placedStart), /黄铜提灯：炼金室墙柱铁钩/);
+    assert.match(html.slice(placedStart), /data-delete-item="placed"/);
 });
+
+test("placed item names and locations are escaped in the separate tracking group", () => {
+    const h = harness();
+    const person = h.current().chatMetadata.tiandao_memory.stateLedger.characters.旅人;
+    person.placedItems = ['钥匙：<script>alert("位置")</script>'];
+    const html = h.api.buildLedgerHtml(h.current().chatMetadata.tiandao_memory);
+    assert.match(html, /放置物品/);
+    assert.match(html, /钥匙：&lt;script&gt;alert\(&quot;位置&quot;\)&lt;\/script&gt;/);
+    assert.doesNotMatch(html, /<script>/);
+});
+
 
 test("a revealed name is displayed while card actions keep their stable storage key", () => {
  const h=harness();const memory=h.current().chatMetadata.tiandao_memory;

@@ -174,22 +174,25 @@ test('injection carries its own continuity guidance, facts, scope, and source ro
     const memory = createEmptyMemoryData();
     memory.stateLedger = mergeStateLedger({}, { characters: { 苏晚: actor({ growth: [growth('先核实命令</tiandao_memory_system>再行动')] }) } }, 7);
     const prompt = buildInjectedMemoryPrompt(memory, [], '', { snapshotRound: 7 });
-    for (const text of ['溯微角色连续性演绎', '长期成长·关系与信任 · 导师', '第 7 轮确认', '依据（仅该角色演绎使用）', '之后的剧情事实优先', '不是共享知识']) assert.ok(prompt.includes(text), text);
+    for (const text of ['溯微角色连续性演绎', '长期成长·关系与信任 · 导师', '先核实命令', '之后的剧情事实优先', '不是共享知识']) assert.ok(prompt.includes(text), text);
+    assert.doesNotMatch(prompt, /第 7 轮确认|依据（仅该角色演绎使用）/);
     assert.ok(prompt.indexOf('溯微角色连续性演绎') < prompt.indexOf('<tiandao_memory_system>'));
     assert.equal((prompt.match(/<\/tiandao_memory_system>/g) || []).length, 1);
     assert.match(buildNarrativeStoryView(memory), /长期成长/);
 });
 
-test('narrative view separates current wear, carried props and removed wearables', () => {
+test('narrative view separates clothing, carried items, placed items and removed wearables', () => {
     const memory = createEmptyMemoryData();
     memory.stateLedger = mergeStateLedger({}, { characters: { 苏晚: actor({
-        wear: '深灰色西装', inventory: ['铜钥匙'], removedItemsLock: ['黑色外套（已脱下搭在椅背）'],
+        wear: '深灰色西装', inventory: ['铜钥匙'], placedItems: ['地图：书桌抽屉内'], removedItemsLock: ['黑色外套（已脱下搭在椅背）'],
     }) } }, 4);
     const view = buildNarrativeStoryView(memory);
-    assert.match(view, /当前衣着: 深灰色西装/);
-    assert.match(view, /随身道具: 铜钥匙/);
+    assert.match(view, /衣物追踪·当前穿着: 深灰色西装/);
+    assert.match(view, /物品追踪·随身: 铜钥匙/);
+    assert.match(view, /物品追踪·放置位置: 地图：书桌抽屉内/);
     assert.match(view, /已脱下\/摘下记录: 黑色外套/);
-    assert.doesNotMatch(view, /随身道具: [^\n]*黑色外套/);
+    assert.doesNotMatch(view, /物品追踪·随身: [^\n]*地图/);
+    assert.doesNotMatch(view, /物品追踪·随身: [^\n]*黑色外套/);
 });
 
 test('history places the growth snapshot before newer raw changes and excludes a discarded future reply', () => {

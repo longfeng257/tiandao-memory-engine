@@ -557,7 +557,7 @@ export function applyStateChanges(previous, payload, roundNumber = 0) {
         return value;
     };
     const scalars = ['canonicalName', 'location', 'locationEvidence', 'addressing', 'addressingEvidence', 'bodyStatus', 'statusAndAction', 'wear', 'viewTarget', 'viewTargetVisible', 'present'];
-    const itemFields = ['inventoryAdd', 'inventoryRemove', 'removedItemsLockAdd', 'removedItemsLockRemove'];
+    const itemFields = ['inventoryAdd', 'inventoryRemove', 'placedItemsAdd', 'placedItemsRemove', 'removedItemsLockAdd', 'removedItemsLockRemove'];
     const chars = { ...(previous.characters || {}) };
     const knownChars = { ...chars };
     const identityChars = characterIdentityIndex(chars, patch.characters);
@@ -577,7 +577,21 @@ export function applyStateChanges(previous, payload, roundNumber = 0) {
         if (change.aliases !== undefined) incoming.aliases = list(change.aliases, 'aliases');
         const removeTargets = list(change.inventoryRemove, 'inventoryRemove');
         const unlock = list(change.removedItemsLockRemove, 'removedItemsLockRemove');
-        incoming.inventory = uniqueLedgerItems([...filterRemovedLedgerItems(old.inventory || [], removeTargets), ...list(change.inventoryAdd, 'inventoryAdd')]);
+        const inventoryAdds = list(change.inventoryAdd, 'inventoryAdd');
+        const placedAdds = list(change.placedItemsAdd, 'placedItemsAdd');
+        const placedRemoveTargets = list(change.placedItemsRemove, 'placedItemsRemove');
+        const inventoryAddIdentities = new Set(inventoryAdds.map(ledgerItemIdentity));
+        if (placedAdds.some(item => inventoryAddIdentities.has(ledgerItemIdentity(item)))) {
+            throw Error('同一物品不能同时新增为随身和放置状态');
+        }
+        incoming.inventory = uniqueLedgerItems([
+            ...filterRemovedLedgerItems(old.inventory || [], [...removeTargets, ...placedAdds]),
+            ...inventoryAdds,
+        ]);
+        incoming.placedItems = uniqueLedgerItems([
+            ...filterRemovedLedgerItems(old.placedItems || [], [...placedRemoveTargets, ...inventoryAdds]),
+            ...placedAdds,
+        ], true);
         incoming.removedItemsLock = list(change.removedItemsLockAdd, 'removedItemsLockAdd');
         incoming.unlockedItems = unlock;
         const merged = mergeCharacterRecord(key, old, incoming, name, roundNumber, existingKeys.has(key) ? previous.characters[key] : null, identityChars);
@@ -2250,8 +2264,8 @@ function sanitizeBoundedJsonValue(value, depth = 0, path = []) {
         // Item and accumulated growth arrays can exceed the per-command limit in saved deltas.
         if (path.length === 3 && path[0] === "characters") {
             if (path[2] === "growth") return normalizeGrowth(value);
-            if (["inventory", "removedItemsLock"].includes(path[2])) {
-                return uniqueLedgerItems(value, path[2] === "removedItemsLock");
+            if (["inventory", "placedItems", "removedItemsLock"].includes(path[2])) {
+                return uniqueLedgerItems(value, ["placedItems", "removedItemsLock"].includes(path[2]));
             }
         }
         return value.slice(0, 100)
@@ -2285,7 +2299,7 @@ function sanitizeStateDelta(delta, depth = 0, path = []) {
 // Physical identity excludes mutable location/wearing annotations; latest state wins.
 // Parenthetical or colon-suffixed placement text ("挂于衣架"/"已脱下放在沙发上") is an
 // annotation, not a new object; colors, numbers and real names still distinguish items.
-const ITEM_PLACEMENT_ACTION = /(?:拎在|拿在|捧在|握在|夹在|塞进|叠在|摆在|搁在)/;
+const ITEM_PLACEMENT_ACTION = /(?:拎在|拿在|捧在|握在|夹在|塞进|叠在|摆在|搁在|手持|手提|手握|提握|悬挂|悬置|悬在|悬于)/;
 const ITEM_STATE_CLAUSE = new RegExp('^(?:' + ITEM_PLACEMENT_ACTION.source + '|' + /(?:(?:已|尚未|未|现|先|仍|刚|正在)?(?:穿在|穿戴|佩戴|穿着|穿上|戴在|戴着|戴上|脱下|摘下|卸下|解下|解开|褪下|褪去|取下|抽出|未穿戴|未佩戴|未系|不在身上|当前未穿戴|当前未佩戴|挂在|挂于|挂进|搭在|搭于|放在|放于|放到|放回|置于|扔在|扔到|丢在|掉在|留在|落在|收起|存放|锁在|转移至|转移到|交给|递给|归还给|系在|系着|拿着|拎着|捧着|握着|保管)|(?:在|位于)[^，,。；;]{1,25}(?:上|下|里|内|中|旁|边|侧|处)$|(?:从|自)[^，,。；;]{1,15}(?:抽出|解下|取下|脱下|摘下|卸下)|(?:由|被).+(?:保管|持有|拿着|带走)|(?:交给|递给|转移(?:至|到)|归还给).+)/.source + ')');
 const ITEM_INLINE_STATE = new RegExp(ITEM_PLACEMENT_ACTION.source + '|' + /(?:穿在|穿着|戴在|戴着|脱下|摘下|卸下|解下|解开|抽出|褪下|系在|系着|挂在|挂于|挂进|搭在|搭于|放在|放于|放到|放回|置于|扔在|扔到|丢在|掉在|留在|落在|收起|存放|锁在|转移至|转移到|交给|递给|归还给|(?:由|被)[^，,。；;]+(?:保管|持有|拿着|带走|取下|脱下|摘下|卸下|解下|解开|抽出))/.source);
 const ITEM_STATE_PREFIX = /^(?:(?:(?:(?:已|尚未|未|现|先|仍|刚|正在)[：:\s]*)*(?:穿在|穿着|戴在|戴着|脱下|摘下|卸下|解下|解开|挂在|挂于|挂进|搭在|搭于|放在|放于|放到|置于|扔在|扔到|丢在|掉在|留在|落在|拎在|拿在|捧在|握在|握着|夹在|携带|塞进|叠在|摆在|搁在|收起|存放|锁在|转移至|转移到|交给|归还给|放回)[^，,。；;：:]{0,40}?的)|(?:(?:已|尚未|未|现|先|仍|刚|正在)[：:\s]*)*(?:脱下|摘下|卸下|解下|解开|褪下|取下|抽出|穿着|戴着|放在|挂在|搭在|系在)[^，,。；;：:]{0,30}?的)[：:\s]*/;
@@ -2329,12 +2343,39 @@ function stripItemStateFromClause(clause) {
 
 }
 
+function hasLegacyColonItemDetails(value) {
+    const clauses = String(value || '').split(/[，,；;]/).map(clause => clause.trim()).filter(Boolean);
+    return clauses.some(clause => /编号\s*[0-9０-９]+|所有者|所有人|持有者|归属|专用|型号|款式|系列|版本/.test(clause)
+        || /^(?:(?:深|浅|暗|淡|亮|鲜|浓|墨|绛|橘|粉)?(?:红|橙|黄|绿|青|蓝|紫|黑|白|灰|棕|金|银))(?:色)?$/.test(clause)
+        || /(?:协会|研究所|会|局|港|市)$/.test(clause));
+}
+
+function explicitItemName(value) {
+    const text = String(value ?? '').trim();
+    const closing = [];
+    const pairs = { "(": ")", "（": "）", "[": "]", "【": "】", "“": "”", "「": "」", "『": "』" };
+    for (let i = 0; i < text.length; i++) {
+        const char = text[i];
+        if (pairs[char]) closing.push(pairs[char]);
+        else if (closing.at(-1) === char) closing.pop();
+        else if (!closing.length && (char === ':' || char === '：')) {
+            const name = text.slice(0, i).trim();
+            // Older entries used the colon tail for stable details; keep those attributes
+            // until they are rewritten using the explicit name/description format.
+            if (name && hasLegacyColonItemDetails(text.slice(i + 1))) return null;
+            return name ? name : '';
+        }
+    }
+    return null;
+}
+
 export function ledgerItemIdentity(value) {
     // Cache only this pure string transformation, never mutable ledgers or snapshots.
     const text = String(value ?? '');
     const cached = itemIdentityCache.get(text);
     if (cached !== undefined) return cached;
-    const identity = text.normalize('NFKC').trim()
+    const identitySource = explicitItemName(text);
+    const identity = (identitySource === null ? text : identitySource).normalize('NFKC').trim()
         .replace(/^(?:(?:已摘下|已脱下|已卸下|已解下|已解开|未穿戴|未佩戴|未系|当前未穿戴|当前未佩戴|不在身上))[：:\s]*(?:的)?/, '')
         .replace(ITEM_STATE_PREFIX, prefix => {
             const placement = prefix.match(/^(?:已|尚未|未|现|先|仍|刚|正在)*(?:放在|放于|挂在|挂于|挂进|搭在|搭于|系在)([^，,。；;：:]*?)的[：:\s]*$/);
@@ -2409,11 +2450,14 @@ function uniqueLedgerItems(items, refreshOrder = false) {
 export function normalizeCharacterItems(info = {}) {
     const removedItemsLock = uniqueLedgerItems(info.removedItemsLock, true);
     const removed = new Set(removedItemsLock.map(ledgerItemIdentity));
+    const placedItems = uniqueLedgerItems(info.placedItems, true);
+    const placed = new Set(placedItems.map(ledgerItemIdentity));
     const worn = new Set(splitCurrentClauses(removeLockedWear(normalizeWearText(info.wear), removedItemsLock))
         .filter(clause => !WEAR_OFF_CLAUSE.test(clause)).map(wearItemIdentity));
     const inventory = uniqueLedgerItems(info.inventory)
-        .filter(item => !removed.has(ledgerItemIdentity(item)) && !worn.has(ledgerItemIdentity(item)));
-    return { removedItemsLock, inventory };
+        .filter(item => !removed.has(ledgerItemIdentity(item)) && !worn.has(ledgerItemIdentity(item))
+            && !placed.has(ledgerItemIdentity(item)));
+    return { removedItemsLock, inventory, placedItems };
 }
 
 // Wear clauses such as "大衣挂在衣帽架" or "手里拿着外套" mention items that are not worn.
@@ -2897,6 +2941,7 @@ function mergeCharacterRecord(previousName, oldInfo, incoming, incomingName, rou
     const items = normalizeCharacterItems({
         removedItemsLock: mergeRemovedItems(oldInfo, incoming, baseInfo, wear),
         inventory: Array.isArray(incoming?.inventory) ? incoming.inventory : oldInfo?.inventory,
+        placedItems: Array.isArray(incoming?.placedItems) ? incoming.placedItems : oldInfo?.placedItems,
         wear,
     });
     const oldCanonicalName = asString(oldInfo?.canonicalName, previousName) || incomingName;
@@ -3224,7 +3269,8 @@ ${l0SelectionAndLengthRule}
        - 记录当前这身穿着中已脱下/摘下、尚未重新穿戴的衣物或饰品，注明最新状态；这不是随身道具清单。
        - 每件实物只保留一条，物品名称保持稳定，括号只更新为最新位置/持有人；同一件外套从衣架移到别人手中时更新原条目，禁止另加一条。不得同时放进 inventory 和 removedItemsLock；不要合并确为不同的两件实物。
        - 剧情明确描写重新戴上某件物品时，把该物品写入同一个体的 unlockedItems 数组，并在 wear 中写明。换上整套新衣后，上一身脱下的衣物由插件自动清除；眼镜、首饰等配饰在明确重新戴上前保持锁定。
-     * **inventory**：只记录非穿戴类道具，如信物、钥匙、手机；衣物、鞋袜和佩戴饰品只写入 wear 或 removedItemsLock，不得作为随身道具。不要按固定条数裁剪；本段未明确消耗、丢弃或转交的旧道具应保留，仅合并同一实物的重复记录，不同实物保持区分。
+     * **inventory**：只记录角色当前携带的非穿戴类道具；每项用“稳定物品名：当前介绍”表示，颜色、编号等真实区别保留在名称中。明确放下/存放时移出 inventory 并写入 placedItems；取回时移出 placedItems 并写回 inventory。衣物、鞋袜和佩戴饰品只写入 wear 或 removedItemsLock。不要按固定条数裁剪；本段未明确消耗、丢弃或转交的旧道具应保留。
+     * **placedItems**：只记录角色明确放下或存放、且后续剧情需要追踪的非穿戴实物；每项用“稳定物品名：具体位置与当前状态”表示。同一实物只属于随身或放置其中一栏，更新介绍不另建新物品；普通环境摆设不收录。
      * **viewTarget**：本段剧情中该角色私下看到、听到、读到或感知到、且尚未公开的关键信息（如密信内容、偷听到的对话、私下观察到的动作）。只写该角色有权知道的内容；公共事件或旁白已知信息不要重复；没有则留空字符串。该字段只给对应角色看，严禁把 A 的私密视角写进 B 的 viewTarget。
 3. **todosAndPromises（只记真正需要跨轮跟进的事项）**：
    - 只记录会影响后续剧情、需要持续跟进的事项：明确承诺、约定、期限、计划，或确有叙事分量的未决选择。
@@ -3247,7 +3293,7 @@ ${l0SelectionAndLengthRule}
         "importance": "supporting",
         "importanceReason": "已发生的持续主线作用、稳定关系或后续可用事实",
         "named": true,
-        "growth": [{"key":"该方面稳定名称","dimension":"cognition","target":"","state":"简洁的当前判断与选择方式","evidence":"本段具体事实或明确对话"}],
+        "growth": [{"key":"该方面稳定名称","dimension":"cognition","target":"","state":"简洁的当前判断与选择方式","evidence":"一句简短、可核对的事实或短对话"}],
         "growthRemove": [],
         "location": "当前具体地点或有明确依据的常住地",
         "locationEvidence": "本段支持地点的原文短句；未变化时沿用旧账本",
@@ -3258,7 +3304,8 @@ ${l0SelectionAndLengthRule}
         "wear": "当前衣着与佩戴，不含身体痕迹",
         "removedItemsLock": ["当前穿着中已摘下/脱下、尚未重新穿戴的饰品或衣物"],
         "unlockedItems": ["本段明确重新戴上的物品；没有则留空数组"],
-        "inventory": ["非穿戴类随身道具/信物"],
+        "inventory": ["非穿戴类当前随身物品，格式为稳定名称：当前介绍"],
+        "placedItems": ["已放下/存放的非穿戴实物，格式为稳定名称：位置与当前状态"],
         "viewTarget": "本段该角色私下所见/所闻、且其他角色尚不知情的关键信息；没有则留空字符串",
         "viewTargetVisible": true,
         "present": true
@@ -3787,7 +3834,10 @@ export function buildInjectedMemoryPrompt(
             ? `
     - 稳定自称/关系称呼（第 ${info.addressingRound || "?"} 轮确认）: ${info.addressing}${info.addressingEvidence ? `；依据: ${info.addressingEvidence}` : ""}` : "";
         const inv = (info.inventory || []).length > 0
-            ? `\n    - 随身道具（非衣物/穿戴物）: ${info.inventory.join("; ")}`
+            ? `\n    - 随身物品（稳定名称：当前介绍）: ${info.inventory.join("; ")}`
+            : "";
+        const placed = (info.placedItems || []).length > 0
+            ? `\n    - 放置物品（稳定名称：位置与当前状态）: ${info.placedItems.join("; ")}`
             : "";
         const view = info.viewTarget && info.viewTargetVisible !== false
             ? `\n    - 私下所见（第 ${info.viewSeenRound || "?"} 轮，仅此角色知晓，严禁外传）: ${info.viewTarget}`
@@ -3803,7 +3853,7 @@ export function buildInjectedMemoryPrompt(
         const growthIdentities = options.includeGrowthIdentity
             ? normalizeGrowth(info.growth).map(({ key, dimension, target }) => identityJson({ key, dimension, target })) : [];
         const growthText = formatCharacterGrowth(info, chars).map((entry, index) =>
-            `\n    - 长期成长·${entry.label}${entry.sourceRound ? `（第 ${entry.sourceRound} 轮确认）` : ""}: ${entry.state}；依据（仅该角色演绎使用）: ${entry.evidence}`
+            `\n    - 长期成长·${entry.label}: ${entry.state}`
             + (growthIdentities[index] ? `；更新标识: ${growthIdentities[index]}` : "")
         ).join("");
 
@@ -3814,7 +3864,7 @@ export function buildInjectedMemoryPrompt(
     - 归档时地点: ${info.location || "未知"}${locationSource}
     - 身体状态: ${info.bodyStatus || "未记录"}
     - 当前行动: ${info.statusAndAction || "无持续行动"}
-    - 归档时穿戴: ${info.wear || "未记录"}${removed}${inv}${view}${addressingText}${growthText}`,
+    - 归档时穿戴: ${info.wear || "未记录"}${removed}${inv}${placed}${view}${addressingText}${growthText}`,
         });
     }
 
@@ -3984,8 +4034,12 @@ export function buildNarrativeStoryView(memoryData) {
             return /已摘|未佩戴|已脱/.test(text) ? text : `${text}（已脱下/摘下）`;
         });
         const inventory = Array.isArray(info.inventory) ? info.inventory : [];
+        const placedItems = Array.isArray(info.placedItems) ? info.placedItems : [];
         const inv = inventory.length > 0
-            ? `\n  - 随身道具: ${inventory.join(", ")}`
+            ? `\n  - 物品追踪·随身: ${inventory.join(", ")}`
+            : "";
+        const placed = placedItems.length > 0
+            ? `\n  - 物品追踪·放置位置: ${placedItems.join(", ")}`
             : "";
         const removed = removedParts.length > 0
             ? `\n  - 已脱下/摘下记录: ${removedParts.join(", ")}`
@@ -3996,7 +4050,7 @@ export function buildNarrativeStoryView(memoryData) {
   - 所在地点: ${info.location || "未知"}${info.locationRound ? `（第 ${info.locationRound} 轮更新；依据：${info.locationEvidence || "剧情原文"}）` : ""}
   - 身体状态: ${info.bodyStatus || "未记录"}
   - 当前行动: ${info.statusAndAction || "无持续行动"}
-  - 当前衣着: ${info.wear || "未记录"}${inv}${removed}${info.addressing ? `
+  - 衣物追踪·当前穿着: ${info.wear || "未记录"}${inv}${placed}${removed}${info.addressing ? `
   - 稳定自称/关系称呼: ${info.addressing}` : ""}${formatCharacterGrowth(info, chars).map(entry => `\n  - 长期成长·${entry.label}: ${entry.state}（依据：${entry.evidence}${entry.sourceRound ? `；第 ${entry.sourceRound} 轮` : ""}）`).join("")}`;
     }).join("\n\n");
 

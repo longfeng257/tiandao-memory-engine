@@ -40,7 +40,7 @@ test('state protocol parses data without changing source and rejects incomplete 
 
 test('protocol instructions are explicit about deltas, physical identity and continuation', () => {
     const prompt = buildStateUpdateInstruction(5, true);
-    for (const text of ['baseRound', '只返回变化字段', '物品不限条数', '衣物、鞋袜和佩戴饰品只记在 wear', '续写', 'data-suwei-state']) assert.ok(prompt.includes(text));
+    for (const text of ['baseRound', '只返回变化字段', '物品不限条数', '衣物追踪', 'placedItems', 'inventoryAdd、inventoryRemove、placedItemsAdd、placedItemsRemove', '续写', 'data-suwei-state']) assert.ok(prompt.includes(text));
     assert.ok(prompt.includes('"baseRound":5'));
     assert.match(prompt, /<details hidden data-suwei-state="1">/);
 });
@@ -123,6 +123,42 @@ test('an item transfer updates both holders and an unrelated character remains i
     assert.equal(next.characters.乙.location, '城门');
 });
 
+test('placed items move atomically with carried items and survive state snapshots', () => {
+    const memory = fixture();
+    ensureLiveStateStorage(memory);
+    advance(memory, 1, { characters: { 甲: { placedItemsAdd: ['铜钥匙：桌面'] } } });
+    assert.deepEqual(memory.stateLedger.characters.甲.inventory, []);
+    assert.deepEqual(memory.stateLedger.characters.甲.placedItems, ['铜钥匙：桌面']);
+    advance(memory, 2, { characters: { 甲: { placedItemsAdd: ['铜钥匙：抽屉内'] } } });
+    assert.deepEqual(memory.stateLedger.characters.甲.placedItems, ['铜钥匙：抽屉内']);
+    advance(memory, 3, { characters: { 甲: { inventoryAdd: ['铜钥匙：手中'] } } });
+    assert.deepEqual(memory.stateLedger.characters.甲.placedItems, []);
+    assert.deepEqual(memory.stateLedger.characters.甲.inventory, ['铜钥匙：手中']);
+
+    const loaded = normalizeMemoryData(JSON.parse(JSON.stringify(memory)));
+    assert.deepEqual(loaded.stateLedger.characters.甲.inventory, ['铜钥匙：手中']);
+    assert.deepEqual(getStateLedgerAtMessage(loaded, 1).ledger.characters.甲.placedItems, ['铜钥匙：桌面']);
+    assert.deepEqual(getStateLedgerAtMessage(loaded, 5).ledger.characters.甲.placedItems, []);
+    assert.equal(rollbackMemoryFromMessageIndex(loaded, 4), true);
+    assert.deepEqual(loaded.stateLedger.characters.甲.placedItems, ['铜钥匙：抽屉内']);
+    assert.deepEqual(loaded.stateLedger.characters.甲.inventory, []);
+});
+
+test('placed items survive keyframe snapshots and rollback', () => {
+    const memory = fixture();
+    ensureLiveStateStorage(memory);
+    for (let round = 1; round <= 20; round++) {
+        advance(memory, round, round === 20
+            ? { characters: { 甲: { placedItemsAdd: ['铜钥匙：储物柜内'] } } }
+            : {});
+    }
+    assert.deepEqual(memory.stateSync.entries[19].postStateSnapshot.characters.甲.placedItems, ['铜钥匙：储物柜内']);
+    const loaded = normalizeMemoryData(JSON.parse(JSON.stringify(memory)));
+    assert.deepEqual(getStateLedgerAtMessage(loaded, 39).ledger.characters.甲.placedItems, ['铜钥匙：储物柜内']);
+    assert.equal(rollbackMemoryFromMessageIndex(loaded, 38), true);
+    assert.deepEqual(loaded.stateLedger.characters.甲.placedItems, []);
+    assert.deepEqual(loaded.stateLedger.characters.甲.inventory, ['铜钥匙']);
+});
 test('completed incremental todos expire and free space for new promises', () => {
     const memory = fixture();
     const promises = Array.from({ length: 8 }, (_, index) => '约定' + (index + 1));
@@ -167,6 +203,7 @@ test('invalid model changes and unsafe keys fail closed without partial updates'
     const changes = [
         { characters: [] }, { characters: { 甲: { present: 'true' } } },
         { characters: { 甲: { inventory: [] } } }, { characters: { 甲: { inventoryAdd: [{}] } } },
+        { characters: { 甲: { placedItemsAdd: [{}] } } },
         JSON.parse('{"characters":{"__proto__":{"location":"bad"}}}'), { arbitraryPath: 'bad' },
     ];
     for (const change of changes) assert.throws(() => applyStateChanges(memory.stateLedger, patch(change), 1));

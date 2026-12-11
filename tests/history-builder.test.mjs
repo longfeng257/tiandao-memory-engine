@@ -63,10 +63,19 @@ test('growth identity injection keeps stable JSON identities alongside display n
         characterKeys: [characterKey, target],
         selectors: growth.map(({ key, dimension, target }) => ({ key, dimension, target })),
     });
-    for (const text of ['**【林遥】**', '**【沈砚】**', '长期成长·关系与信任 · 沈砚', '长期成长·认知与判断', '先核实再行动', '她明确说今后先核实。']) {
+    for (const text of ['**【林遥】**', '**【沈砚】**', '长期成长·关系与信任 · 沈砚', '长期成长·认知与判断', '先核实再行动']) {
         assert.ok(prompt.includes(text), text);
         assert.ok(plain.includes(text), text);
     }
+    assert.doesNotMatch(prompt, /她明确说今后先核实。|第 2 轮确认/);
+    assert.doesNotMatch(plain, /她明确说今后先核实。|第 2 轮确认/);
+    const verboseMemory = structuredClone(memory);
+    for (const entry of verboseMemory.stateLedger.characters[characterKey].growth) {
+        entry.evidence = '冗长证据'.repeat(120);
+        entry.sourceRound = 999;
+    }
+    assert.equal(buildInjectedMemoryPrompt(verboseMemory, [], '', options), plain);
+    assert.equal(buildInjectedMemoryPrompt(verboseMemory, [], '', { ...options, includeGrowthIdentity: true }), prompt);
     for (const match of prompt.matchAll(/(?:账本人物键（更新时沿用）: |；更新标识: )([^\n]+)/g)) {
         assert.doesNotMatch(match[1], /[<>]/);
     }
