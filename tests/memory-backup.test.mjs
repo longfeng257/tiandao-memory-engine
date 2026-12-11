@@ -168,6 +168,22 @@ test("backups validate and round trip placed item lists in live and snapshot led
     const invalid = structuredClone(memory);
     invalid.stateLedger.characters.旅人.placedItems = [{}];
     assert.throws(() => backup.parseMemoryBackup(JSON.stringify(invalid), ""), /stateLedger.*placedItems|placedItems/);
+
+    const malformedDelta = { t: "o", v: { characters: { t: "o", v: {
+        旅人: { t: "o", v: { placedItems: { t: "v", v: [{}] } } },
+    } } } };
+    const invalidArchiveDelta = structuredClone(memory);
+    invalidArchiveDelta.archivePool = [{ ...makeEntry(), postStateDelta: malformedDelta }];
+    assert.throws(() => backup.parseMemoryBackup(JSON.stringify(invalidArchiveDelta), ""), /placedItems/);
+
+    const invalidLiveDelta = structuredClone(memory);
+    invalidLiveDelta.stateSync = {
+        version: 1,
+        base: { round: 0, endMessageId: -1, ledger: structuredClone(memory.stateLedger) },
+        entries: [{ round: 1, endMessageId: 1, postStateDelta: malformedDelta }],
+        lastError: null,
+    };
+    assert.throws(() => backup.parseMemoryBackup(JSON.stringify(invalidLiveDelta), ""), /placedItems/);
 });
 
 test('backups round trip accumulated growth beyond 100 in current, archived and live ledgers', () => {

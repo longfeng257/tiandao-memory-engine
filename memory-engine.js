@@ -2346,6 +2346,7 @@ function stripItemStateFromClause(clause) {
 function hasLegacyColonItemDetails(value) {
     const clauses = String(value || '').split(/[，,；;]/).map(clause => clause.trim()).filter(Boolean);
     return clauses.some(clause => /编号\s*[0-9０-９]+|所有者|所有人|持有者|归属|专用|型号|款式|系列|版本/.test(clause)
+        || /^(?:(?:(?:红|蓝|绿|紫|黄|白|黑|粉|橙)?(?:宝石|翡翠|钻石|珍珠|玛瑙|琥珀|玉石|碧玺)|祖母绿|红宝石|蓝宝石|黄宝石|紫水晶|绿松石)(?:镶嵌|戒面|饰面|材质|制成)?)$/.test(clause)
         || /^(?:(?:深|浅|暗|淡|亮|鲜|浓|墨|绛|橘|粉)?(?:红|橙|黄|绿|青|蓝|紫|黑|白|灰|棕|金|银))(?:色)?$/.test(clause)
         || /(?:协会|研究所|会|局|港|市)$/.test(clause));
 }

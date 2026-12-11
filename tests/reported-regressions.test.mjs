@@ -37,6 +37,11 @@ test('item identity preserves distinguishing descriptions and separate coloured 
     assert.equal(ledgerItemIdentity('外套（尚未脱下）'), ledgerItemIdentity('外套（已脱下）'));
     assert.equal(ledgerItemIdentity('黄铜提灯：左手提握'), '黄铜提灯');
     assert.equal(ledgerItemIdentity('黄铜提灯：挂于墙柱铁钩'), '黄铜提灯');
+    const legacyGemRings = normalizeCharacterItems({ inventory: [
+        '戒指：红宝石，系在蓝绸带上', '戒指：蓝宝石，系在蓝绸带上',
+    ] }).inventory;
+    assert.equal(legacyGemRings.length, 2);
+    assert.notEqual(ledgerItemIdentity(legacyGemRings[0]), ledgerItemIdentity(legacyGemRings[1]));
     assert.notEqual(ledgerItemIdentity('戒指（红宝石）：当前随身'), ledgerItemIdentity('戒指（蓝宝石）：当前随身'));
     assert.deepEqual(normalizeCharacterItems({ inventory: ['黄铜提灯：手持', '黄铜提灯：左手提握'] }).inventory,
         ['黄铜提灯：左手提握']);

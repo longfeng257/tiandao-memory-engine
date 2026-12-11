@@ -71,15 +71,21 @@ function validateLedger(value, path) {
     }
 }
 
-function validateStateDelta(value, path, depth = 0) {
+function validateStateDelta(value, path, depth = 0, valuePath = []) {
     requireValid(isRecord(value) && depth <= 24, path);
     if (value.t === "d") {
         requireValid(!owns(value, "v"), path);
     } else if (value.t === "v") {
         requireValid(owns(value, "v"), path);
+        if (valuePath.length === 3 && valuePath[0] === "characters"
+            && ["inventory", "placedItems", "removedItemsLock"].includes(valuePath[2])) {
+            requireValid(isTextList(value.v), `${path}.${valuePath.join(".")}`);
+        }
     } else {
         requireValid(value.t === "o" && isRecord(value.v), path);
-        for (const child of Object.values(value.v)) validateStateDelta(child, path, depth + 1);
+        for (const [key, child] of Object.entries(value.v)) {
+            validateStateDelta(child, path, depth + 1, [...valuePath, key]);
+        }
     }
 }
 
