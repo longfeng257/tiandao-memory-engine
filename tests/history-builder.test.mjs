@@ -507,6 +507,7 @@ test('long-term facts inject independently of summaries, raw retrieval and auto-
         assert.equal(plan.coveredRounds, 0);
         assert.equal(plan.rawMessages, 4);
         assert.equal(plan.injections.filter(item => item.kind === 'facts').length, 1);
+        assert.ok(plan.retrieval.some(item => item.reason.startsWith('长期事实')));
         assert.equal(plan.text.split('守卫把铜钥匙交给旅人。').length - 1, 1);
         assert.match(plan.text, /第一日/);
         assert.equal(plan.messages.at(-1).mes, f.fullChat.at(-1).mes);

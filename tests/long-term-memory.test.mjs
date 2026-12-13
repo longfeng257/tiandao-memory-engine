@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createEmptyMemoryData, normalizeMemoryData, summarizeSingleTurn, extractLongTermFacts, rollbackMemoryFromMessageIndex,
     reconcileMemoryAfterMessageDeletion, buildChatMessageFingerprint, buildMemoryUpdateBaseline } from '../memory-engine.js';
-import { applyFactChanges, getActiveFacts, editFact, deleteFact, mergeFactSources, revokeFactSource, normalizeLongTermFacts, MAX_FACT_REVISIONS } from '../long-term-memory.js';
+import { applyFactChanges, getActiveFacts, editFact, deleteFact, mergeFactSources, revokeFactSource, normalizeLongTermFacts, MAX_FACT_REVISIONS, buildFactExtractionInstruction, stageFactCandidates, acceptFactCandidate, removeFactCandidate } from '../long-term-memory.js';
 import { createMemoryBackup, parseMemoryBackup } from '../memory-backup.js';
 import { createRecoveryPoint, restoreRecoveryPoint } from '../recovery-store.js';
 const source = (round, kind = 'summary') => ({ kind, roundRange: String(round), startMessageId: (round - 1) * 2, endMessageId: round * 2 - 1, signature: 'source-' + round });
@@ -14,6 +14,12 @@ const response = payload => new Response(JSON.stringify({ choices: [{ message: {
 const summary = factChanges => ({ l0_summary: '十月，甲答应长期守护城门。', keywords: ['城门'], stateLedger: { time: '十月', characters: {}, todosAndPromises: [] },
     stateUpdate: { version: 1, baseRound: 0, changes: {} }, factChanges });
 
+test('fact extraction instruction is conservative about certainty and changing attitudes', () => {
+    const instruction = buildFactExtractionInstruction();
+    for (const phrase of ['确定无疑', '必须返回 []', '好感、厌恶、信任、敌意', '传闻', '未经证实', '证据不足', '不得把它推成永远有效的承诺']) {
+        assert.ok(instruction.includes(phrase), `instruction should include: ${phrase}`);
+    }
+});
 test('facts retain durable ids, deduplicate evidence and replay corrections/deletions at generation bounds', () => {
     const memory = createEmptyMemoryData();
     assert.deepEqual(applyFactChanges(memory, [addition('甲守护东门')], source(1)), { added: 1, updated: 0, deleted: 0, unchanged: 0 });
@@ -309,10 +315,11 @@ test('summary transactions ignore and preserve concurrent fact-vector completion
 
 test('standalone historical extraction is atomic, guarded, and independent of L0 archiving', async t => {
     const memory = createEmptyMemoryData();
-    t.mock.method(globalThis, 'fetch', async () => response({ factChanges: [addition('历史事实')] }));
+    t.mock.method(globalThis, 'fetch', async () => response({ factChanges: [addition('历史事实')], factCandidates: [{ text: '待确认旧址', subjects: ['甲'], visibility: 'public', evidence: '也许住过青州', reason: '语气尚不确定' }] }));
     assert.equal((await extractLongTermFacts(settings, memory, turn())).added, 1);
     assert.equal(memory.archivePool.length, 0);
     assert.equal(getActiveFacts(memory)[0].source.kind, 'history');
+    assert.equal(memory.longTermFacts.candidates.length, 1);
     const before = JSON.stringify(memory);
     let active = true;
     t.mock.method(globalThis, 'fetch', async () => { active = false; return response({ factChanges: [addition('丢弃')] }); });
@@ -744,4 +751,19 @@ test('backup/recovery preserve complete revision history and validate fact cache
     const corrupt = structuredClone(memory);
     corrupt.longTermFacts.revisions[0].text = '甲'.repeat(2001);
     assert.throws(() => parseMemoryBackup(JSON.stringify(corrupt), 'chat'), /text/);
+});
+
+test('fact candidates remain outside active memory until explicitly accepted', () => {
+    const memory = createEmptyMemoryData();
+    const candidate = { text: '甲的出生地可能是青州', subjects: ['甲'], storyTime: '', visibility: 'public', evidence: '卷宗里写着甲或许来自青州', reason: '原文仍是推测' };
+    const staged = stageFactCandidates(memory, [candidate], source(8));
+    assert.equal(staged.added, 1);
+    assert.equal(getActiveFacts(memory).length, 0);
+    assert.equal(normalizeLongTermFacts(JSON.parse(JSON.stringify(memory.longTermFacts))).candidates.length, 1);
+    const fact = acceptFactCandidate(memory, staged.candidates[0].id);
+    assert.equal(fact.added, 1);
+    assert.equal(getActiveFacts(memory)[0].text, candidate.text);
+    const ignored = stageFactCandidates(memory, [{ ...candidate, text: '甲的旧居可能在青州' }], source(9)).candidates[0];
+    assert.equal(removeFactCandidate(memory, ignored.id), true);
+    assert.equal(normalizeLongTermFacts(memory.longTermFacts).candidates.length, 0);
 });

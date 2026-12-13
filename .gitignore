@@ -1,0 +1,10 @@
+# Local agent plans and backups
+/.zcode/
+
+# Standalone UI mockup; the reusable test fixture stays under tests/fixtures/.
+/ui-redesign-preview.html
+
+# Local tooling output
+/node_modules/
+/coverage/
+*.log

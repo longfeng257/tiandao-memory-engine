@@ -5,7 +5,7 @@ import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
 
 const root = dirname(dirname(fileURLToPath(import.meta.url)));
-const indexSource = readFileSync(join(root, "index.js"), "utf8");
+const indexSource = readFileSync(join(root, "index.js"), "utf8") + readFileSync(join(root, "widget-template.js"), "utf8");
 const engineSource = readFileSync(join(root, "memory-engine.js"), "utf8");
 const styleSource = readFileSync(join(root, "style.css"), "utf8");
 const historySource = readFileSync(join(root, "history-builder.js"), "utf8");
@@ -174,12 +174,16 @@ test("parse failure logs no raw story excerpt", () => {
     assert.match(sanitizerSource, /JSON parse failed/);
 });
 
-test("widget exposes porcelain and journal themes with porcelain as default", () => {
+test("widget exposes starlight, sakura, matcha and porcelain themes with porcelain as default", () => {
     assert.match(engineSource, /widgetTheme: "porcelain"/);
-    assert.match(indexSource, /value="porcelain">瓷白精修/);
-    assert.match(indexSource, /value="journal">书页叙事/);
-    assert.doesNotMatch(indexSource, /value="matcha"/);
-    assert.match(styleSource, /:root\[data-sw-theme="journal"\]/);
+    assert.match(indexSource, /value="starlight">碎梦星河/);
+    assert.match(indexSource, /value="sakura">樱雾晴空/);
+    assert.match(indexSource, /value="matcha">雾抹茶笺/);
+    assert.match(indexSource, /value="porcelain">宣纸朱砂/);
+    assert.match(styleSource, /:root\[data-sw-theme="starlight"\]/);
+    assert.match(styleSource, /:root\[data-sw-theme="sakura"\]/);
+    assert.match(styleSource, /:root\[data-sw-theme="matcha"\]/);
+    assert.match(styleSource, /:root\[data-sw-theme="porcelain"\]/);
 });
 
 test("expanded widget hides the pill and uses the card as its drag surface", () => {

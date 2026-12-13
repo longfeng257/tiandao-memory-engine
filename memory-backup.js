@@ -1,6 +1,9 @@
 import { normalizeMemoryData } from "./memory-engine.js";
 import { normalizeLongTermFacts, normalizeFactVectors } from "./long-term-memory.js";
 import { normalizeCharacterMemory } from "./character-memory.js";
+import { normalizePlaceNotes } from './place-memory.js';
+import { normalizeRelationNotes } from './relationship-memory.js';
+import { normalizeWorldNotes, normalizeWorldDecisions } from './world-story.js';
 
 export const MAX_IMPORT_FILE_BYTES = 20 * 1024 * 1024;
 const MAX_MEMORY_ENTRIES = 50_000;
@@ -111,6 +114,17 @@ function validateEntry(entry, level, path) {
     optional(entry, "id", isNonemptyText, path);
     optional(entry, "pinned", isBoolean, path);
     optional(entry, "keywords", isTextList, path);
+    if (owns(entry, 'placeNotes')) {
+        requireValid((level ?? entry.level ?? 0) === 0 && isInt(entry.startMessageId)
+            && isInt(entry.endMessageId, entry.startMessageId), path + '.placeNotes 来源');
+        normalizePlaceNotes(entry.placeNotes, { strict: true });
+    }
+    for (const [field, normalize] of [['relationNotes', normalizeRelationNotes], ['worldNotes', normalizeWorldNotes], ['worldDecisions', normalizeWorldDecisions]]) {
+        if (!owns(entry, field)) continue;
+        requireValid((level ?? entry.level ?? 0) === 0 && isInt(entry.startMessageId)
+            && isInt(entry.endMessageId, entry.startMessageId), path + '.' + field + ' 来源');
+        normalize(entry[field], { strict: true });
+    }
     optional(entry, "timestamp", isInt, path);
     if (owns(entry, "startMessageId") || owns(entry, "endMessageId")) {
         requireValid(isInt(entry.startMessageId) && isInt(entry.endMessageId, entry.startMessageId), `${path} 的消息范围`);

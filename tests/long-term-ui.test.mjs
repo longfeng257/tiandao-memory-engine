@@ -4,6 +4,10 @@ import vm from 'node:vm';
 import { readFileSync } from 'node:fs';
 import * as engine from '../memory-engine.js';
 import * as facts from '../long-term-memory.js';
+import * as places from '../place-memory.js';
+import * as relationships from '../relationship-memory.js';
+import * as world from '../world-story.js';
+import { paginateArchive } from '../archive-view-ui.js';
 import * as vectors from '../fact-vectors.js';
 import * as history from '../history-builder.js';
 import * as recovery from '../recovery-store.js';
@@ -30,7 +34,7 @@ function harness(count = 2) {
     const settings = { ...engine.DEFAULT_SETTINGS, enabled: true, longTermMemory: true, enableRetrieval: false,
         autoHideOldMessages: false, vectorRawMemory: false, useEmbeddingApi: false, embeddingModel: 'mock' };
     const nodes = new Map();
-    const scope = vm.createContext({ ...engine, ...facts, ...vectors, ...history, ...recovery, ...persistence,
+    const scope = vm.createContext({ ...engine, ...facts, ...places, ...relationships, ...world, ...vectors, ...history, ...recovery, ...persistence, paginateArchive,
         createSummaryTaskGate, createPromptTextReader, AbortController, structuredClone, setTimeout, clearTimeout, console,
         document: { getElementById: id => nodes.get(id) }, window: {}, SillyTavern: { getContext: () => current },
         confirm: text => { confirmations.push(text); return true; },
@@ -69,7 +73,8 @@ function harness(count = 2) {
         globalThis.api = { getChatMemory, getPlanningMemory, overwriteMemoryData, saveChatMemory, refreshPromptInjection,
             runFactVectorSync, scheduleFactVectorSync, extractHistoryFacts, retryPendingSummarySave, getPendingSummarySave,
             resummarizeRoundInPlace, requestSummaryTaskStop, renderLongTermFacts, bindLongTermFactsUI,
-            changeLongTermFact, registerMemoryEvents, memoryOperationBusy,
+            changeLongTermFact, registerMemoryEvents, memoryOperationBusy, bindSettingsUI, renderPlaceArchive,
+            renderRelationshipArchive, renderWorldStory, changeWorldDecision, processSingleAiTurn, buildLedgerHtml,
             pendingSaveCount: () => pendingSummarySaves.size + pendingStateSaves.size,
             confirm() { const ctx = getSTContext(); confirmedMemories.set(ctx.chatMetadata, clonePlainData(ctx.chatMetadata.tiandao_memory)); },
             invalidate() { invalidateActiveSummaryWork(); },
@@ -105,6 +110,171 @@ function factListDOM(h) {
         },
     };
 }
+
+test('the opt-in place panel, preview and generation see only saved notes from the active chat', async t => {
+    const h = harness(3), ctx = h.current(), listeners = new Map();
+    const external = t.mock.method(globalThis, 'fetch', () => assert.fail('browsing and place matching are local'));
+    const ids = ['place_memory', 'places_panel', 'places_search', 'places_select', 'places_list', 'places_prev', 'places_count', 'places_next'];
+    for (const id of ids) h.nodes.set('tiandao_' + id, { value: '', textContent: '', innerHTML: '', open: true,
+        addEventListener(type, handler) { listeners.set(id + ':' + type, handler); } });
+    const node = id => h.nodes.get('tiandao_' + id);
+    h.settings.longTermMemory = false;
+    h.scope.saveSettings = () => {};
+    h.api.bindSettingsUI();
+    assert.equal(node('place_memory').checked, false);
+    ctx.chat.at(-2).mes = '回渡口看看';
+    const memory = ctx.chatMetadata.tiandao_memory;
+    const notes = Array.from({ length: 9 }, (_, i) => ({ name: '白鹭渡', region: '南港', aliases: ['旧渡口'],
+        kind: 'event', people: ['沈舟'], evidence: '白鹭渡的旧事' + i, thread: '', visibility: 'public' }));
+    memory.archivePool.push({ id: 'dock', level: 0, roundRange: '1', startMessageId: 0, endMessageId: 1, text: '当地旧事', placeNotes: notes });
+    h.api.getChatMemory();
+    node('place_memory').checked = true;
+    listeners.get('place_memory:change')();
+    assert.equal(h.settings.placeMemory, true);
+    listeners.get('places_panel:toggle')();
+    assert.match(node('places_select').innerHTML, /南港 \/ 白鹭渡/);
+    assert.match(node('places_list').innerHTML, /第 1 轮.*沈舟/);
+    assert.equal(node('places_count').textContent, '9 条 · 1/2 页');
+    listeners.get('places_next:click')();
+    assert.equal(node('places_count').textContent, '9 条 · 2/2 页');
+    node('places_search').value = '不存在的地点';
+    listeners.get('places_search:input')();
+    assert.equal(node('places_list').textContent, '没有匹配的地点');
+    memory.archivePool[0].placeNotes.at(-1).evidence = '尚未保存的改动';
+    for (const opts of [{ allowNetwork: false }, { coreChat: ctx.chat }]) {
+        const result = await h.api.refreshPromptInjection('', opts);
+        assert.match(result.text, /白鹭渡的旧事8/);
+        assert.doesNotMatch(result.text, /尚未保存的改动/);
+    }
+    node('place_memory').checked = false;
+    listeners.get('place_memory:change')();
+    assert.doesNotMatch((await h.api.refreshPromptInjection()).text, /【地点档案/);
+    h.switchTo({ ...fixture(), chatId: 'next' });
+    h.api.renderPlaceArchive();
+    assert.equal(node('places_search').value, '');
+    assert.equal(node('places_select').innerHTML, '');
+    assert.equal(external.mock.callCount(), 0);
+});
+
+function worldDOM(h) {
+    const listeners = new Map();
+    for (const suffix of ['world_panel', 'world_mode', 'world_list', 'world_search', 'world_filter', 'world_prev', 'world_count', 'world_next',
+        'relationship_memory', 'relationships_panel', 'relationships_search', 'relationships_select', 'relationships_list', 'relationships_prev', 'relationships_count', 'relationships_next']) {
+        h.nodes.set('tiandao_' + suffix, { value: '', open: true, innerHTML: '', textContent: '', tagName: suffix === 'world_mode' ? 'SELECT' : 'INPUT',
+            addEventListener(type, handler) { listeners.set(suffix + ':' + type, handler); } });
+    }
+    h.scope.saveSettings = () => {};
+    h.api.bindSettingsUI();
+    return { node: name => h.nodes.get('tiandao_' + name), listeners };
+}
+
+const worldNote = (extra = {}) => ({ id: 'w1', actor: '沈舟', thread: '修船', activity: '沈舟修好了渡船', location: '北城', time: '三日后',
+    stage: 'resolved', kind: 'proposed', impact: 'major', visibility: 'observable', observable: '船匠寄来完工通知', evidence: '三日后。', decision: 'pending', ...extra });
+
+test('world mode selector, review buttons, saved-only preview and failed-save rollback work through the UI', async () => {
+    const h = harness(3), { node, listeners } = worldDOM(h), memory = h.current().chatMetadata.tiandao_memory;
+    memory.archivePool = [{ id: 'e1', level: 0, text: '三日后。', roundRange: '1', startMessageId: 0, endMessageId: 1, worldNotes: [worldNote()] }];
+    memory.levels[0] = memory.archivePool.slice();
+    h.api.getChatMemory();
+    node('world_mode').value = 'review';
+    listeners.get('world_mode:change')();
+    assert.equal(h.settings.worldMode, 'review');
+    h.api.renderWorldStory();
+    assert.match(node('world_list').innerHTML, /待审阅.*幕后推演/);
+    assert.doesNotMatch((await h.api.refreshPromptInjection()).text, /船匠寄来/);
+    memory.archivePool[0].worldNotes[0].decision = 'accepted';
+    assert.doesNotMatch((await h.api.refreshPromptInjection()).text, /船匠寄来/);
+    memory.archivePool[0].worldNotes[0].decision = 'pending';
+    const click = decision => listeners.get('world_list:click')({ target: { closest: () => ({ dataset: { worldAction: decision },
+        closest: () => ({ dataset: { worldId: 'w1' } }) }) } });
+    h.fail(true); await click('accepted');
+    assert.equal(world.worldStoryRecords(memory.archivePool)[0].note.decision, 'pending');
+    assert.doesNotMatch((await h.api.refreshPromptInjection()).text, /船匠寄来/);
+    h.fail(false); await click('accepted');
+    assert.equal(world.worldStoryRecords(memory.archivePool)[0].note.decision, 'accepted');
+    assert.equal(world.worldStoryRecords(memory.archivePool, 4)[0].note.decision, 'pending');
+    assert.match((await h.api.refreshPromptInjection()).text, /船匠寄来/);
+    node('world_mode').value = 'autonomous'; listeners.get('world_mode:change')();
+    assert.equal(h.settings.worldMode, 'autonomous');
+    await click('rejected');
+    assert.doesNotMatch((await h.api.refreshPromptInjection()).text, /船匠寄来/);
+    node('world_mode').value = 'routine'; listeners.get('world_mode:change')();
+    assert.equal(h.settings.worldMode, 'routine');
+    assert.equal(world.worldStoryRecords(memory.archivePool)[0].note.decision, 'rejected');
+    h.switchTo({ ...fixture(), chatId: 'other' }); h.api.renderWorldStory();
+    assert.equal(node('world_count').textContent, '0 条 · 1/1 页');
+});
+
+test('relationship UI supports endpoint lookup, paging, local recall and isolation across chats', async t => {
+    const h = harness(3), { node, listeners } = worldDOM(h), memory = h.current().chatMetadata.tiandao_memory;
+    const external = t.mock.method(globalThis, 'fetch', () => assert.fail('relationship lookup is local'));
+    const relationNotes = Array.from({ length: 9 }, (_, i) => ({ from: '阿绫', to: '沈舟', fromKey: '阿绫', toKey: '沈舟', kind: 'debt',
+        topic: '铜印' + i, status: 'active', visibility: i === 0 ? 'limited' : 'public', knownBy: ['阿绫'], evidence: '借走铜印' + i }));
+    memory.archivePool = [{ id: 'e1', level: 0, text: '旧关系', roundRange: '1', startMessageId: 0, endMessageId: 1, relationNotes }];
+    h.api.getChatMemory(); h.current().chat.at(-2).mes = '沈舟回来了吗';
+    node('relationship_memory').checked = true; listeners.get('relationship_memory:change')();
+    h.api.renderRelationshipArchive();
+    node('relationships_select').value = '沈舟'; listeners.get('relationships_select:change')();
+    assert.match(node('relationships_list').innerHTML, /阿绫 → 沈舟/);
+    assert.match(node('relationships_list').innerHTML, /限定知情 · 阿绫/);
+    assert.equal(node('relationships_count').textContent, '9 条 · 1/2 页');
+    listeners.get('relationships_next:click')();
+    assert.equal(node('relationships_count').textContent, '9 条 · 2/2 页');
+    memory.archivePool[0].relationNotes[1].evidence = '未保存关系';
+    const preview = await h.api.refreshPromptInjection();
+    assert.match(preview.text, /借走铜印1/);
+    assert.doesNotMatch(preview.text, /借走铜印0|未保存关系/);
+    h.switchTo({ ...fixture(), chatId: 'other' }); h.api.renderRelationshipArchive();
+    assert.equal(node('relationships_select').innerHTML, '');
+    assert.equal(external.mock.callCount(), 0);
+});
+
+test('unconfirmed identity aliases cannot activate relationship recall', async () => {
+    const h = harness(2), memory = h.current().chatMetadata.tiandao_memory;
+    h.settings.relationshipMemory = true;
+    memory.stateLedger.characters.沈舟 = { canonicalName: '沈舟', aliases: [], importance: 'core' };
+    memory.archivePool = [{ id: 'e1', level: 0, text: '借物旧事', roundRange: '1', startMessageId: 0, endMessageId: 1,
+        relationNotes: [{ from: '阿绫', to: '沈舟', fromKey: '阿绫', toKey: '沈舟', kind: 'debt', topic: '铜印', status: 'active',
+            visibility: 'public', knownBy: [], evidence: '当众借走铜印' }] }];
+    h.api.getChatMemory();
+    memory.stateLedger.characters.沈舟.aliases.push('未保存的新身份');
+    assert.doesNotMatch((await h.api.refreshPromptInjection('未保存的新身份')).text, /【人物关系/);
+    assert.match((await h.api.refreshPromptInjection('沈舟')).text, /【人物关系/);
+});
+
+test('latest-turn summary produces offstage progress through the normal handler and displays it on the character card', async t => {
+    const h = harness(1), ctx = h.current(), memory = ctx.chatMetadata.tiandao_memory;
+    h.settings.worldMode = 'routine';
+    Object.assign(h.settings, { apiUrl: 'https://fixture.invalid/v1', apiKey: 'fixture', model: 'test' });
+    memory.stateLedger.characters.沈舟 = { canonicalName: '沈舟', present: false, importance: 'core', statusAndAction: '离开客栈' };
+    ctx.chat[1].mes = '三日后。';
+    const fetch = t.mock.method(globalThis, 'fetch', async () => new Response(JSON.stringify({ choices: [{ message: { content: JSON.stringify({
+        l0_summary: '三日后，旅人继续旅行。', keywords: [], worldNotes: [worldNote({ impact: 'routine' })],
+    }) } }] })));
+    assert.equal(await h.api.processSingleAiTurn(1), true);
+    assert.equal(world.worldStoryRecords(memory.archivePool)[0].note.decision, 'accepted');
+    assert.match(h.api.buildLedgerHtml(memory), /最后记录的行动/);
+    assert.match(h.api.buildLedgerHtml(memory), /已采用幕后进展.*沈舟修好了渡船/);
+    assert.equal(fetch.mock.callCount(), 1);
+});
+
+test('same-range rebuilding preserves reviewed proposals and decisions with their evidence', async t => {
+    const h = harness(1), ctx = h.current(), memory = ctx.chatMetadata.tiandao_memory;
+    h.settings.worldMode = 'review';
+    Object.assign(h.settings, { apiUrl: 'https://fixture.invalid/v1', apiKey: 'fixture', model: 'test' });
+    ctx.chat[1].mes = '三日后。';
+    const source = { id: 'e1', level: 0, text: '三日后。', roundRange: '1', startMessageId: 0, endMessageId: 1,
+        worldNotes: [worldNote()], worldDecisions: [{ id: 'w1', decision: 'accepted', atMessageId: 1 }] };
+    memory.archivePool = [source]; memory.levels[0] = [source];
+    memory.lastProcessedRound = 1; memory.lastProcessedMessageId = 1;
+    h.api.getChatMemory();
+    t.mock.method(globalThis, 'fetch', async () => new Response(JSON.stringify({ choices: [{ message: { content: JSON.stringify({
+        l0_summary: '三日后，旅人继续旅行。', keywords: [], worldNotes: [],
+    }) } }] })));
+    assert.equal(await h.api.resummarizeRoundInPlace(h.settings, ctx, ctx.chat, 1, memory, 'same', 0), true);
+    assert.equal(world.worldStoryRecords(memory.archivePool)[0].note.decision, 'accepted');
+    assert.equal(world.worldStoryRecords(memory.archivePool)[0].note.id, 'w1');
+});
 
 test('delete click immediately refreshes the fact DOM before preview or animation-frame work completes', async () => {
     const h = harness(), removed = h.seed('应立即移除的事实');

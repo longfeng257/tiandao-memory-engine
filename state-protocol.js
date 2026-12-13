@@ -104,6 +104,7 @@ export function buildStateUpdateInstruction(baseRound = 0, mainResponse = false)
     const schema = JSON.stringify({ version: 1, baseRound, changes: {
         time: '仅明确变化时填写', characters: { '沿用账本人物名': {
             canonicalName: '仅正文明确揭示或确认姓名时更新，键名沿用旧档', importance: 'supporting', importanceReason: '仅写值得跨轮追踪的具体剧情依据', named: true,
+            present: '正文明确重返当前镜头时为 true，明确离开时为 false；仅提到场外动向时保留原值',
             growth: [{ key: '沿用该方面的稳定名称', dimension: 'cognition', target: '', state: '简洁的当前判断方式，不追加成长经过', evidence: '一句简短、可核对的事实或短对话' }],
             growthRemove: [{ key: '需移除的旧项稳定名称', dimension: 'cognition', target: '' }],
             location: '仅变化时填写', locationEvidence: '本段支持新地点的原文短句', addressing: '稳定的自称/说话者对对象称呼关系', addressingEvidence: '本段支持称呼变化的原文对话', bodyStatus: '当前仍有效的身体状态，全部消退时用空字符串清空', statusAndAction: '当前仍在持续的可观察行动，结束时清空', wear: '变化时填写身上实际穿着的完整衣着',

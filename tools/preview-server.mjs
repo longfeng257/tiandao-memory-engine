@@ -3,6 +3,12 @@ import { readFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 const root = new URL("../", import.meta.url);
 const allowed = new Set(["index.js", "memory-engine.js", "llm-client.js", "raw-vectors.js", "summary-sanitizer.js", "long-term-memory.js", "fact-vectors.js", "host-persistence.js", "memory-backup.js", "task-gate.js", "recovery-store.js", "history-builder.js", "native-visibility.js", "prompt-bridge.js", "host-prompt.js", "state-protocol.js", "character-memory.js", "style.css", "tests/fixtures/widget-preview.html"]);
+allowed.add("place-memory.js");
+allowed.add("relationship-memory.js");
+allowed.add("world-story.js");
+allowed.add("widget-template.js");
+allowed.add("archive-view-ui.js");
+allowed.add("ui-redesign-preview.html");
 const server = http.createServer(async (request, response) => {
     let path;
     try { path = decodeURIComponent(new URL(request.url, "http://localhost").pathname).slice(1) || "tests/fixtures/widget-preview.html"; }

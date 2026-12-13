@@ -1,6 +1,9 @@
-import { normalizeLongTermFacts, normalizeFactVectors, getActiveFacts, applyFactChanges, validateFactChanges, revokeFactSource, reconcileFactSourcesAfterDeletion, buildFactExtractionInstruction, buildFactSource } from "./long-term-memory.js";
-export { getActiveFacts, applyFactChanges, validateFactChanges, factSignature, buildFactSource, editFact, deleteFact, mergeFactSources, revokeFactSource } from "./long-term-memory.js";
+import { normalizeLongTermFacts, normalizeFactVectors, getActiveFacts, applyFactChanges, validateFactChanges, revokeFactSource, reconcileFactSourcesAfterDeletion, buildFactExtractionInstruction, buildFactSource, stageFactCandidates } from "./long-term-memory.js";
+export { getActiveFacts, applyFactChanges, validateFactChanges, factSignature, buildFactSource, editFact, deleteFact, mergeFactSources, revokeFactSource, stageFactCandidates } from "./long-term-memory.js";
 import { cleanMessageText, createPromptTextReader, isStoryMessage } from "./host-prompt.js";
+import { PLACE_EXTRACTION_RULE, normalizePlaceNotes, placeArchiveHints } from './place-memory.js';
+import { RELATION_EXTRACTION_RULE, normalizeRelationNotes, relationshipHints } from './relationship-memory.js';
+import { resolveWorldMode, worldExtractionRule, normalizeWorldNotes, normalizeWorldDecisions, worldStoryHints, worldStoryBaseline } from './world-story.js';
 export { cleanMessageText } from "./host-prompt.js";
 import { buildStateUpdateInstruction, parseStateUpdateJson, stripStateUpdateBlocks, CURRENT_CHARACTER_STATE_RULES } from "./state-protocol.js";
 import { safeParseJSON, SUMMARY_FACTS_ONLY_RULE, sanitizeSummaryFlourish } from "./summary-sanitizer.js";
@@ -91,7 +94,7 @@ export const DEFAULT_SETTINGS = {
     customStripTags: "",   // 备用排除标签（留空则不内置任何排除标签）
 
     // 悬浮窗设置
-    widgetTheme: "porcelain", // 内置看板主题: porcelain=瓷白精修 | journal=书页叙事
+    widgetTheme: "porcelain", // 内置看板主题: starlight=碎梦星河 | sakura=樱雾晴空 | matcha=雾抹茶笺 | porcelain=宣纸朱砂
     widgetFontScale: 100,     // 悬浮窗字号百分比，100 保持当前显示大小
     widgetFontFamily: "inherit", // inherit=跟随酒馆 | sans=现代无衬线 | serif=书卷宋体
 
@@ -101,6 +104,9 @@ export const DEFAULT_SETTINGS = {
     // 向量与关键词混合检索设置 (召回陈年小事)
     enableRetrieval: true,
     longTermMemory: false,
+    placeMemory: false,
+    relationshipMemory: false,
+    worldMode: 'off',
     retrievalTopK: "", // 留空默认每轮召回 3 条
     useEmbeddingApi: false,
     vectorRawMemory: false, // 向量记忆：对已归档原文切块建向量，命中注入原文短片段；关闭时只按关键词/词法召回 L0 摘要
@@ -315,7 +321,7 @@ export function createEmptyMemoryData() {
         archivePool: [],
         // 向量记忆（原文细节召回）：仅存向量与内容签名，不复制原文
         rawVectors: [],
-        longTermFacts: { version: 1, revisions: [], scannedSources: [] },
+        longTermFacts: { version: 1, revisions: [], scannedSources: [], candidates: [] },
         factVectors: [],
         fadedHistory: {
             earliestRound: 0,
@@ -841,6 +847,10 @@ const MEMORY_ENTRY_FIELDS = new Set([
     "endMessageId",
     "text",
     "keywords",
+    "placeNotes",
+    "relationNotes",
+    "worldNotes",
+    "worldDecisions",
     "timestamp",
     "postStateSnapshot",
     "postStateDelta",
@@ -893,6 +903,17 @@ function sanitizeMemoryEntry(item, expectedLevel = null) {
     item.text = clampText(item.text, MAX_SUMMARY_SAVE_CHARS);
     item.roundRange = clampText(item.roundRange, 100);
     item.pinned = item.level === 0 && item.pinned === true;
+    if (item.placeNotes !== undefined) {
+        const notes = item.level === 0 ? normalizePlaceNotes(item.placeNotes) : [];
+        if (notes.length) item.placeNotes = notes;
+        else delete item.placeNotes;
+    }
+    for (const [field, normalize] of [['relationNotes', normalizeRelationNotes], ['worldNotes', normalizeWorldNotes], ['worldDecisions', normalizeWorldDecisions]]) {
+        if (item[field] === undefined) continue;
+        const notes = item.level === 0 ? normalize(item[field]) : [];
+        if (notes.length) item[field] = notes;
+        else delete item[field];
+    }
     if (item.keywords !== undefined) {
         item.keywords = normalizeStringList(item.keywords, 12);
     }
@@ -1271,7 +1292,7 @@ function cloneMemoryForUpdate(memoryData, skipNormalize = false) {
         fadedHistory: { ...source.fadedHistory },
         farHistory: { ...source.farHistory },
         pendingFarHistory: source.pendingFarHistory.map(item => ({ ...item })),
-        longTermFacts: deepClone(source.longTermFacts || { version: 1, revisions: [], scannedSources: [] }),
+        longTermFacts: deepClone(source.longTermFacts || { version: 1, revisions: [], scannedSources: [], candidates: [] }),
         factVectors: deepClone(source.factVectors || []),
         lastMergeError: source.lastMergeError ? { ...source.lastMergeError } : null,
         lastSummaryError: source.lastSummaryError ? { ...source.lastSummaryError } : null,
@@ -1875,7 +1896,12 @@ export function rollbackMemoryFromMessageIndex(memoryData, cutoffMessageId, opti
     if (!options.skipNormalize) normalizeMemoryData(memoryData);
 
     const factsChanged = revokeFactSource(memoryData, source => source.endMessageId >= cutoffMessageId) > 0;
-    const liveChanged = rollbackLiveState(memoryData, cutoffMessageId) || factsChanged;
+    let liveChanged = rollbackLiveState(memoryData, cutoffMessageId) || factsChanged;
+    for (const item of new Set([...(memoryData.archivePool || []), ...(memoryData.levels?.[0] || [])])) {
+        if (!item.worldDecisions) continue;
+        const retained = item.worldDecisions.filter(change => change.atMessageId < cutoffMessageId);
+        if (retained.length !== item.worldDecisions.length) { item.worldDecisions = retained; liveChanged = true; }
+    }
     const archiveList = memoryData.archivePool || [];
     if (archiveList.length === 0) {
         const hasHigherLevels = Object.entries(memoryData.levels || {})
@@ -2033,6 +2059,11 @@ export function reconcileMemoryAfterMessageDeletion(
     for (const item of oldL0) {
         const oldStart = Number(item.startMessageId);
         const oldEnd = Number(item.endMessageId);
+        if (item.worldDecisions) item.worldDecisions = item.worldDecisions.flatMap(decision => {
+            if (decision.atMessageId < cutoff) return [decision];
+            changed = true;
+            return decision.atMessageId < cutoff + removedCount ? [] : [{ ...decision, atMessageId: decision.atMessageId - removedCount }];
+        });
         if (!Number.isInteger(oldStart) || oldStart < 0
             || !Number.isInteger(oldEnd) || oldEnd < oldStart
             || oldEnd >= previous.length) {
@@ -2957,9 +2988,7 @@ function mergeCharacterRecord(previousName, oldInfo, incoming, incomingName, rou
         previousName,
     ])].filter(alias => alias && alias !== canonicalName && !isGenericCharacterAlias(alias));
     const seenRound = numOr(roundNumber, 0);
-    const present = incoming
-        ? incoming.present !== false
-        : oldInfo?.present !== false;
+    const present = typeof incoming?.present === 'boolean' ? incoming.present : oldInfo?.present !== false;
     const lastSeenRound = present && seenRound > 0
         ? seenRound
         : numOr(oldInfo?.lastSeenRound, 0);
@@ -3139,7 +3168,7 @@ export async function extractLongTermFacts(settings, memoryData, turn, options =
     revokeReplacedFactSources(working, source.startMessageId, source.endMessageId);
     const known = getActiveFacts(working, { generationEnd: source.endMessageId }).filter(fact => fact.visibility !== 'private');
     const output = await callIndependentLLM(settings, [
-        { role: 'system', content: '从提供的剧情中提取长期事实，仅返回 JSON {"factChanges":[]}。' + buildFactExtractionInstruction() },
+        { role: 'system', content: '从提供的剧情中提取长期事实，仅返回 JSON {"factChanges":[],"factCandidates":[]}。' + buildFactExtractionInstruction() },
         { role: 'user', content: '【已知事实，仅用于去重和更正】\n' + JSON.stringify(known)
             + '\n【本次剧情原文】\n' + stripStateUpdateBlocks(turn.dialogueText) },
     ], { signal });
@@ -3148,6 +3177,9 @@ export async function extractLongTermFacts(settings, memoryData, turn, options =
     const parsed = safeParseJSON(output);
     if (!parsed || parsed.factChanges === undefined) throw new Error('长期事实提取缺少 factChanges');
     const result = applyFactChanges(working, retainExtractedFactIds(parsed.factChanges, memoryData.longTermFacts), source);
+    if (Array.isArray(parsed.factCandidates)) {
+        try { stageFactCandidates(working, parsed.factCandidates, source); } catch { /* Invalid optional candidates never block confirmed facts. */ }
+    }
     if (!canCommit()) return null;
     memoryData.longTermFacts = working.longTermFacts;
     return result;
@@ -3296,7 +3328,7 @@ ${l0SelectionAndLengthRule}
         "named": true,
         "growth": [{"key":"该方面稳定名称","dimension":"cognition","target":"","state":"简洁的当前判断与选择方式","evidence":"一句简短、可核对的事实或短对话"}],
         "growthRemove": [],
-        "location": "当前具体地点或有明确依据的常住地",
+        "location": "人物最后一次有依据的所在地点，单独提到住处或计划目的地时沿用旧值",
         "locationEvidence": "本段支持地点的原文短句；未变化时沿用旧账本",
         "addressing": "稳定自称及说话者—对象称呼关系；未变化时沿用旧账本",
         "addressingEvidence": "支持本段称呼变化的原文对话；未变化时留空",
@@ -3347,6 +3379,21 @@ ${dialogueText}
 
     if (incrementalState) userPrompt += "\n【状态基准】第 " + stateBaseRound + " 轮结束；状态只提取该基准之后的新变化，剧情总结仍覆盖第 " + roundRange + " 轮全部事实。";
     if (settings.longTermMemory === true) systemPrompt += '\n' + buildFactExtractionInstruction();
+    if (settings.placeMemory === true) {
+        systemPrompt += '\n' + PLACE_EXTRACTION_RULE;
+        userPrompt += placeArchiveHints(turnInfo.placeArchive ?? working.archivePool, dialogueText, startMessageId);
+    }
+    if (settings.relationshipMemory === true) {
+        systemPrompt += '\n' + RELATION_EXTRACTION_RULE;
+        userPrompt += relationshipHints(turnInfo.placeArchive ?? working.archivePool, stateInputLedger.characters, dialogueText, startMessageId);
+    }
+    const worldMode = resolveWorldMode(settings);
+    if (worldMode !== 'off') {
+        systemPrompt += '\n' + worldExtractionRule(worldMode);
+        if (!turnInfo.allowWorldSimulation) systemPrompt += '\n本次为历史整理，只提取 kind=observed 的正文进展。';
+        userPrompt += worldStoryBaseline(stateInputLedger.characters)
+            + worldStoryHints(turnInfo.placeArchive ?? working.archivePool, startMessageId);
+    }
     if (settings.longTermMemory === true) userPrompt += '\n【归档时点已知长期事实（仅作去重和更正依据，不能照抄为新证据）】\n'
         + JSON.stringify(getActiveFacts(factWorking, { generationEnd: endMessageId }).filter(fact => fact.visibility !== 'private').map(({ id, text, subjects, storyTime, visibility }) => ({ id, text, subjects, storyTime, visibility })));
     const messages = [
@@ -3458,7 +3505,11 @@ ${dialogueText}
     let factError = null;
     if (settings.longTermMemory === true && parsed.factChanges !== undefined) {
         try {
-            applyFactChanges(factWorking, retainExtractedFactIds(parsed.factChanges, factsBeforeResummary), buildFactSource({ ...turnInfo, roundRange }));
+            const factSource = buildFactSource({ ...turnInfo, roundRange });
+            applyFactChanges(factWorking, retainExtractedFactIds(parsed.factChanges, factsBeforeResummary), factSource);
+            if (Array.isArray(parsed.factCandidates)) {
+                try { stageFactCandidates(factWorking, parsed.factCandidates, factSource); } catch { /* Invalid optional candidates never block confirmed facts. */ }
+            }
             working.longTermFacts = factWorking.longTermFacts;
             factStatus = 'applied';
         } catch (error) {
@@ -3486,6 +3537,13 @@ ${dialogueText}
     const previousArchived = getLatestL0Entry(working);
     const archiveBase = previousArchived ? resolveStateLedgerAfterEntry(working, previousArchived) : previousStateLedger;
     const stateDelta = isStateKeyframe ? null : buildCurrentStateDelta(archiveBase || previousStateLedger, summaryState);
+    const placeNotes = settings.placeMemory === true && parsed.placeNotes !== undefined
+        ? normalizePlaceNotes(parsed.placeNotes, { sourceText: stripStateUpdateBlocks(dialogueText) }) : [];
+    const relationNotes = settings.relationshipMemory === true && parsed.relationNotes !== undefined
+        ? normalizeRelationNotes(parsed.relationNotes, { sourceText: stripStateUpdateBlocks(dialogueText), characters: summaryState.characters, fromModel: true }) : [];
+    const worldNotes = worldMode !== 'off' && parsed.worldNotes !== undefined
+        ? normalizeWorldNotes(parsed.worldNotes, { sourceText: stripStateUpdateBlocks(dialogueText), characters: summaryState.characters,
+            mode: worldMode, fromModel: true }).filter(note => note.kind === 'observed' || turnInfo.allowWorldSimulation === true) : [];
     const l0Entry = {
         id: `L0_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
         level: 0,
@@ -3494,6 +3552,9 @@ ${dialogueText}
         endMessageId: endMessageId,
         text: summaryText,
         keywords: keywords,
+        ...(placeNotes.length ? { placeNotes } : {}),
+        ...(relationNotes.length ? { relationNotes } : {}),
+        ...(worldNotes.length ? { worldNotes } : {}),
         timestamp: Date.now(),
         ...(splitState ? { stateMessageId: stateCutoff.endMessageId, stateRound: stateCutoff.round } : {}),
         // 每 20 轮保存完整关键帧，其余轮次只保存相对上一轮的状态差异。
@@ -3848,7 +3909,9 @@ export function buildInjectedMemoryPrompt(
         const aliasText = displayAliases.length > 0
             ? `\n    - 别名/称号: ${displayAliases.join("; ")}`
             : "";
-        const presence = info.present === false ? "（暂离场）" : "";
+        // Only world progression invites offstage development; otherwise the ledger just records absence.
+        const presence = info.present !== false ? ""
+            : options.worldSimulation ? "（归档时离场，场外活动可继续发展）" : "（暂离场）";
         const characterIdentity = options.includeGrowthIdentity
             ? `\n    - 账本人物键（更新时沿用）: ${identityJson(name)}` : "";
         const growthIdentities = options.includeGrowthIdentity
@@ -3864,7 +3927,7 @@ export function buildInjectedMemoryPrompt(
             text: `- **【${displayName}】**${presence}${aliasText}${characterIdentity}
     - 归档时地点: ${info.location || "未知"}${locationSource}
     - 身体状态: ${info.bodyStatus || "未记录"}
-    - 当前行动: ${info.statusAndAction || "无持续行动"}
+    - ${info.present === false && options.worldSimulation ? '最后记录的行动' : '当前行动'}: ${info.statusAndAction || "无持续行动"}
     - 归档时穿戴: ${info.wear || "未记录"}${removed}${inv}${placed}${view}${addressingText}${growthText}`,
         });
     }

@@ -51,7 +51,10 @@ import {
     recordStateLedger, applyStateChanges, extractStateChanges, normalizeCharacterAppearance, formatCharacterGrowth, characterDisplayName,
     embedArchivedRawVectors, rawVectorMemoryActive, getRawVectorStats, getEmbeddingVectors, extractLongTermFacts,
 } from "./memory-engine.js";
-import { getActiveFacts, editFact, deleteFact, buildFactSource } from "./long-term-memory.js";
+import { getActiveFacts, editFact, deleteFact, buildFactSource, acceptFactCandidate, removeFactCandidate } from "./long-term-memory.js";
+import { PLACE_KINDS, buildPlaceAtlas, normalizePlaceNotes, placeHistory } from './place-memory.js';
+import { RELATION_KINDS, buildRelationshipIndex, normalizeRelationNotes } from './relationship-memory.js';
+import { WORLD_MODES, resolveWorldMode, normalizeWorldNotes, worldStoryRecords, currentWorldThreads } from './world-story.js';
 import { retrieveLongTermFacts, embedLongTermFactVectors, pruneFactVectors, getFactVectorStats } from "./fact-vectors.js";
 import { readMainResponseState, stripStateUpdateMessage } from "./state-protocol.js";
 import { loadHostPromptProcessor, createPromptTextReader, preparePromptHistory } from "./host-prompt.js";
@@ -63,6 +66,8 @@ import { saveAndVerifyChatMetadata, saveAndVerifyChatMessages, readPersistedFiel
 import { reconcileNativeVisibility, rollbackNativeVisibility, visibilitySnapshot, visibilityRanges } from "./native-visibility.js";
 
 import { clearDryRunPrompts, publishDryRunPrompts } from "./prompt-bridge.js";
+import { buildWidgetMarkup } from "./widget-template.js";
+import { paginateArchive } from "./archive-view-ui.js";
 
 const EXTENSION_NAME = "tiandao-memory-engine";
 const PROMPT_KEY = "tiandao_memory_prompt";
@@ -136,6 +141,7 @@ const pendingHierarchyEdits = new Map();
 const roundIndexCache = new WeakMap();
 let floatingUiFrame = null;
 let lastLedgerRenderKey = "";
+let lastWorldRenderKey = '';
 const pendingLedgerRender = { force: false };
 const RECOVERY_KEY = "suwei_memory_recovery_v1";
 // SillyTavern recreates metadata on reopening; both kinds of draft need stable chat identities.
@@ -1240,9 +1246,17 @@ function renderSummaryProgress() {
  * 应用内置看板主题与字体外观：
  * 写在 <html> 上，悬浮窗、状态栏与账本弹窗全部同步换肤和缩放
  */
+const WIDGET_THEME_ICONS = {
+    starlight: '<svg viewBox="0 0 24 24"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>',
+    sakura: '<svg viewBox="0 0 24 24"><path d="M12 7.5a4.5 4.5 0 1 1 4.5 4.5M12 7.5A4.5 4.5 0 1 0 7.5 12M12 7.5V9m-4.5 3a4.5 4.5 0 1 0 4.5 4.5M7.5 12H9m7.5 0a4.5 4.5 0 1 1-4.5 4.5m4.5-4.5H15m-3 4.5V15"/><circle cx="12" cy="12" r="1.5"/></svg>',
+    matcha: '<svg viewBox="0 0 24 24"><path d="M11 20A7 7 0 0 1 9.8 6.1C15.5 5 17 4.48 19 2c1 2 2 4.18 2 8 0 5.5-4.78 10-10 10Z"/><path d="M2 21c0-3 1.85-5.36 5.08-6C9.5 14.52 12 13 13 12"/></svg>',
+    porcelain: '<svg viewBox="0 0 24 24"><path d="M20.24 12.24a6 6 0 0 0-8.49-8.49L5 10.5V19h8.5z"/><line x1="16" y1="8" x2="2" y2="22"/></svg>',
+};
+
 function applyWidgetAppearance() {
     const settings = getSettings();
-    const theme = settings.widgetTheme === "journal" ? "journal" : "porcelain";
+    const rawTheme = settings.widgetTheme === "journal" ? "porcelain" : settings.widgetTheme;
+    const theme = Object.prototype.hasOwnProperty.call(WIDGET_THEME_ICONS, rawTheme) ? rawTheme : "porcelain";
     const fontFamily = ["inherit", "sans", "serif"].includes(settings.widgetFontFamily)
         ? settings.widgetFontFamily
         : "inherit";
@@ -1250,6 +1264,8 @@ function applyWidgetAppearance() {
     document.documentElement.dataset.swTheme = theme;
     document.documentElement.dataset.swFont = fontFamily;
     document.documentElement.style.setProperty("--sw-font-scale", String(fontScale / 100));
+    const orb = document.getElementById("tiandao_pill_orb");
+    if (orb) orb.innerHTML = WIDGET_THEME_ICONS[theme];
 }
 
 function buildLatestUserQuery(chat, settings = getSettings(), readPromptText = index => chat[index]?.mes) {
@@ -1356,6 +1372,11 @@ async function refreshPromptInjection(customQuery = "", options = {}) {
     if (requestSequence !== injectionRequestSequence && !options.coreChat) return null;
     if (settingsSignature !== JSON.stringify(getSettings())) return null;
     const plan = buildChatHistoryReplacement(getPlanningMemory(ctx, memoryData), fullChat, coreChat, options.rawOnly ? { ...settings, autoHideOldMessages: false } : settings, retrieved, ctx.name1 || "", {
+        placeQuery: settings.placeMemory === true ? (customQuery || buildLatestUserQuery(coreChat, settings)) : '',
+        relationshipQuery: settings.relationshipMemory === true ? (customQuery || buildLatestUserQuery(coreChat, settings)) : '',
+        relationshipLedger: settings.relationshipMemory ? getStateLedgerAtMessage(
+            confirmedMemories.get(ctx.chatMetadata || window.chat_metadata) || memoryData,
+            generationEnd - (['continue', 'impersonate'].includes(options.generationType) ? 1 : 0)).ledger : undefined,
         bound, generationEnd, facts, generationType: options.generationType, canUseTools, roundIndex: getCachedRoundIndex(fullChat, settings.includeNativeHidden), retrievalDetails,
     });
     if (options.coreChat) {
@@ -1560,6 +1581,7 @@ async function resummarizeRoundInPlace(
 
     const replacement = await summarizeSingleTurn(settings, working, {
         ...turn,
+        placeArchive: before,
         summaryOnly: Boolean(memoryData.stateSync),
         recoverMergeErrors: false,
         memoryAlreadyNormalized: true,
@@ -1578,6 +1600,23 @@ async function resummarizeRoundInPlace(
     });
     if (!replacement) return false;
     delete replacement.mergeStatus;
+    // Rebuilding an unchanged range with extraction off keeps its original, still-verifiable notes.
+    if (!settings.placeMemory && target?.placeNotes && target.startMessageId === groupStartMessageId
+        && target.endMessageId === groupEndMessageId) {
+        const retained = normalizePlaceNotes(target.placeNotes, { sourceText: turn.dialogueText });
+        if (retained.length) replacement.placeNotes = retained;
+    }
+    if (target?.startMessageId === groupStartMessageId && target.endMessageId === groupEndMessageId) {
+        if (!settings.relationshipMemory && target.relationNotes) {
+            const retained = normalizeRelationNotes(target.relationNotes, { sourceText: turn.dialogueText });
+            if (retained.length) replacement.relationNotes = retained;
+        }
+        // Historical rebuilding retains reviewed proposals whose original trigger still survives.
+        const retained = (target.worldNotes ? normalizeWorldNotes(target.worldNotes, { sourceText: turn.dialogueText }) : [])
+            .filter(note => note.kind === 'proposed' || resolveWorldMode(settings) === 'off');
+        if (retained.length) replacement.worldNotes = [...retained, ...(replacement.worldNotes || [])];
+        if (target.worldDecisions) replacement.worldDecisions = clonePlainData(target.worldDecisions);
+    }
     replaceL0Entry(memoryData, target, replacement);
     memoryData.longTermFacts = working.longTermFacts;
     pruneFactVectors(memoryData);
@@ -1843,7 +1882,7 @@ function sameFarHistory(left, right) {
 function getPlanningMemory(ctx, memory) {
     const saved = confirmedMemories.get(ctx.chatMetadata || window.chat_metadata);
     if (!saved) return memory;
-    const archive = new Set((saved.archivePool || []).map(planningMemoryEntryKey));
+    const archive = new Map((saved.archivePool || []).map(item => [planningMemoryEntryKey(item), item]));
     const levels = {};
     for (let level = 0; level <= 3; level++) {
         const signatures = new Set((saved.levels?.[level] || []).map(planningMemoryEntryKey));
@@ -1851,7 +1890,12 @@ function getPlanningMemory(ctx, memory) {
     }
     return { ...memory, longTermFacts: saved.longTermFacts || { version: 1, revisions: [] },
         factVectors: memory.factVectors || [],
-        archivePool: (memory.archivePool || []).filter(item => archive.has(planningMemoryEntryKey(item))), levels,
+        archivePool: (memory.archivePool || []).flatMap(item => {
+            const confirmed = archive.get(planningMemoryEntryKey(item));
+            if (!confirmed) return [];
+            return [{ ...item, placeNotes: confirmed.placeNotes, relationNotes: confirmed.relationNotes,
+                worldNotes: confirmed.worldNotes, worldDecisions: confirmed.worldDecisions }];
+        }), levels,
         farHistory: sameFarHistory(saved.farHistory, memory.farHistory) ? memory.farHistory : {} };
 }
 
@@ -2375,6 +2419,7 @@ async function processSingleAiTurn(targetMessageId, isManual = false, options = 
         const result = await summarizeSingleTurn(settings, memoryData, {
             memoryAlreadyNormalized: true,
             summaryOnly: options.summaryOnly === true,
+            allowWorldSimulation: groupTurns.at(-1)?.idx === getCachedRoundIndex(chat, settings.includeNativeHidden).aiTurns.at(-1)?.idx,
             sourceFingerprint: buildChatMessageFingerprint([chat[msgIdx]])[0],
             roundNumber,
             startRound,
@@ -3572,584 +3617,7 @@ function initFloatingWidget() {
 
     const widget = document.createElement("div");
     widget.id = "tiandao_floating_widget";
-    widget.innerHTML = `
-        <button type="button" id="tiandao_widget_pill" class="tiandao-widget-pill" aria-haspopup="dialog" aria-expanded="false" aria-controls="tiandao_widget_card" title="溯微长线记忆引擎 (点击展开/折叠，可任意拖拽)">
-            <span class="tiandao-pill-title"><i class="fa-solid fa-feather-pointed" aria-hidden="true"></i> 溯微</span>
-            <span id="tiandao_widget_badge" class="tiandao-pill-badge">就绪</span>
-        </button>
-        <div id="tiandao_widget_card" class="tiandao-widget-card" role="dialog" aria-label="溯微长线记忆引擎" aria-owns="tiandao_model_menu tiandao_emb_model_menu" hidden>
-            <div class="tiandao-card-header">
-                <div class="tiandao-segmented-control" role="tablist" aria-label="溯微主导航">
-                    <button type="button" id="tiandao_tab_ledger_btn" class="tiandao-segment-btn active" role="tab" aria-label="状态看板" aria-controls="tiandao_tab_ledger_content" aria-selected="true" tabindex="0"><i class="fa-solid fa-book-bookmark" aria-hidden="true"></i><span>看板</span></button>
-                    <button type="button" id="tiandao_tab_story_btn" class="tiandao-segment-btn" role="tab" aria-label="剧情" aria-controls="tiandao_tab_story_content" aria-selected="false" tabindex="-1"><i class="fa-solid fa-scroll" aria-hidden="true"></i><span>剧情</span></button>
-                    <button type="button" id="tiandao_tab_debug_btn" class="tiandao-segment-btn" role="tab" aria-label="调试" aria-controls="tiandao_tab_debug_content" aria-selected="false" tabindex="-1"><i class="fa-solid fa-bug" aria-hidden="true"></i><span>调试</span></button>
-                    <button type="button" id="tiandao_tab_settings_btn" class="tiandao-segment-btn" role="tab" aria-label="溯微设置" aria-controls="tiandao_tab_settings_content" aria-selected="false" tabindex="-1"><i class="fa-solid fa-sliders" aria-hidden="true"></i><span>设置</span></button>
-                </div>
-                <button type="button" id="tiandao_widget_close_btn" class="tiandao-card-close" aria-label="关闭溯微看板" title="关闭溯微看板">&times;</button>
-            </div>
-
-            <div id="tiandao_status_announcement" class="tiandao-visually-hidden" role="status" aria-live="polite" aria-atomic="true"></div>
-            <div id="tiandao_status_bar" class="tiandao-status-bar" style="display:none;">
-                <i class="fa-solid fa-circle-dot" style="font-size:0.75em; opacity:0.8;" aria-hidden="true"></i> <span class="tiandao-status-text">当前状态：就绪</span>
-            </div>
-
-            <div id="tiandao_summary_progress" class="tiandao-summary-progress" style="display:none;" role="status" aria-live="polite">
-                <div class="tiandao-summary-progress-head">
-                    <div class="tiandao-summary-progress-copy">
-                        <div id="tiandao_summary_progress_title" class="tiandao-summary-progress-title">正在总结</div>
-                        <div id="tiandao_summary_progress_detail" class="tiandao-summary-progress-detail">准备开始</div>
-                    </div>
-                    <div class="tiandao-summary-progress-actions">
-                        <span id="tiandao_summary_progress_counter" class="tiandao-summary-progress-counter"></span>
-                        <button type="button" id="tiandao_summary_progress_stop" class="tiandao-summary-progress-stop">
-                            <i class="fa-solid fa-stop"></i><span>停止</span>
-                        </button>
-                    </div>
-                </div>
-                <div class="tiandao-summary-progress-track" aria-hidden="true">
-                    <div id="tiandao_summary_progress_bar" class="tiandao-summary-progress-bar"></div>
-                </div>
-            </div>
-
-            <div id="tiandao_pending_save_panel" class="tiandao-story-error-box" style="display:none;" role="status" aria-live="polite">
-                <span id="tiandao_pending_save_message" class="tiandao-story-error-text"></span>
-                <button type="button" id="tiandao_pending_save_retry" class="tiandao-btn tiandao-btn-sm">重试保存（不调用 API）</button>
-            </div>
-            <div id="tiandao_widget_body" class="tiandao-card-body">
-                <!-- Tab 1: 状态看板 -->
-                <div id="tiandao_tab_ledger_content" class="tiandao-tab-page" role="tabpanel" aria-labelledby="tiandao_tab_ledger_btn">
-                    <div id="tiandao_widget_body_inner" class="tiandao-ledger-list">
-                        <!-- 动态内容 -->
-                    </div>
-                </div>
-
-                <!-- Tab 2: 剧情（各轮总结时间线） -->
-                <div id="tiandao_tab_story_content" class="tiandao-tab-page" role="tabpanel" aria-labelledby="tiandao_tab_story_btn" hidden>
-                    <div id="tiandao_story_error_box" class="tiandao-story-error-box" style="display:none;">
-                        <div class="tiandao-story-error-text">
-                            <i class="fa-solid fa-triangle-exclamation"></i>
-                            <span id="tiandao_story_error_message"></span>
-                        </div>
-                        <div class="tiandao-story-error-actions">
-                            <button type="button" id="tiandao_story_recover_btn" class="tiandao-btn tiandao-btn-sm">
-                                <i class="fa-solid fa-rotate-right"></i> 立即补总结
-                            </button>
-                            <button type="button" id="tiandao_story_dismiss_error_btn" class="tiandao-btn tiandao-btn-sm" title="清除失败提示；未归档轮次仍保留">
-                                <i class="fa-solid fa-xmark"></i> 清除失败提示
-                            </button>
-                        </div>
-                    </div>
-                    <div class="tiandao-story-filter-bar">
-                        <input id="tiandao_story_search" type="search" class="tiandao-input" aria-label="搜索人物、关系或事件" placeholder="搜索人物、关系、约定或事件" />
-                        <div class="tiandao-story-filter-controls">
-                            <button type="button" id="tiandao_story_organize_btn" class="tiandao-btn tiandao-btn-sm" title="补齐待归档轮次并梳理可合并层级；有可合并内容时调用总结 API">
-                                <i class="fa-solid fa-wand-magic-sparkles" aria-hidden="true"></i> 梳理记忆
-                            </button>
-                            <select id="tiandao_story_scope" class="tiandao-select" aria-label="记忆树范围">
-                                <option value="active">当前记忆树</option>
-                                <option value="all">全部 L0 归档</option>
-                                <option value="pinned">仅固定记忆</option>
-                            </select>
-                            <label class="tiandao-story-sort-control" title="切换时间线排序方向">
-                                <span>排序</span>
-                                <select id="tiandao_story_sort_order" class="tiandao-select tiandao-story-sort-select" aria-label="时间线排序方向">
-                                    <option value="desc" selected>倒序</option>
-                                    <option value="asc">正序</option>
-                                </select>
-                            </label>
-                        </div>
-                    </div>
-                    <details class="tiandao-story-operations">
-                        <summary><i class="fa-solid fa-wand-magic-sparkles" aria-hidden="true"></i> 按轮次整理</summary>
-                        <div class="tiandao-story-range-bar">
-                            <div class="tiandao-story-range-fields" role="group" aria-labelledby="tiandao_story_range_label">
-                                <span id="tiandao_story_range_label" class="tiandao-story-range-label">轮次</span>
-                                <input id="tiandao_story_range_from" type="number" min="1" class="tiandao-input tiandao-input-sm" placeholder="起始" aria-label="起始轮次" />
-                                <span class="tiandao-story-range-dash" aria-hidden="true">-</span>
-                                <input id="tiandao_story_range_to" type="number" min="1" class="tiandao-input tiandao-input-sm" placeholder="结束" aria-label="结束轮次" />
-                            </div>
-                            <div class="tiandao-story-range-actions">
-                                <select id="tiandao_story_range_mode" class="tiandao-select tiandao-story-range-mode" aria-label="总结范围操作">
-                                    <option value="fill">补缺失+前置</option>
-                                    <option value="merge_l0">手动合 L0</option>
-                                    <option value="view">仅筛选查看</option>
-                                    <option value="rebuild">重新总结</option>
-                                </select>
-                                <button type="button" id="tiandao_story_range_btn" class="tiandao-btn tiandao-btn-sm" title="执行所选轮次操作">
-                                    <i class="fa-solid fa-wand-magic-sparkles" aria-hidden="true"></i> 执行
-                                </button>
-                            </div>
-                        </div>
-                        <div class="tiandao-story-rebuild-row">
-                            <button type="button" id="tiandao_story_rebuild_all_btn" class="tiandao-btn tiandao-btn-sm">
-                                <i class="fa-solid fa-arrows-rotate" aria-hidden="true"></i> 重新总结全部
-                            </button>
-                        </div>
-                    </details>
-                    <details class="tiandao-story-operations" id="tiandao_facts_panel">
-                        <summary>长期事实</summary>
-                        <p class="tiandao-field-caption">独立保存已确认事实；私密仅限制事实通道，不屏蔽原文和摘要。</p>
-                        <input id="tiandao_facts_search" type="search" class="tiandao-input" aria-label="搜索长期事实" placeholder="搜索人物或事实" />
-                        <div id="tiandao_facts_list"></div>
-                        <div class="tiandao-action-grid">
-                            <button type="button" id="tiandao_facts_prev" class="tiandao-btn tiandao-btn-sm">上一页</button>
-                            <span id="tiandao_facts_count" class="tiandao-field-caption" role="status"></span>
-                            <button type="button" id="tiandao_facts_next" class="tiandao-btn tiandao-btn-sm">下一页</button>
-                        </div>
-                        <button type="button" id="tiandao_facts_extract" class="tiandao-btn tiandao-btn-sm">从旧历史提取事实</button>
-                    </details>
-                    <div id="tiandao_story_page_timeline" class="tiandao-story-page"></div>
-                </div>
-
-                <!-- Tab 3: 诊断与运行状态 -->
-                <div id="tiandao_tab_debug_content" class="tiandao-tab-page" role="tabpanel" aria-labelledby="tiandao_tab_debug_btn" hidden>
-                    <p id="tiandao_widget_summary_info" class="tiandao-diagnostic-meta"></p>
-                    <details class="tiandao-diagnostic-panel">
-                        <summary>状态账本同步</summary>
-                        <div id="tiandao_debug_ledger_freshness"></div>
-                    </details>
-                    <details class="tiandao-diagnostic-panel" id="tiandao_injection_preview">
-                        <summary>聊天记录替换预览</summary>
-                        <p id="tiandao_injection_info" class="tiandao-field-caption"></p>
-                        <p class="tiandao-field-caption">角色卡、世界书与预设仍由酒馆管理。</p>
-                        <textarea id="tiandao_injection_text" class="tiandao-preview-text" readonly aria-label="聊天记录替换文本" spellcheck="false"></textarea>
-                        <button type="button" id="tiandao_injection_copy" class="tiandao-btn tiandao-btn-sm">复制聊天记录</button>
-                    </details>
-                    <details class="tiandao-diagnostic-panel">
-                        <summary>运行统计（本次页面会话）</summary>
-                        <p id="tiandao_runtime_stats" class="tiandao-field-caption"></p>
-                    </details>
-                </div>
-
-                <!-- Tab 4: 溯微设置（二级分页：运行 / API / 数据 / 外观） -->
-                <div id="tiandao_tab_settings_content" class="tiandao-tab-page" role="tabpanel" aria-labelledby="tiandao_tab_settings_btn" hidden>
-                    <div class="tiandao-subtabs" role="tablist" aria-label="溯微设置分类">
-                        <button type="button" id="tiandao_settings_run_tab" class="tiandao-subtab active" data-page="run" role="tab" aria-controls="tiandao_settings_run" aria-selected="true" tabindex="0"><i class="fa-solid fa-sliders" aria-hidden="true"></i> 运行</button>
-                        <button type="button" id="tiandao_settings_api_tab" class="tiandao-subtab" data-page="api" role="tab" aria-controls="tiandao_settings_api" aria-selected="false" tabindex="-1"><i class="fa-solid fa-plug" aria-hidden="true"></i> API</button>
-                        <button type="button" id="tiandao_settings_data_tab" class="tiandao-subtab" data-page="data" role="tab" aria-controls="tiandao_settings_data" aria-selected="false" tabindex="-1"><i class="fa-solid fa-database" aria-hidden="true"></i> 数据</button>
-                        <button type="button" id="tiandao_settings_appearance_tab" class="tiandao-subtab" data-page="appearance" role="tab" aria-controls="tiandao_settings_appearance" aria-selected="false" tabindex="-1"><i class="fa-solid fa-palette" aria-hidden="true"></i> 外观</button>
-                    </div>
-
-                    <!-- 设置分页 1 · 运行 -->
-                    <div id="tiandao_settings_run" class="tiandao-settings-page" role="tabpanel" aria-labelledby="tiandao_settings_run_tab">
-                        <!-- 核心运行与轮次裁剪 -->
-                        <div class="tiandao-card-panel">
-                            <div class="tiandao-panel-title">
-                                <i class="fa-solid fa-sliders"></i> 核心运行与轮次裁剪
-                            </div>
-                            <div class="tiandao-control-group">
-                                <label class="tiandao-toggle-row">
-                                    <span class="tiandao-toggle-label">启用溯微记忆引擎（注入主模型）</span>
-                                    <input id="tiandao_enabled" type="checkbox" class="tiandao-checkbox" />
-                                </label>
-                                <label class="tiandao-toggle-row">
-                                    <span class="tiandao-toggle-label">自动调用独立 API 归档 L0</span>
-                                    <input id="tiandao_auto_summarize" type="checkbox" class="tiandao-checkbox" />
-                                </label>
-                                <div class="tiandao-form-row">
-                                    <label class="tiandao-field-label" for="tiandao_summary_retry">模型输出解析/临时 HTTP 失败自动重试次数</label>
-                                    <input id="tiandao_summary_retry" type="number" class="tiandao-input tiandao-input-sm" min="0" max="5" placeholder="2" />
-                                </div>
-                                <div class="tiandao-form-row">
-                                    <label class="tiandao-field-label" for="tiandao_summarize_timing">总结触发时机</label>
-                                    <select id="tiandao_summarize_timing" class="tiandao-select">
-                                        <option value="on_next_send">发送下一条时 (重Roll零消耗·推荐)</option>
-                                        <option value="after_reply">AI 回复完成后立即总结</option>
-                                    </select>
-                                </div>
-                            </div>
-
-                            <div class="tiandao-panel-divider"></div>
-
-                            <div class="tiandao-control-group">
-                                <label class="tiandao-toggle-row">
-                                    <span class="tiandao-toggle-label"><b>用记忆替换已归档原文</b>（长篇防爆）</span>
-                                    <input id="tiandao_auto_hide" type="checkbox" class="tiandao-checkbox" />
-                                </label>
-                                <div class="tiandao-form-row">
-                                    <label class="tiandao-field-label" for="tiandao_keep_recent">保留最近几轮一问一答</label>
-                                    <div style="display:flex; align-items:center; gap:8px;">
-                                        <input id="tiandao_keep_recent" type="number" class="tiandao-input tiandao-input-sm" min="1" max="25" placeholder="5" />
-                                        <button type="button" id="tiandao_restore_hidden_btn" class="tiandao-btn tiandao-btn-sm" title="关闭早期原文替换，发送全部可见原文">
-                                            <i class="fa-solid fa-eye"></i> 恢复全部
-                                        </button>
-                                    </div>
-                                </div>
-                            </div>
-                        </div>
-
-                        <!-- 记忆金字塔与注入设置（自「高级」页移入） -->
-                        <div class="tiandao-card-panel">
-                            <div class="tiandao-panel-title">
-                                <i class="fa-solid fa-layer-group"></i> 记忆金字塔与提示词注入
-                            </div>
-                            <div class="tiandao-form-row">
-                                <label class="tiandao-field-label" for="tiandao_l0_merge_mode">L0 归档方式</label>
-                                <select id="tiandao_l0_merge_mode" class="tiandao-select">
-                                    <option value="auto">满指定轮数自动合并</option>
-                                    <option value="manual">仅手动合并 L0</option>
-                                </select>
-                            </div>
-                            <div class="tiandao-form-row">
-                                <label class="tiandao-field-label" for="tiandao_state_update_mode">状态更新方式</label>
-                                <select id="tiandao_state_update_mode" class="tiandao-select" aria-describedby="tiandao_state_update_hint">
-                                    <option value="with_summary">随 L0 总结更新（原方式）</option>
-                                    <option value="independent">独立 API 逐轮更新</option>
-                                    <option value="main_response">主模型随正文返回状态</option>
-                                </select>
-                            </div>
-                            <div id="tiandao_state_update_hint" class="tiandao-field-caption">正文模式不额外调用 API；漏写状态不会自动补跑。</div>
-                            <details class="tiandao-inline-help">
-                                <summary>状态更新说明</summary>
-                                <p>独立模式每轮调用总结 API；正文模式由主模型随回复返回，不增加请求，状态区块发送时剔除。漏写只提示，不自动补跑；切换只作用于后续回复，不会重跑历史。</p>
-                            </details>
-                            <div class="tiandao-form-row">
-                                <label class="tiandao-field-label" for="tiandao_l0_chunk">每几轮合成一条 L0</label>
-                                <input id="tiandao_l0_chunk" type="text" inputmode="numeric" pattern="[0-9]*" maxlength="2" class="tiandao-input tiandao-input-sm" placeholder="1" />
-                            </div>
-                            <div class="tiandao-field-caption" style="margin:0 0 8px;">
-                                自动模式满 N 轮归档；手动模式需在剧情页选择轮次合并。
-                            </div>
-                            <div class="tiandao-form-row">
-                                <label class="tiandao-field-label" for="tiandao_merge_chunk">L1+ 向上合并步长</label>
-                                <input id="tiandao_merge_chunk" type="number" class="tiandao-input tiandao-input-sm" min="2" max="15" placeholder="5" />
-                            </div>
-                            <div class="tiandao-field-caption">按轮次由远及近注入，再衔接近期原文；不按 Token 预算裁剪。</div>
-                        </div>
-
-                        <div class="tiandao-card-panel" id="tiandao_history_retrieval_panel">
-                            <div class="tiandao-panel-title">
-                                <i class="fa-solid fa-brain" aria-hidden="true"></i> 历史召回
-                            </div>
-                            <div class="tiandao-input-block">
-                                <label class="tiandao-field-caption" for="tiandao_retrieval_source">召回来源</label>
-                                <select id="tiandao_retrieval_source" class="tiandao-select tiandao-full-width" aria-describedby="tiandao_retrieval_status">
-                                    <option value="off">关闭历史召回</option>
-                                    <option value="summary">微摘要 · 本地词法</option>
-                                    <option value="raw">原文片段 · Embedding</option>
-                                </select>
-                            </div>
-                            <div class="tiandao-form-row">
-                                <label class="tiandao-field-label" for="tiandao_retrieval_topk">每轮最多召回条数</label>
-                                <input id="tiandao_retrieval_topk" type="number" class="tiandao-input tiandao-input-sm" min="1" max="20" placeholder="3" />
-                            </div>
-                            <p id="tiandao_retrieval_status" class="tiandao-field-caption" role="status"></p>
-                            <button type="button" id="tiandao_retrieval_api_btn" class="tiandao-link-btn">配置 Embedding 与索引</button>
-                        </div>
-                        <div class="tiandao-card-panel" id="tiandao_long_term_settings">
-                            <div class="tiandao-panel-title">
-                                <i class="fa-solid fa-book-open" aria-hidden="true"></i> 长期事实
-                            </div>
-                            <label class="tiandao-toggle-row">
-                                <span class="tiandao-toggle-label">启用独立长期事实</span>
-                                <input id="tiandao_long_term_memory" type="checkbox" class="tiandao-checkbox" />
-                            </label>
-                            <p class="tiandao-field-caption">随总结保存，独立于历史召回；旧历史在剧情页提取。</p>
-                            <p id="tiandao_facts_retrieval_status" class="tiandao-field-caption" role="status"></p>
-                        </div>
-                    </div>
-
-                    <!-- 设置分页 2 · API -->
-                    <div id="tiandao_settings_api" class="tiandao-settings-page" role="tabpanel" aria-labelledby="tiandao_settings_api_tab" hidden>
-                        <div class="tiandao-card-panel">
-                            <div class="tiandao-panel-title">
-                                <i class="fa-solid fa-bookmark"></i> 总结 API 配置档案
-                            </div>
-                            <div class="tiandao-api-profile-row">
-                                <select id="tiandao_api_profile_select" class="tiandao-select tiandao-api-profile-select" aria-label="已保存的 API 配置"></select>
-                                <button type="button" id="tiandao_api_profile_delete_btn" class="tiandao-btn tiandao-btn-sm tiandao-btn-danger" disabled>
-                                    删除
-                                </button>
-                            </div>
-                            <div class="tiandao-api-profile-save-row">
-                                <input id="tiandao_api_profile_name" type="text" class="tiandao-input" maxlength="80" placeholder="配置名称，例如 DeepSeek" aria-label="API 配置名称" />
-                                <button type="button" id="tiandao_api_profile_save_btn" class="tiandao-btn tiandao-btn-sm tiandao-btn-primary">
-                                    保存当前
-                                </button>
-                            </div>
-                            <div class="tiandao-field-caption tiandao-api-profile-hint">
-                                仅保存总结接口的地址、Key、模型与生成参数。
-                            </div>
-                        </div>
-
-                        <!-- 独立总结 API 设置 -->
-                        <div class="tiandao-card-panel">
-                            <div class="tiandao-panel-title">
-                                <i class="fa-solid fa-plug-circle-bolt"></i> 独立总结 API 设置 (OpenAI 兼容)
-                            </div>
-
-                            <div class="tiandao-input-block">
-                                <label class="tiandao-field-caption" for="tiandao_api_url">API 地址 (Base URL)</label>
-                                <div class="tiandao-input-wrapper">
-                                    <i class="fa-solid fa-link tiandao-input-icon" aria-hidden="true"></i>
-                                    <input id="tiandao_api_url" type="text" class="tiandao-input with-icon" placeholder="https://api.deepseek.com/v1" aria-describedby="tiandao_api_url_hint" />
-                                </div>
-                                <div id="tiandao_api_url_hint" class="tiandao-field-caption" style="margin:5px 0 0;">建议 HTTPS；HTTP 会明文传输 Key 与剧情内容。</div>
-                            </div>
-
-                            <div class="tiandao-input-block">
-                                <label class="tiandao-field-caption" for="tiandao_api_key">API Key</label>
-                                <div class="tiandao-input-wrapper">
-                                    <i class="fa-solid fa-key tiandao-input-icon" aria-hidden="true"></i>
-                                    <input id="tiandao_api_key" type="password" class="tiandao-input with-icon" placeholder="sk-..." autocomplete="off" spellcheck="false" />
-                                </div>
-                            </div>
-
-                            <div class="tiandao-input-block">
-                                <div style="display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:6px 8px; margin-bottom:4px;">
-                                    <label class="tiandao-field-caption" for="tiandao_model" style="margin:0;">总结模型 (Model)</label>
-                                    <button type="button" id="tiandao_fetch_models_btn" class="tiandao-link-btn" title="输入 API 地址与 Key 后，点击可自动拉取渠道模型列表">
-                                        <i class="fa-solid fa-cloud-arrow-down"></i> 自动拉取模型列表
-                                    </button>
-                                </div>
-                                <div class="tiandao-input-wrapper">
-                                    <i class="fa-solid fa-microchip tiandao-input-icon"></i>
-                                    <input id="tiandao_model" type="text" class="tiandao-input with-icon has-model-toggle" placeholder="" autocomplete="off" />
-                                    <button type="button" id="tiandao_model_toggle_btn" class="tiandao-model-toggle" title="已拉取的模型列表" aria-label="已拉取的模型列表" aria-haspopup="listbox" aria-expanded="false" aria-controls="tiandao_model_menu" disabled>
-                                        <i class="fa-solid fa-chevron-down" aria-hidden="true"></i>
-                                    </button>
-                                </div>
-                            </div>
-
-                            <div class="tiandao-form-row" style="margin-top: 8px;">
-                                <label class="tiandao-field-label" for="tiandao_temp">总结温度 (Temperature)</label>
-                                <input id="tiandao_temp" type="number" step="0.05" min="0" max="1.5" class="tiandao-input tiandao-input-sm" placeholder="0.2" />
-                            </div>
-                            <div class="tiandao-form-row">
-                                <label class="tiandao-field-label" for="tiandao_request_timeout">请求超时 (秒)</label>
-                                <input id="tiandao_request_timeout" type="number" step="10" min="0" max="86400" class="tiandao-input tiandao-input-sm" placeholder="600" aria-describedby="tiandao_request_timeout_hint" />
-                            </div>
-                            <div id="tiandao_request_timeout_hint" class="tiandao-field-caption" style="margin:5px 0 0;">
-                                留空默认 600 秒；0 为不限时。
-                            </div>
-                            <div class="tiandao-form-row">
-                                <label class="tiandao-field-label" for="tiandao_stream_mode">请求模式</label>
-                                <select id="tiandao_stream_mode" class="tiandao-select" aria-describedby="tiandao_stream_mode_hint">
-                                    <option value="non_stream">非流式（兼容优先）</option>
-                                    <option value="stream">流式（长思维链）</option>
-                                </select>
-                            </div>
-                            <div id="tiandao_stream_mode_hint" class="tiandao-field-caption" style="margin:5px 0 0;">
-                                不支持流式时自动回退普通请求。
-                            </div>
-                            <label class="tiandao-toggle-row">
-                                <span class="tiandao-toggle-label">启用 JSON 模式（不支持时自动回退）</span>
-                                <input id="tiandao_use_json_mode" type="checkbox" class="tiandao-checkbox" />
-                            </label>
-
-                            <div class="tiandao-panel-divider"></div>
-                            <p class="tiandao-field-caption">正文过滤 · 总结与原文索引共用</p>
-                            <div class="tiandao-input-block" style="margin-top: 8px;">
-                                <label class="tiandao-field-caption" for="tiandao_target_tags">目标正文标签（白名单优先）</label>
-                                <input id="tiandao_target_tags" type="text" class="tiandao-input" placeholder="" maxlength="500" aria-describedby="tiandao_target_tags_hint" />
-                                <div id="tiandao_target_tags_hint" class="tiandao-field-caption" style="margin:5px 0 0;">
-                                    中英文逗号或空格分隔；按顺序尝试。
-                                </div>
-                            </div>
-
-                            <div class="tiandao-input-block">
-                                <label class="tiandao-field-caption" for="tiandao_strip_tags">备用排除标签（黑名单）</label>
-                                <input id="tiandao_strip_tags" type="text" class="tiandao-input" placeholder="" maxlength="500" aria-describedby="tiandao_strip_tags_hint" />
-                                <div id="tiandao_strip_tags_hint" class="tiandao-field-caption" style="margin:5px 0 0;">
-                                    中英文逗号或空格分隔；匹配标签块会从正文移除。
-                                </div>
-                            </div>
-
-                            <button type="button" id="tiandao_test_api_btn" class="tiandao-btn tiandao-btn-primary tiandao-btn-full" aria-describedby="tiandao_test_api_hint" style="margin-top: 10px;">
-                                <i class="fa-solid fa-bolt" aria-hidden="true"></i> <span>测试总结 API</span>
-                            </button>
-                            <p id="tiandao_test_api_hint" class="tiandao-field-caption">只发一条短测试提示，不含聊天内容；可能产生费用。</p>
-                        </div>
-                        <div class="tiandao-card-panel" id="tiandao_embedding_service">
-                            <div class="tiandao-panel-title">
-                                <i class="fa-solid fa-vector-square" aria-hidden="true"></i> Embedding · 共用向量接口
-                            </div>
-                            <label class="tiandao-toggle-row">
-                                <span class="tiandao-toggle-label">启用 Embedding</span>
-                                <input id="tiandao_use_embedding" type="checkbox" class="tiandao-checkbox" aria-controls="tiandao_embedding_box" />
-                            </label>
-                            <p class="tiandao-field-caption">原文片段与长期事实共用；建索引和生成时查询会调用此接口。</p>
-                            <p id="tiandao_embedding_status" class="tiandao-field-caption" role="status"></p>
-                            <div id="tiandao_embedding_box" class="tiandao-embedding-box" hidden>
-                                <div class="tiandao-input-block">
-                                    <label class="tiandao-field-caption" for="tiandao_emb_url">Embedding URL</label>
-                                    <input id="tiandao_emb_url" type="text" class="tiandao-input" placeholder="https://api.siliconflow.cn/v1" aria-describedby="tiandao_emb_url_hint" />
-                                    <div id="tiandao_emb_url_hint" class="tiandao-field-caption">Base URL 或 /embeddings；建议 HTTPS。</div>
-                                </div>
-                                <div class="tiandao-input-block">
-                                    <label class="tiandao-field-caption" for="tiandao_emb_key">Embedding API Key</label>
-                                    <input id="tiandao_emb_key" type="password" class="tiandao-input" placeholder="sk-..." autocomplete="off" spellcheck="false" />
-                                </div>
-                                <div class="tiandao-input-block">
-                                    <div class="tiandao-model-heading">
-                                        <label class="tiandao-field-caption" for="tiandao_emb_model">Embedding 模型</label>
-                                        <button type="button" id="tiandao_fetch_embedding_models_btn" class="tiandao-link-btn" title="使用此 Embedding 地址与 Key 拉取模型">
-                                            <i class="fa-solid fa-cloud-arrow-down" aria-hidden="true"></i> 拉取模型
-                                        </button>
-                                    </div>
-                                    <div class="tiandao-input-wrapper">
-                                        <i class="fa-solid fa-vector-square tiandao-input-icon" aria-hidden="true"></i>
-                                        <input id="tiandao_emb_model" type="text" class="tiandao-input with-icon has-model-toggle" placeholder="BAAI/bge-m3" autocomplete="off" />
-                                        <button type="button" id="tiandao_emb_model_toggle_btn" class="tiandao-model-toggle" title="已拉取的向量模型列表" aria-label="已拉取的向量模型列表" aria-haspopup="listbox" aria-expanded="false" aria-controls="tiandao_emb_model_menu" disabled>
-                                            <i class="fa-solid fa-chevron-down" aria-hidden="true"></i>
-                                        </button>
-                                    </div>
-                                    <select id="tiandao_emb_model_select" class="tiandao-select tiandao-emb-model-select" aria-label="已拉取的向量模型" hidden disabled>
-                                        <option value="">选择已拉取的向量模型</option>
-                                    </select>
-                                    <label class="tiandao-inline-check" title="按模型名称筛选；无匹配时显示渠道返回的全部模型">
-                                        <input id="tiandao_emb_filter_models" type="checkbox" class="tiandao-checkbox" checked />
-                                        <span>优先显示向量模型</span>
-                                    </label>
-                                </div>
-                                <button type="button" id="tiandao_test_embedding_btn" class="tiandao-btn tiandao-btn-full" aria-describedby="tiandao_test_embedding_hint">
-                                    <span>测试 Embedding</span>
-                                </button>
-                                <p id="tiandao_test_embedding_hint" class="tiandao-field-caption">发送固定测试短句，验证批量格式；不含聊天内容，可能产生费用。</p>
-                                <p id="tiandao_embedding_test_result" class="tiandao-field-caption" role="status"></p>
-                            </div>
-                            <button type="button" id="tiandao_embedding_indexes_btn" class="tiandao-link-btn">管理当前聊天的向量索引</button>
-                        </div>
-                    </div>
-
-                    <!-- 设置分页 3 · 数据（一键扫描 / 清空 / 导入导出） -->
-                    <div id="tiandao_settings_data" class="tiandao-settings-page" role="tabpanel" aria-labelledby="tiandao_settings_data_tab" hidden>
-                        <div class="tiandao-card-panel" id="tiandao_vector_index_panel">
-                            <div class="tiandao-panel-title">
-                                <i class="fa-solid fa-database" aria-hidden="true"></i> 当前聊天 · 向量索引
-                            </div>
-                            <p id="tiandao_vector_index_status" class="tiandao-field-caption" role="status"></p>
-                            <section class="tiandao-index-section" aria-labelledby="tiandao_raw_index_title">
-                                <h4 id="tiandao_raw_index_title">原文片段</h4>
-                                <dl class="tiandao-index-stats">
-                                    <div><dt>当前可用</dt><dd id="tiandao_raw_vectors_usable">—</dd></div>
-                                    <div><dt>待补建</dt><dd id="tiandao_raw_vectors_pending">—</dd></div>
-                                    <div><dt>需重建</dt><dd id="tiandao_raw_vectors_stale">—</dd></div>
-                                </dl>
-                                <p id="tiandao_raw_vectors_stored" class="tiandao-field-caption"></p>
-                                <button type="button" id="tiandao_raw_vectors_fill" class="tiandao-btn tiandao-btn-sm" disabled>补齐原文索引</button>
-                            </section>
-                            <section class="tiandao-index-section" aria-labelledby="tiandao_fact_index_title">
-                                <h4 id="tiandao_fact_index_title">长期事实</h4>
-                                <dl class="tiandao-index-stats">
-                                    <div><dt>当前可用</dt><dd id="tiandao_fact_vectors_usable">—</dd></div>
-                                    <div><dt>待补建</dt><dd id="tiandao_fact_vectors_pending">—</dd></div>
-                                    <div><dt>需重建</dt><dd id="tiandao_fact_vectors_stale">—</dd></div>
-                                </dl>
-                                <p id="tiandao_fact_vectors_stored" class="tiandao-field-caption"></p>
-                                <button type="button" id="tiandao_fact_vectors_fill" class="tiandao-btn tiandao-btn-sm" disabled>补齐事实索引</button>
-                            </section>
-                            <button type="button" id="tiandao_vector_retry_save" class="tiandao-btn tiandao-btn-sm tiandao-index-save" hidden>重试保存索引</button>
-                            <p class="tiandao-field-caption">补齐会重建失效项，不改写摘要或事实。</p>
-                            <details class="tiandao-inline-help">
-                                <summary>索引范围与容量</summary>
-                                <p>原文按过滤后消息建索引，每条使用前 1000 字符；最多保留 500 条向量，超出后均匀采样。采样略过项不重复计算。</p>
-                                <p>可用数按当前服务、模型与正文核对；私密事实不建索引。仅查看状态不调用 API。</p>
-                            </details>
-                        </div>
-                        <!-- 记忆维护与数据操作（自「高级」页移入） -->
-                        <div class="tiandao-card-panel">
-                            <div class="tiandao-panel-title">
-                                <i class="fa-solid fa-wrench"></i> 记忆维护与数据操作
-                            </div>
-                            <div class="tiandao-action-grid">
-                                <button type="button" id="tiandao_backfill_btn" class="tiandao-btn">
-                                    <i class="fa-solid fa-clock-rotate-left"></i> 一键扫描旧历史
-                                </button>
-                                <button type="button" id="tiandao_clear_memory_btn" class="tiandao-btn tiandao-btn-danger">
-                                    <i class="fa-solid fa-trash-can"></i> 清空本存档记忆
-                                </button>
-                            </div>
-                            <div class="tiandao-panel-divider"></div>
-                            <label class="tiandao-toggle-row">
-                                <span class="tiandao-toggle-label">轮次计算与总结包含酒馆原生隐藏楼层</span>
-                                <input id="tiandao_include_native_hidden" type="checkbox" class="tiandao-checkbox" />
-                            </label>
-                            <div class="tiandao-field-caption" style="margin:5px 0 0;">
-                                隐藏楼层属于剧情正文时才开启；切换后请重新扫描或重建。
-                            </div>
-                        </div>
-
-                        <div class="tiandao-card-panel">
-                            <div class="tiandao-panel-title"><i class="fa-solid fa-clock-rotate-left"></i> 自动恢复点</div>
-                            <select id="tiandao_recovery_select" class="tiandao-select tiandao-full-width" aria-label="选择记忆恢复点"></select>
-                            <div class="tiandao-action-grid" style="margin-top:8px;">
-                                <button type="button" id="tiandao_recovery_restore" class="tiandao-btn">恢复所选记忆</button>
-                                <button type="button" id="tiandao_recovery_export" class="tiandao-btn">下载所选备份</button>
-                            </div>
-                            <p class="tiandao-field-caption">导入、清空、重总结前自动保存，保留最近 3 个；原文变化后禁止直接恢复。</p>
-                        </div>
-                        <!-- 导入与导出 -->
-                        <div class="tiandao-card-panel">
-                            <div class="tiandao-panel-title">
-                                <i class="fa-solid fa-file-export"></i> 导入与导出
-                            </div>
-                            <div class="tiandao-action-grid">
-                                <button type="button" id="tiandao_export_json_btn" class="tiandao-btn">
-                                    <i class="fa-solid fa-file-export"></i> 导出记忆数据
-                                </button>
-                                <button type="button" id="tiandao_import_json_btn" class="tiandao-btn" aria-describedby="tiandao_import_json_hint">
-                                    <i class="fa-solid fa-file-import" aria-hidden="true"></i> 导入记忆数据
-                                </button>
-                                <input id="tiandao_import_json_input" type="file" accept=".json" hidden />
-                            </div>
-                            <div id="tiandao_import_json_hint" class="tiandao-field-caption" style="margin-top:7px; margin-bottom:0;">
-                                导入会覆盖本存档记忆，并保留覆盖前的恢复点。
-                            </div>
-                        </div>
-                    </div>
-
-                    <!-- 设置分页 4 · 外观 -->
-                    <div id="tiandao_settings_appearance" class="tiandao-settings-page" role="tabpanel" aria-labelledby="tiandao_settings_appearance_tab" hidden>
-                        <div class="tiandao-card-panel">
-                            <div class="tiandao-panel-title">
-                                <i class="fa-solid fa-palette"></i> 界面外观
-                            </div>
-                            <div class="tiandao-appearance-preview" aria-hidden="true">
-                                <div class="tiandao-appearance-preview-title">溯微 · 剧情时间线</div>
-                                <div class="tiandao-appearance-preview-copy">第 128 轮 · 雨夜，檐下的灯火仍然亮着。</div>
-                            </div>
-                            <div class="tiandao-form-row">
-                                <label class="tiandao-field-label" for="tiandao_widget_theme">看板主题</label>
-                                <select id="tiandao_widget_theme" class="tiandao-select">
-                                    <option value="porcelain">瓷白精修 · 清透纸感</option>
-                                    <option value="journal">书页叙事 · 暖纸墨痕</option>
-                                </select>
-                            </div>
-                            <div class="tiandao-form-row">
-                                <label class="tiandao-field-label" for="tiandao_font_family">界面字体</label>
-                                <select id="tiandao_font_family" class="tiandao-select">
-                                    <option value="inherit">跟随酒馆</option>
-                                    <option value="sans">现代无衬线</option>
-                                    <option value="serif">书卷宋体</option>
-                                </select>
-                            </div>
-                            <div class="tiandao-input-block tiandao-font-scale-block">
-                                <div class="tiandao-range-heading">
-                                    <label class="tiandao-field-caption" for="tiandao_font_scale">字号大小</label>
-                                    <output id="tiandao_font_scale_value" class="tiandao-range-value" for="tiandao_font_scale">100%</output>
-                                </div>
-                                <input id="tiandao_font_scale" type="range" min="85" max="130" step="5" class="tiandao-range" />
-                                <div class="tiandao-range-ticks" aria-hidden="true">
-                                    <span>紧凑</span>
-                                    <span>默认</span>
-                                    <span>宽松</span>
-                                </div>
-                            </div>
-                            <div class="tiandao-panel-divider"></div>
-                            <button type="button" id="tiandao_reset_appearance_btn" class="tiandao-btn tiandao-btn-full">
-                                <i class="fa-solid fa-rotate-left"></i> 恢复默认外观
-                            </button>
-                            <div class="tiandao-field-caption tiandao-appearance-hint">
-                                只影响溯微悬浮窗与记忆弹窗，不改变酒馆本身的显示设置。
-                            </div>
-                        </div>
-                    </div>
-                </div>
-            </div>
-
-        </div>
-    `;
+    widget.innerHTML = buildWidgetMarkup();
     document.body.appendChild(widget);
 
     const pill = document.getElementById("tiandao_widget_pill");
@@ -4246,6 +3714,17 @@ function initFloatingWidget() {
     const debugContent = document.getElementById("tiandao_tab_debug_content");
     if (ledgerBody) {
         ledgerBody.addEventListener("click", (event) => {
+            const relationshipButton = event.target.closest('[data-character-relations]');
+            if (relationshipButton) {
+                document.getElementById('tiandao_tab_story_btn').click();
+                document.getElementById('tiandao_relationships_panel').open = true;
+                renderRelationshipArchive();
+                document.getElementById('tiandao_relationships_search').value = '';
+                document.getElementById('tiandao_relationships_select').value = relationshipButton.dataset.characterRelations;
+                relationshipPage = 0;
+                renderRelationshipArchive();
+                return;
+            }
             const characterToggle = event.target.closest("[data-char-toggle]");
             if (characterToggle) {
                 const card = characterToggle.closest(".tiandao-char-card");
@@ -4308,6 +3787,9 @@ function initFloatingWidget() {
         closeModelMenu();
         if (tab.id === "tiandao_tab_ledger_btn") updateFloatingWidgetUI();
         if (tab.id === "tiandao_tab_story_btn") {
+            renderPlaceArchive();
+            renderRelationshipArchive();
+            renderWorldStory();
             renderStoryTimeline();
             renderStoryRecoveryState();
         }
@@ -4695,6 +4177,8 @@ function renderFloatingWidgetUI({ forceLedger = false } = {}) {
                                     ? pendingLabel
                                     : memoryData.lastProcessedRound > 0 ? `第${memoryData.lastProcessedRound}轮` : "就绪";
         badge.textContent = badgeText;
+        const dockBadge = document.getElementById("tiandao_dock_badge");
+        if (dockBadge) dockBadge.textContent = badgeText;
     }
     if (pill) {
         pill.classList.toggle("tiandao-pill-paused", !settings.enabled);
@@ -4717,22 +4201,35 @@ function renderFloatingWidgetUI({ forceLedger = false } = {}) {
     if (!bodyInner) return;
     const ledgerVisible = !document.getElementById("tiandao_tab_ledger_content")?.hidden && isWidgetExpanded;
     const debugVisible = !document.getElementById("tiandao_tab_debug_content")?.hidden && isWidgetExpanded;
+    const storyVisible = document.getElementById("tiandao_tab_story_content")?.hidden === false && isWidgetExpanded;
+    // Reconcile confirmed archive metadata once and share the resulting view across visible panels.
+    const needsWorldLedger = (forceLedger || ledgerVisible || (debugFreshness && debugVisible))
+        && getSettings().worldMode && getSettings().worldMode !== 'off';
+    const storyArchiveOpen = storyVisible && ['tiandao_places_panel', 'tiandao_relationships_panel', 'tiandao_world_panel']
+        .some(id => document.getElementById(id)?.open);
+    const planningMemory = storyArchiveOpen || needsWorldLedger ? getPlanningMemory(getSTContext(), memoryData) : null;
     if (forceLedger || ledgerVisible || (debugFreshness && debugVisible)) {
         const memoryBusy = recoveryBusy || Boolean(getPendingSummarySave()) || activeSummaryChats.has(getChatKey())
             || pendingHierarchyEdits.has(getChatKey())
             || (isBackfilling && activeBackfillChatKey === getChatKey());
         const ledgerFreshness = getLedgerFreshness(memoryData);
         const ledgerRenderKey = `${getChatKey()}|${getSTContext().name1 || ""}|${memoryBusy ? 1 : 0}|${JSON.stringify(ledgerFreshness)}|${JSON.stringify(memoryData.stateLedger || {})}`;
-        if (forceLedger || ledgerRenderKey !== lastLedgerRenderKey) {
+        const worldRenderKey = JSON.stringify([getSettings().worldMode, getSettings().relationshipMemory,
+            ...(getSettings().worldMode && getSettings().worldMode !== 'off'
+                ? currentWorldThreads(worldStoryRecords(planningMemory?.archivePool || [])) : [])]);
+        if (forceLedger || ledgerRenderKey !== lastLedgerRenderKey || worldRenderKey !== lastWorldRenderKey) {
             bodyInner.innerHTML = buildLedgerHtml(memoryData, ledgerFreshness, { includeFreshness: false });
             if (debugFreshness) debugFreshness.innerHTML = buildLedgerFreshnessHtml(ledgerFreshness, memoryBusy);
             lastLedgerRenderKey = ledgerRenderKey;
+            lastWorldRenderKey = worldRenderKey;
         }
     }
 
     // 时间线较重，只在剧情页可见时重建，避免每轮总结都刷新隐藏页签。
-    const storyVisible = document.getElementById("tiandao_tab_story_content")?.hidden === false && isWidgetExpanded;
     if (storyVisible) {
+        renderPlaceArchive(planningMemory);
+        renderRelationshipArchive(planningMemory);
+        renderWorldStory(planningMemory);
         renderStoryTimeline(memoryData);
         renderStoryRecoveryState(memoryData, pendingBacklog);
     }
@@ -4741,6 +4238,192 @@ function renderFloatingWidgetUI({ forceLedger = false } = {}) {
 /**
  * HTML 转义：账本内容来自模型输出或用户导入，统一转义防止注入
  */
+let placeViewScope = '', placePage = 0;
+function renderPlaceArchive(planningMemory = null) {
+    const panel = document.getElementById('tiandao_places_panel');
+    if (!panel?.open) return;
+    const search = document.getElementById('tiandao_places_search');
+    const select = document.getElementById('tiandao_places_select');
+    const list = document.getElementById('tiandao_places_list');
+    const ctx = getSTContext(), scope = getStateSaveKey(ctx);
+    if (scope !== placeViewScope) {
+        placeViewScope = scope;
+        placePage = 0;
+        search.value = '';
+        select.value = '';
+    }
+    const archivePool = planningMemory?.archivePool || getPlanningMemory(ctx, getChatMemory()).archivePool;
+    const atlas = buildPlaceAtlas(archivePool);
+    const places = atlas.places;
+    const query = search.value.trim().toLowerCase();
+    const matches = places.filter(place => !query || [place.region, ...place.aliases].some(term => term.toLowerCase().includes(query))
+        || place.records.some(({ note }) => note.people.some(person => person.toLowerCase().includes(query))))
+        .sort((a, b) => b.records.at(-1).endMessageId - a.records.at(-1).endMessageId);
+    const place = matches.find(item => item.id === select.value) || matches[0];
+    select.innerHTML = matches.map(item => '<option value="' + escapeHTML(item.id) + '">'
+        + escapeHTML([item.region, item.name].filter(Boolean).join(' / ')) + '</option>').join('');
+    select.hidden = !place;
+    if (place) select.value = place.id;
+    const records = place ? placeHistory(atlas, place) : [];
+    const page = paginateArchive(records, placePage);
+    placePage = page.page;
+    const pages = page.pages;
+    if (place) {
+        const aliases = [...place.aliases].filter(name => name !== place.name);
+        list.innerHTML = (aliases.length ? '<div class="tiandao-field-caption">别名 · ' + escapeHTML(aliases.join('、')) + '</div>' : '')
+            + page.items.map(({ note, roundRange, place: origin }) =>
+                '<div class="tiandao-card-panel"><div class="tiandao-field-caption">第 ' + escapeHTML(roundRange) + ' 轮 · '
+                + PLACE_KINDS[note.kind] + (origin !== place ? ' · ' + escapeHTML(origin.name) : '')
+                + (note.people.length ? ' · ' + escapeHTML(note.people.join('、')) : '') + '</div>'
+                + (note.thread ? '<strong>' + escapeHTML(note.thread) + '</strong>' : '')
+                + '<div class="tiandao-fact-text">' + escapeHTML(note.evidence) + '</div></div>').join('');
+    } else {
+        list.textContent = places.length ? '没有匹配的地点' : getSettings().placeMemory
+            ? '暂无地点记录。下一次归档会提取有原文依据的地点。' : '在「设置 → 运行」开启地点档案后开始记录。';
+    }
+    document.getElementById('tiandao_places_count').textContent = place
+        ? records.length + ' 条 · ' + (placePage + 1) + '/' + pages + ' 页' : '';
+    document.getElementById('tiandao_places_prev').disabled = placePage === 0;
+    document.getElementById('tiandao_places_next').disabled = placePage >= pages - 1;
+}
+
+function bindPlaceArchiveUI() {
+    const reset = () => { placePage = 0; renderPlaceArchive(); };
+    document.getElementById('tiandao_places_panel')?.addEventListener('toggle', renderPlaceArchive);
+    document.getElementById('tiandao_places_search')?.addEventListener('input', reset);
+    document.getElementById('tiandao_places_select')?.addEventListener('change', reset);
+    document.getElementById('tiandao_places_prev')?.addEventListener('click', () => { placePage--; renderPlaceArchive(); });
+    document.getElementById('tiandao_places_next')?.addEventListener('click', () => { placePage++; renderPlaceArchive(); });
+}
+
+let relationshipViewScope = '', relationshipPage = 0;
+function renderRelationshipArchive(planningMemory = null) {
+    if (!document.getElementById('tiandao_relationships_panel')?.open) return;
+    const search = document.getElementById('tiandao_relationships_search');
+    const select = document.getElementById('tiandao_relationships_select');
+    const list = document.getElementById('tiandao_relationships_list');
+    const ctx = getSTContext(), scope = getStateSaveKey(ctx);
+    if (scope !== relationshipViewScope) {
+        relationshipViewScope = scope; relationshipPage = 0; search.value = ''; select.value = '';
+    }
+    const memory = planningMemory || getPlanningMemory(ctx, getChatMemory());
+    const saved = confirmedMemories.get(ctx.chatMetadata || window.chat_metadata) || memory;
+    const index = buildRelationshipIndex(memory.archivePool, saved.stateLedger.characters, { includeGrowth: true });
+    const query = search.value.trim().toLowerCase();
+    const people = [...index.people.values()].filter(person => !query || [...person.names].some(name => name.toLowerCase().includes(query)));
+    const person = people.find(item => item.id === select.value) || people[0];
+    select.innerHTML = people.map(item => '<option value="' + escapeHTML(item.id) + '">' + escapeHTML(item.name) + '</option>').join('');
+    select.hidden = !person;
+    if (person) select.value = person.id;
+    const edges = person?.edges.slice().sort((a, b) => b.latest.endMessageId - a.latest.endMessageId) || [];
+    const page = paginateArchive(edges, relationshipPage);
+    relationshipPage = page.page;
+    const pages = page.pages;
+    list.innerHTML = page.items.map(edge => {
+        const note = edge.latest.note;
+        const audience = note.visibility === 'public' ? '公开' : note.visibility === 'unknown' ? '旧成长记录 · 知情范围未记录'
+            : '限定知情 · ' + (note.knownBy.join('、') || '未明确');
+        return '<div class="tiandao-card-panel"><strong>' + escapeHTML(edge.from.name + ' → ' + edge.to.name) + '</strong>'
+            + '<div>' + escapeHTML((RELATION_KINDS[note.kind] || '关系成长') + ' · ' + note.topic + ' · ' + (note.status === 'ended' ? '已结束' : '有效')) + '</div>'
+            + '<div class="tiandao-field-caption">' + escapeHTML(audience) + '</div>'
+            + '<div class="tiandao-fact-text">' + escapeHTML(note.state || note.evidence) + '</div>'
+            + '<details><summary>变化与原文依据 · ' + edge.history.length + ' 条</summary>'
+            + edge.history.slice().reverse().map(record => '<div class="tiandao-fact-text">第 ' + escapeHTML(record.roundRange || '?')
+                + ' 轮 · ' + escapeHTML(record.note.evidence) + '</div>').join('') + '</details></div>';
+    }).join('');
+    if (!edges.length) list.textContent = query ? '没有匹配的人物关系' : '暂无关系记录。开启人物关系档案后，新归档会记录关系变化。';
+    document.getElementById('tiandao_relationships_count').textContent = edges.length + ' 条 · ' + (relationshipPage + 1) + '/' + pages + ' 页';
+    document.getElementById('tiandao_relationships_prev').disabled = relationshipPage === 0;
+    document.getElementById('tiandao_relationships_next').disabled = relationshipPage >= pages - 1;
+}
+
+let worldViewScope = '', worldPage = 0;
+function renderWorldStory(planningMemory = null) {
+    if (!document.getElementById('tiandao_world_panel')?.open) return;
+    const search = document.getElementById('tiandao_world_search'), filter = document.getElementById('tiandao_world_filter');
+    const list = document.getElementById('tiandao_world_list');
+    const ctx = getSTContext(), scope = getStateSaveKey(ctx);
+    if (scope !== worldViewScope) { worldViewScope = scope; worldPage = 0; search.value = ''; filter.value = 'current'; }
+    document.getElementById('tiandao_world_mode').value = resolveWorldMode(getSettings());
+    const archivePool = planningMemory?.archivePool || getPlanningMemory(ctx, getChatMemory()).archivePool;
+    const all = worldStoryRecords(archivePool);
+    const current = new Set(currentWorldThreads(all).map(record => record.note.id));
+    const query = search.value.trim().toLowerCase();
+    const records = all.filter(({ note }) => (filter.value === 'all' || (filter.value === 'pending'
+        ? note.decision === 'pending' : current.has(note.id) || note.decision === 'pending'))
+        && (!query || [note.actor, note.thread, note.activity, note.location].join(' ').toLowerCase().includes(query))).reverse();
+    const page = paginateArchive(records, worldPage);
+    worldPage = page.page;
+    const pages = page.pages;
+    const busy = memoryOperationBusy() || isHostGenerating();
+    list.innerHTML = page.items.map(({ note, roundRange }) => {
+        const status = { accepted: '已采用', pending: '待审阅', rejected: '已否决' }[note.decision];
+        return '<div class="tiandao-card-panel" data-world-id="' + escapeHTML(note.id) + '">'
+            + '<strong>' + escapeHTML(note.actor + ' · ' + note.thread) + '</strong>'
+            + '<div class="tiandao-field-caption">' + escapeHTML([status, note.kind === 'observed' ? '正文记录' : '幕后推演',
+                note.stage === 'resolved' ? '已完成' : '进行中', note.impact === 'major' ? '重大变化' : '日常事务', note.time, note.location].filter(Boolean).join(' · ')) + '</div>'
+            + '<div class="tiandao-fact-text">' + escapeHTML(note.activity) + '</div>'
+            + '<div class="tiandao-field-caption">' + escapeHTML(note.visibility === 'hidden' ? '幕后留档' : '可感知进展 · ' + note.observable) + '</div>'
+            + '<details><summary>触发依据 · 第 ' + escapeHTML(roundRange) + ' 轮</summary>' + escapeHTML(note.evidence) + '</details>'
+            + (note.kind === 'proposed' ? ['accepted', 'rejected'].filter(action => action !== note.decision).map(action =>
+                '<button type="button" class="tiandao-btn tiandao-btn-sm" data-world-action="' + action + '" ' + (busy ? 'disabled' : '') + '>'
+                + (action === 'accepted' ? '采用' : '否决') + '</button>').join('') : '') + '</div>';
+    }).join('');
+    if (!records.length) list.textContent = '暂无匹配进展。选择推进方式后，新的归档会追踪支线，并按故事中的时间与事件生成离场进展。';
+    document.getElementById('tiandao_world_count').textContent = records.length + ' 条 · ' + (worldPage + 1) + '/' + pages + ' 页';
+    document.getElementById('tiandao_world_prev').disabled = worldPage === 0;
+    document.getElementById('tiandao_world_next').disabled = worldPage >= pages - 1;
+}
+
+async function changeWorldDecision(id, decision) {
+    if (!['accepted', 'rejected'].includes(decision) || memoryOperationBusy() || isHostGenerating()) return false;
+    const ctx = getSTContext(), memory = getChatMemory();
+    const record = worldStoryRecords(getPlanningMemory(ctx, memory).archivePool).find(item => item.note.id === id);
+    if (!record || record.note.kind !== 'proposed' || record.note.decision === decision) return false;
+    const checkpoint = checkpointBeforeChange('调整剧情进展', memory);
+    if (!checkpoint) return false;
+    const isActive = captureChatSaveIdentity(ctx, ctx.chatMetadata || window.chat_metadata);
+    const before = clonePlainData(memory), draft = clonePlainData(memory);
+    const latest = draft.archivePool.filter(entry => entry.level === 0).sort((a, b) => a.endMessageId - b.endMessageId).at(-1);
+    const atMessageId = ctx.chat.length - 1;
+    const decisions = [...(latest.worldDecisions || []).filter(item => item.id !== id || item.atMessageId !== atMessageId), { id, decision, atMessageId }];
+    for (const entry of [...draft.archivePool, ...(draft.levels[0] || [])]) if (entry.id === latest.id) entry.worldDecisions = decisions;
+    try {
+        await saveCheckpointedEdit(checkpoint, () => overwriteMemoryData(memory, draft), () => overwriteMemoryData(memory, before));
+    } catch (error) {
+        checkpoint.rollback();
+        if (isActive()) updateStatusBar('剧情进展保存失败 ' + memoryOperationError(error), true);
+        return false;
+    }
+    if (isActive()) renderWorldStory();
+    await reportSavedMemoryChange(isActive, checkpoint, decision === 'accepted' ? '剧情进展已采用' : '剧情进展已否决');
+    return true;
+}
+
+function bindWorldArchiveUI() {
+    const relationshipReset = () => { relationshipPage = 0; renderRelationshipArchive(); };
+    document.getElementById('tiandao_relationships_panel')?.addEventListener('toggle', renderRelationshipArchive);
+    document.getElementById('tiandao_relationships_search')?.addEventListener('input', relationshipReset);
+    document.getElementById('tiandao_relationships_select')?.addEventListener('change', relationshipReset);
+    document.getElementById('tiandao_relationships_prev')?.addEventListener('click', () => { relationshipPage--; renderRelationshipArchive(); });
+    document.getElementById('tiandao_relationships_next')?.addEventListener('click', () => { relationshipPage++; renderRelationshipArchive(); });
+    const worldReset = () => { worldPage = 0; renderWorldStory(); };
+    document.getElementById('tiandao_world_panel')?.addEventListener('toggle', renderWorldStory);
+    document.getElementById('tiandao_world_search')?.addEventListener('input', worldReset);
+    document.getElementById('tiandao_world_filter')?.addEventListener('change', worldReset);
+    document.getElementById('tiandao_world_prev')?.addEventListener('click', () => { worldPage--; renderWorldStory(); });
+    document.getElementById('tiandao_world_next')?.addEventListener('click', () => { worldPage++; renderWorldStory(); });
+    document.getElementById('tiandao_world_list')?.addEventListener('click', async event => {
+        const button = event.target.closest?.('[data-world-action]'), card = button?.closest('[data-world-id]');
+        if (card && !button.disabled) await changeWorldDecision(card.dataset.worldId, button.dataset.worldAction);
+    });
+    document.getElementById('tiandao_world_open')?.addEventListener('click', () => {
+        document.getElementById('tiandao_tab_story_btn').click();
+        document.getElementById('tiandao_world_panel').open = true;
+        renderWorldStory();
+    });
+}
+
 let factPage = 0;
 let factEditingRevision = null;
 let factViewScope = '';
@@ -4749,15 +4432,35 @@ function renderLongTermFacts() {
     const list = document.getElementById('tiandao_facts_list');
     if (!list) return;
     const ctx = getSTContext(), scope = getStateSaveKey(ctx);
-    if (scope !== factViewScope) { factViewScope = scope; factPage = 0; factEditingRevision = null; }
+    if (scope !== factViewScope) { factViewScope = scope; factPage = 0; factCandidatePage = 0; factEditingRevision = null; }
     if (factEditingRevision) {
         const editing = getActiveFacts(getPlanningMemory(ctx, getChatMemory())).some(fact => fact.revisionId === factEditingRevision);
         if (editing) return;
         factEditingRevision = null;
     }
     const query = String(document.getElementById('tiandao_facts_search')?.value || '').trim().toLocaleLowerCase();
-    const facts = getActiveFacts(getPlanningMemory(ctx, getChatMemory())).filter(fact =>
+    const planningMemory = getPlanningMemory(ctx, getChatMemory());
+    const facts = getActiveFacts(planningMemory).filter(fact =>
         !query || [fact.text, ...fact.subjects, fact.storyTime].join(' ').toLocaleLowerCase().includes(query));
+    const candidates = (planningMemory.longTermFacts?.candidates || []).filter(candidate =>
+        !query || [candidate.text, candidate.evidence, candidate.reason, ...candidate.subjects].join(' ').toLocaleLowerCase().includes(query));
+    const candidatePages = Math.max(1, Math.ceil(candidates.length / FACT_PAGE_SIZE));
+    factCandidatePage = Math.max(0, Math.min(factCandidatePage, candidatePages - 1));
+    const candidateList = document.getElementById('tiandao_fact_candidates_list');
+    if (candidateList) candidateList.innerHTML = candidates.slice(factCandidatePage * FACT_PAGE_SIZE, (factCandidatePage + 1) * FACT_PAGE_SIZE).map(candidate => `
+        <div class="tiandao-card-panel" data-fact-candidate-id="${escapeHTML(candidate.id)}">
+            <div class="tiandao-field-caption">待你确认 · 第 ${escapeHTML(candidate.source.roundRange)} 轮 · ${candidate.visibility === 'private' ? '私密' : '公开'}</div>
+            <div class="tiandao-fact-text">${escapeHTML(candidate.text)}</div>
+            ${candidate.reason ? `<div class="tiandao-field-caption">待确认原因：${escapeHTML(candidate.reason)}</div>` : ''}
+            <div class="tiandao-field-caption">原文依据：${escapeHTML(candidate.evidence)}</div>
+            <button type="button" class="tiandao-btn tiandao-btn-sm" data-fact-candidate-action="accept" ${busy ? 'disabled' : ''}>确认保存</button>
+            <button type="button" class="tiandao-btn tiandao-btn-sm" data-fact-candidate-action="reject" ${busy ? 'disabled' : ''}>忽略</button>
+        </div>`).join('') || '<p class="tiandao-field-caption">暂无待确认事实；候选不会自动进入剧情记忆。</p>';
+    const candidateCount = document.getElementById('tiandao_fact_candidates_count');
+    if (candidateCount) candidateCount.textContent = `${candidates.length} 条待确认 · ${factCandidatePage + 1}/${candidatePages} 页`;
+    const candidatePrev = document.getElementById('tiandao_fact_candidates_prev'), candidateNext = document.getElementById('tiandao_fact_candidates_next');
+    if (candidatePrev) candidatePrev.disabled = factCandidatePage === 0;
+    if (candidateNext) candidateNext.disabled = factCandidatePage >= candidatePages - 1;
     const pages = Math.max(1, Math.ceil(facts.length / FACT_PAGE_SIZE));
     factPage = Math.max(0, Math.min(factPage, pages - 1));
     const busy = memoryOperationBusy();
@@ -4776,6 +4479,28 @@ function renderLongTermFacts() {
     if (next) next.disabled = factPage >= pages - 1;
     const extract = document.getElementById('tiandao_facts_extract');
     if (extract) extract.disabled = busy || !getSettings().longTermMemory;
+}
+
+async function changeFactCandidate(id, accept) {
+    if (memoryOperationBusy()) return false;
+    const ctx = getSTContext(), memory = getChatMemory();
+    if (!(memory.longTermFacts?.candidates || []).some(candidate => candidate.id === id)) { renderLongTermFacts(); return false; }
+    const checkpoint = checkpointBeforeChange(accept ? '确认长期事实' : '忽略待确认事实', memory);
+    if (!checkpoint) return false;
+    const isActive = captureChatSaveIdentity(ctx, ctx.chatMetadata || window.chat_metadata);
+    const before = clonePlainData(memory), draft = clonePlainData(memory);
+    try {
+        if (accept) acceptFactCandidate(draft, id); else removeFactCandidate(draft, id);
+        if (accept) pruneFactVectors(draft);
+        await saveCheckpointedEdit(checkpoint, () => overwriteMemoryData(memory, draft), () => overwriteMemoryData(memory, before));
+    } catch (error) {
+        checkpoint.rollback();
+        if (isActive()) updateStatusBar('待确认事实保存失败：' + memoryOperationError(error), true);
+        return false;
+    }
+    if (isActive()) renderLongTermFacts();
+    await reportSavedMemoryChange(isActive, checkpoint, accept ? '已确认并保存长期事实' : '已忽略候选事实');
+    return true;
 }
 
 async function changeLongTermFact(id, revisionId, patch = null) {
@@ -4807,6 +4532,13 @@ function bindLongTermFactsUI() {
     document.getElementById('tiandao_facts_prev')?.addEventListener('click', () => { factPage--; renderLongTermFacts(); });
     document.getElementById('tiandao_facts_next')?.addEventListener('click', () => { factPage++; renderLongTermFacts(); });
     document.getElementById('tiandao_facts_extract')?.addEventListener('click', () => extractHistoryFacts());
+    document.getElementById('tiandao_fact_candidates_prev')?.addEventListener('click', () => { factCandidatePage--; renderLongTermFacts(); });
+    document.getElementById('tiandao_fact_candidates_next')?.addEventListener('click', () => { factCandidatePage++; renderLongTermFacts(); });
+    document.getElementById('tiandao_fact_candidates_list')?.addEventListener('click', async event => {
+        const button = event.target.closest?.('[data-fact-candidate-action]'), card = button?.closest('[data-fact-candidate-id]');
+        if (!card || button.disabled) return;
+        await changeFactCandidate(card.dataset.factCandidateId, button.dataset.factCandidateAction === 'accept');
+    });
     document.getElementById('tiandao_facts_list')?.addEventListener('click', async event => {
         const button = event.target.closest?.('[data-fact-action]'), card = button?.closest('[data-fact-id]');
         if (!card || button.disabled) return;
@@ -4976,6 +4708,8 @@ function buildLedgerHtml(memoryData, freshness = getLedgerFreshness(memoryData),
     const chars = ledger.characters || {};
     const charCards = [];
     const ctx = getSTContext();
+    const worldThreads = getSettings().worldMode && getSettings().worldMode !== 'off'
+        ? currentWorldThreads(worldStoryRecords(getPlanningMemory(ctx, memoryData).archivePool)) : [];
     const chatKey = getChatKey();
     const memoryBusy = activeSummaryChats.has(chatKey)
         || pendingHierarchyEdits.has(chatKey)
@@ -5098,6 +4832,11 @@ function buildLedgerHtml(memoryData, freshness = getLedgerFreshness(memoryData),
                 </details>
             </div>`).join("")}</details>` : "";
         const away = info.present === false;
+        const worldProgress = worldThreads.filter(record => record.note.actor === name);
+        const worldProgressHtml = worldProgress.map(({ note }) => '<div class="tiandao-char-prop"><b>'
+            + (note.kind === 'observed' ? '剧情进展' : '已采用幕后进展') + '</b> · '
+            + escapeHTML([note.time, note.location, note.activity].filter(Boolean).join(' · ')) + '</div>').join('');
+        const actionLabel = away ? '最后记录的行动' : '当前行动';
         const initial = escapeHTML(Array.from(String(displayName || "?"))[0] || "?");
         const characterExpanded = expandedCharacterCards.has(`${chatKey}::${name}`);
         const bodyId = `tiandao-char-body-${charCards.length}`;
@@ -5124,12 +4863,14 @@ function buildLedgerHtml(memoryData, freshness = getLedgerFreshness(memoryData),
                 <div id="${bodyId}" class="tiandao-char-body" ${characterExpanded ? "" : "hidden"}>
                     ${aliasHtml}
                     <div class="tiandao-char-prop"><b>身体状态</b>: ${escapeHTML(appearance.bodyStatus || "未记录")}</div>
-                    <div class="tiandao-char-prop"><b>当前行动</b>: ${escapeHTML(appearance.statusAndAction || "无持续行动")}</div>
+                    <div class="tiandao-char-prop"><b>${actionLabel}</b>: ${escapeHTML(appearance.statusAndAction || "无持续行动")}</div>
                     <div class="tiandao-char-prop"><b>衣物追踪</b></div>
                     <div class="tiandao-char-prop"><b>当前穿着</b>: ${escapeHTML(appearance.wear || "未记录")}</div>
                     ${removedHtml}
                     ${viewHtml}
                     ${growthHtml}
+                    ${worldProgressHtml}
+                    ${getSettings().relationshipMemory ? '<button type="button" class="tiandao-btn tiandao-btn-sm" data-character-relations="' + escapeHTML(name) + '">查看人物关系</button>' : ''}
                     ${itemTrackingHtml}
                 </div>
             </div>
@@ -6271,6 +6012,8 @@ function bindSettingsUI() {
     document.getElementById("tiandao_pending_save_retry")?.addEventListener("click", () => retryPendingSummarySave());
     const settings = getSettings();
     bindLongTermFactsUI();
+    bindPlaceArchiveUI();
+    bindWorldArchiveUI();
 
     const bindCheck = (id, key, onChange) => {
         const el = document.getElementById(id);
@@ -6420,6 +6163,25 @@ function bindSettingsUI() {
     refreshApiProfileSelect();
 
     bindInput("tiandao_merge_chunk", "mergeChunkSize", true);
+    bindCheck('tiandao_place_memory', 'placeMemory', enabled => {
+        invalidateActiveSummaryWork('地点档案开关已变更');
+        refreshPromptInjection('', { allowNetwork: false }).catch(() => {});
+        updateFloatingWidgetUI();
+        updateStatusBar(enabled ? '地点档案已开启，从下一次归档开始记录' : '地点档案已暂停，仍可在剧情页查看已有记录');
+    });
+    bindCheck('tiandao_relationship_memory', 'relationshipMemory', () => {
+        invalidateActiveSummaryWork('人物关系开关已变更');
+        refreshPromptInjection('', { allowNetwork: false }).catch(() => {});
+        renderRelationshipArchive();
+    });
+    bindInput('tiandao_world_mode', 'worldMode', false, () => {
+        settings.worldMode = resolveWorldMode(settings);
+        invalidateActiveSummaryWork('剧情推进方式已变更');
+        refreshPromptInjection('', { allowNetwork: false }).catch(() => {});
+        renderWorldStory();
+        updateFloatingWidgetUI({ forceLedger: true });
+        updateStatusBar('剧情推进方式已切换为' + WORLD_MODES[settings.worldMode] + '，将在新归档时生效');
+    });
     bindCheck("tiandao_long_term_memory", "longTermMemory", () => {
         invalidateActiveSummaryWork('长期事实开关已变更');
         refreshPromptInjection('', { allowNetwork: false }).catch(() => {});
@@ -6780,6 +6542,6 @@ function registerMemoryEvents(ctx = getSTContext()) {
 
         registerMemoryEvents(ctx);
         updateFloatingWidgetUI();
-        console.log("[溯微] v1.21.0 (长期事实记忆·一键层级梳理) 加载完毕！");
+        console.log("[溯微] v1.23.0（世界剧情与人物关系）加载完毕！");
     } catch (err) { console.error("[溯微] 初始化异常:", err); }
 })();

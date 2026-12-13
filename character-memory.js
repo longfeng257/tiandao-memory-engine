@@ -10,6 +10,7 @@ const own = (obj, key) => Object.prototype.hasOwnProperty.call(obj, key);
 const growthIdentity = entry => JSON.stringify([entry.dimension, entry.target, entry.key]);
 
 export const CHARACTER_MEMORY_RULES = [
+    '场景出入：present 只表示是否在当前镜头；正文明确重新出现、抵达当前场景或与在场者互动时返回 present=true，明确离开或切换到另一地点时返回 false。人物在场外的工作、旅行、调查等行动仍可更新，不能因更新场外信息自动改为在场。离场前的瞬时动作只代表当时记录，正文写明时间跳跃后据新证据更新，明确结束时清空 statusAndAction。',
     '人物收录：为玩家实际扮演的个体、主要角色，以及有持续关系、关键承诺或主线作用的配角建立长期档案。有名字不自动等于重要；但场外人物若有明确亲属/固定关系，并带有后续可能引用的稳定事实（如居住地、身份、约定），即使本段只被提到一次，也作为 supporting 保存，不要求本人出场。',
     '新人物填写 importance（core 主角/核心人物、supporting 重要配角、incidental 背景人物）和 importanceReason（已发生的具体剧情依据），named 表示是否有明确姓名。普通路人、群众、一次性店员/侍女/守卫、只有职业或外貌称呼的无名 NPC 不建档，其必要行为只写剧情摘要。',
     '无名但承担持续主线作用的独立人物可以例外收录，必须有稳定称呼、core 或 supporting 及具体 importanceReason；不要仅因发言、有衣着、递过普通物品或短暂出场就判为重要。确认为旧档中的背景人物可仅返回 importance=incidental，移出人物账本；不要因暂时离场降低重要性。',
