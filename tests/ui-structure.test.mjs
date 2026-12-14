@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
+import { buildWidgetMarkup } from "../widget-template.js";
 
 const root = dirname(dirname(fileURLToPath(import.meta.url)));
 const indexSource = readFileSync(join(root, "index.js"), "utf8") + readFileSync(join(root, "widget-template.js"), "utf8");
@@ -29,11 +30,11 @@ test("dashboard is focused on story state while diagnostics have their own tab",
     assert.match(indexSource, /id="tiandao_injection_preview"/);
 });
 
-test("main navigation has four compact, accessible tabs in one row", () => {
-    for (const id of ["tiandao_tab_ledger_btn", "tiandao_tab_story_btn", "tiandao_tab_debug_btn", "tiandao_tab_settings_btn"]) {
+test("main navigation has six compact, accessible tabs in one row", () => {
+    for (const id of ["tiandao_tab_ledger_btn", "tiandao_tab_characters_btn", "tiandao_tab_archive_btn", "tiandao_tab_story_btn", "tiandao_tab_debug_btn", "tiandao_tab_settings_btn"]) {
         assert.match(indexSource, new RegExp(`id="${id}"[^>]*aria-label="[^"]+"`));
     }
-    assert.match(styleSource, /grid-template-columns:\s*repeat\(4,\s*minmax\(0,\s*1fr\)\)/);
+    assert.match(styleSource, /grid-template-columns:\s*repeat\(6,\s*minmax\(0,\s*1fr\)\)/);
 });
 
 test("story browsing controls are grouped separately from batch operations", () => {
@@ -46,6 +47,40 @@ test("story browsing controls are grouped separately from batch operations", () 
     assert.match(story, /<details class="tiandao-story-operations">[\s\S]*?id="tiandao_story_range_from"[\s\S]*?id="tiandao_story_range_mode"[\s\S]*?id="tiandao_story_range_btn"[\s\S]*?id="tiandao_story_rebuild_all_btn"/);
     assert.match(styleSource, /\.tiandao-story-filter-controls\s*\{/);
     assert.match(styleSource, /\.tiandao-story-operations\s*\{/);
+});
+
+test("settings point to the active archive tabs", () => {
+    const markup = buildWidgetMarkup();
+    for (const name of ['地点', '关系', '事实']) assert.ok(markup.includes(`档案 → ${name}`));
+    assert.doesNotMatch(markup, /旧历史在剧情页提取|剧情页可从关系双方反查|原文依据可在剧情页查看/);
+});
+
+test("story cleanup opens separately with local scopes and an explicit API review", () => {
+    const markup = buildWidgetMarkup();
+    const story = markup.slice(markup.indexOf('id="tiandao_tab_story_content"'), markup.indexOf('id="tiandao_story_page_timeline"'));
+    const operations = story.match(/<details class="tiandao-story-operations">[\s\S]*?<\/details>/)?.[0];
+    assert.match(operations, /轮次整理[\s\S]*?<button type="button" id="tiandao_cleanup_open"[^>]*aria-controls="tiandao_cleanup_panel"[^>]*>重新梳理 · 保留剧情<\/button>/);
+    const panel = operations.match(/<section id="tiandao_cleanup_panel"[^>]* hidden>([\s\S]*?)<\/section>/)?.[1];
+    assert.ok(panel, "cleanup preview starts hidden inside round operations");
+    const scopes = [...panel.matchAll(/<input type="checkbox" data-cleanup-scope="([a-z]+)"([^>]*)>/g)];
+    assert.deepEqual(scopes.map(match => match[1]).sort(), ["characters", "growth", "items", "places", "relations", "todos", "world"]);
+    assert.deepEqual(scopes.filter(match => /\bchecked\b/.test(match[2])).map(match => match[1]).sort(), ["items", "relations"]);
+    assert.match(panel, /本地扫描，不调用 API/);
+    assert.match(panel, /手动启动核对[^<]*所选记录[^<]*已归档原文[^<]*总结 API/);
+    assert.match(panel, /长期事实[^<]*档案 → 事实/);
+    assert.match(panel, /<p id="tiandao_cleanup_summary"[^>]*role="status"[^>]*><\/p>/);
+    assert.match(panel, /<div id="tiandao_cleanup_results"><\/div>/);
+    const buttons = [...panel.matchAll(/<button type="button" id="tiandao_cleanup_(\w+)"[^>]*>([^<]+)<\/button>/g)];
+    assert.deepEqual(buttons.map(match => match.slice(1)), [["review", "按原文核对"], ["apply", "应用所选"], ["close", "放弃预览"]]);
+    assert.equal(panel.match(/<button\b/g).length, 3, "local scanning needs no button");
+});
+
+test("cleanup previews give long edits a flexible grid column and theme-aware feedback", () => {
+    assert.match(styleSource, /\.tiandao-cleanup-row\s*\{[^}]*display:\s*grid;[^}]*grid-template-columns:\s*auto minmax\(0, 1fr\)/);
+    for (const selector of [".tiandao-cleanup-row del", ".tiandao-cleanup-row ins", ".tiandao-cleanup-row small", ".tiandao-cleanup-notice", ".tiandao-cleanup-warnings"]) {
+        const rule = styleSource.split(selector)[1]?.split("}")[0];
+        assert.match(rule, /var\(--sw-/, selector);
+    }
 });
 
 test("widget no longer renders hardcoded model shortcut chips", () => {
@@ -174,16 +209,52 @@ test("parse failure logs no raw story excerpt", () => {
     assert.match(sanitizerSource, /JSON parse failed/);
 });
 
-test("widget exposes starlight, sakura, matcha and porcelain themes with porcelain as default", () => {
-    assert.match(engineSource, /widgetTheme: "porcelain"/);
-    assert.match(indexSource, /value="starlight">碎梦星河/);
-    assert.match(indexSource, /value="sakura">樱雾晴空/);
-    assert.match(indexSource, /value="matcha">雾抹茶笺/);
-    assert.match(indexSource, /value="porcelain">宣纸朱砂/);
-    assert.match(styleSource, /:root\[data-sw-theme="starlight"\]/);
-    assert.match(styleSource, /:root\[data-sw-theme="sakura"\]/);
-    assert.match(styleSource, /:root\[data-sw-theme="matcha"\]/);
-    assert.match(styleSource, /:root\[data-sw-theme="porcelain"\]/);
+test("eight theme samples share the widget palettes and icons, with rose selected by default", () => {
+    const ids = ["rose", "moonveil", "emerald", "threadbook", "starglass", "washipaper", "pudding", "grimoire"];
+    assert.match(engineSource, /widgetTheme:\s*"rose"/);
+    const gallery = indexSource.match(/id="tiandao_theme_gallery"[^>]*>([\s\S]*?)<\/div>/)[1];
+    const cards = [...gallery.matchAll(/data-theme-pick="(\w+)" aria-pressed="(true|false)"[^>]*>([\s\S]*?)<\/button>/g)];
+    assert.deepEqual(cards.map(match => match[1]), ids);
+    for (const [, id, pressed, body] of cards) {
+        assert.equal(pressed, String(id === "rose"));
+        assert.match(body, /tiandao-theme-sample-orb/);
+        assert.match(body, /tiandao-theme-pick-craft">[^<]+ · [^<]+ · [^<]+</);
+        const name = body.match(/<strong>([^<]+)<\/strong>/)[1];
+        assert.ok(indexSource.includes(`<option value="${id}">${name}</option>`));
+        const palette = styleSource.split(`.tiandao-theme-pick-card[data-theme-pick="${id}"] {`)[1]?.split("}")[0];
+        assert.ok(palette?.includes("--sw-bg-pattern:") && palette.includes("--sw-cap-orb-bg:"), id);
+        assert.ok(styleSource.includes(`:root[data-sw-theme="${id}"] .tiandao-sec-mark`), id);
+    }
+    assert.match(styleSource, /\.tiandao-theme-gallery\s*\{[^}]*repeat\(4,/);
+    assert.match(styleSource, /\.tiandao-theme-gallery\s*\{[^}]*repeat\(2,/);
+});
+
+test("appearance resolves old settings separately from gallery picks and falls back to rose", () => {
+    const source = indexSource.slice(indexSource.indexOf("const WIDGET_THEME_ICONS"), indexSource.indexOf("function buildLatestUserQuery"));
+    const settings = {};
+    const orb = {};
+    const document = {
+        documentElement: { dataset: {}, style: { setProperty() {} } },
+        getElementById: id => id === "tiandao_pill_orb" ? orb : null,
+    };
+    const apply = new Function("document", "getSettings", "numOr", `${source}\nreturn applyWidgetAppearance;`)(document, () => settings, () => 100);
+    const icons = new Set();
+    for (const id of ["rose", "moonveil", "emerald", "threadbook", "starglass", "washipaper", "pudding", "grimoire", "celadon"]) {
+        settings.widgetTheme = id;
+        apply();
+        assert.equal(document.documentElement.dataset.swTheme, id);
+        assert.match(orb.innerHTML, /^<svg /);
+        icons.add(orb.innerHTML);
+    }
+    assert.equal(icons.size, 9);
+    for (const [raw, expected] of [["porcelain", "celadon"], ["journal", "threadbook"], ["matcha", "washipaper"], ["unknown", "rose"], [undefined, "rose"]]) {
+        settings.widgetTheme = raw;
+        apply();
+        assert.equal(document.documentElement.dataset.swTheme, expected);
+        assert.equal(settings.widgetTheme, raw);
+    }
+    assert.match(indexSource, /value="celadon">宋瓷冰裂/);
+    assert.match(styleSource, /:root\[data-sw-theme="celadon"\]/);
 });
 
 test("expanded widget hides the pill and uses the card as its drag surface", () => {
@@ -209,7 +280,7 @@ test("mobile expanded widget is centered in the viewport and cannot be dragged o
     assert.match(indexSource, /const maxTop = Math\.max\(minTop, window\.innerHeight - height - minTop\)/);
     assert.match(indexSource, /window\.visualViewport\?\.addEventListener\("resize", repositionFloatingWidget\)/);
     assert.match(styleSource, /#tiandao_floating_widget\.tiandao-widget-expanded\s*\{[\s\S]*?inset:\s*auto !important;[\s\S]*?top:\s*0 !important;[\s\S]*?left:\s*0 !important;[\s\S]*?width:\s*100vw !important;[\s\S]*?height:\s*100dvh !important;[\s\S]*?display:\s*flex !important;[\s\S]*?align-items:\s*center !important;[\s\S]*?justify-content:\s*center !important;/);
-    assert.match(styleSource, /#tiandao_floating_widget\.tiandao-widget-expanded \.tiandao-widget-card\s*\{[\s\S]*?position:\s*relative !important;[\s\S]*?inset:\s*auto !important;[\s\S]*?height:\s*min\(610px, calc\(100dvh - 24px\)\) !important;/);
+    assert.match(styleSource, /#tiandao_floating_widget\.tiandao-widget-expanded \.tiandao-widget-card\s*\{[\s\S]*?position:\s*relative !important;[\s\S]*?inset:\s*auto !important;[\s\S]*?height:\s*min\(840px, calc\(100dvh - 16px\)\) !important;/);
 });
 
 test("appearance settings are isolated on their own page and persist neutral defaults", () => {
@@ -349,9 +420,9 @@ test("todo ledger uses checkboxes that save completion immediately", () => {
 });
 
 test("widget card uses a fixed height instead of content-driven height", () => {
-    assert.match(styleSource, /\.tiandao-widget-card[\s\S]{0,180}height:\s*min\(610px/);
+    assert.match(styleSource, /\.tiandao-widget-card[\s\S]{0,240}height:\s*min\(750px/);
     assert.match(indexSource, /card\.style\.height = fixedHeight \+ "px"/);
-    assert.match(indexSource, /const fixedHeight = Math\.max\(200, Math\.min\(610, viewportCap/);
+    assert.ok(indexSource.includes('const fixedHeight = Math.min(750, vh - 20)'));
 });
 
 test("API settings expose saved profiles and keep profile keys out of local backup", () => {
@@ -417,7 +488,9 @@ test("chat changes reset story editing and abort stale summaries", () => {
 });
 
 test("todo edits use the shared memory lock while the current chat is being summarized", () => {
-    assert.match(indexSource, /const memoryBusy = activeSummaryChats\.has\(chatKey\)/);
+    const ledgerStart = indexSource.indexOf('function buildLedgerHtml(');
+    const ledgerEnd = indexSource.indexOf('async function updateTodoCompletion(', ledgerStart);
+    assert.match(indexSource.slice(ledgerStart, ledgerEnd), /const memoryBusy = memoryOperationBusy\(\)/);
     assert.match(indexSource, /\$\{memoryBusy \? "disabled" : ""\}/);
     const start = indexSource.indexOf("async function updateTodoCompletion(");
     const end = indexSource.indexOf("const memoryData = getChatMemory();", start);

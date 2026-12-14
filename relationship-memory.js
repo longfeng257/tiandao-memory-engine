@@ -5,11 +5,12 @@ export const RELATION_KINDS = Object.freeze({ debt: '债务', promise: '承诺',
 
 export const RELATION_EXTRACTION_RULE = [
     '人物关系档案开启。在同一根 JSON 的 relationNotes 数组中按剧情顺序记录已成立或明确改变的关系。没有变化时返回 []。',
-    '每项格式 {"from":"发起人","to":"对象","kind":"debt","topic":"铜印","status":"active","visibility":"limited","knownBy":["明确知情者"],"evidence":"逐字原文短句"}。',
-    'from、to 用本段正文出现的人名或独有旧称。债务从欠债人指向债主，归还后沿用相同方向。承诺从许诺者指向对象，态度从持有者指向对象。一次只记一个方向。',
+    '每项格式 {"from":"主体","to":"对象","kind":"debt","topic":"铜印","status":"active","visibility":"limited","knownBy":["明确知情者"],"evidence":"逐字原文短句"}。',
+    'from 是主体，to 是对象，均用本段正文出现的人名或独有旧称。债务从欠债人指向债主，归还后沿用相同方向。承诺从许诺者指向对象，态度从持有者指向对象。',
+    '每项只记单向关系。甲视乙为朋友、乙视甲为敌人可同时成立，分别记为甲→乙、乙→甲两条 attitude。禁止自动复制反向关系，只有原文明示反向事实才另记。变化或结束只作用于该方向的该事项。',
     'kind 取 debt、promise、attitude、family、allegiance 或 other。topic 用稳定简短的事项名，同一对人的两笔债各用具体物件，信任程度的变化沿用同一主题。status 取 active 或 ended，明确还清、解除时写 ended。',
-    '只有原文明确为公开信息才标 public。私下承诺、单方心事、限定知情范围或公开性不明一律标 limited。knownBy 只列明确亲历、听见或得知的人，关系对象不自动知情，未知可留空。',
-    '如实引用体现变化的本段原文（每项最多 200 字，每段最多 32 项）。不把心理猜测、假设、传闻或署名当作关系证据。私密内容仅进限定记录，不写进公共摘要或公开关系。',
+    '每个方向独立判断 visibility 和 knownBy，禁止沿用反向的知情范围。只有原文明确为公开信息才标 public。私下承诺、单方心事、限定知情范围或公开性不明一律标 limited。knownBy 只列明确亲历、听见或得知的人，对象和玩家不自动知情，未知可留空。',
+    '逐字引用本段中直接证明该项变化的短句（每项最多 200 字，每段最多 32 项）。不把心理猜测、假设、传闻或署名当作关系证据。私密内容仅进限定记录，不写进公共摘要、公开关系或其证据。',
 ].join('\n');
 
 const fold = text => text.trim().normalize('NFKC').toLowerCase();
@@ -70,22 +71,32 @@ function archivePersonKey(characters, owners, key) {
 
 export function buildRelationshipIndex(archive, characters = {}, { generationEnd = Infinity, includeGrowth = false } = {}) {
     const owners = characterNames(characters), people = new Map(), edges = new Map();
+    const publicNames = new Set(owners.keys());
     const ensurePerson = (id, sourceName) => {
         if (!people.has(id)) {
             const info = Object.hasOwn(characters, id) ? characters[id] : undefined;
             people.set(id, { id, name: info ? characterDisplayName(id, info) : sourceName,
-                names: new Set([id, ...(info ? [info.canonicalName, ...(info.aliases || [])] : [])].filter(usableName)), edges: [] });
+                names: new Set([id, ...(info ? [info.canonicalName, ...(info.aliases || [])] : [])].filter(usableName)),
+                edges: [], outgoing: [] });
         }
         people.get(id).names.add(sourceName);
         return people.get(id);
     };
+    // Ledger keys stay selectable even when there are no notes or only incoming relationships.
+    for (const id of Object.keys(characters)) ensurePerson(id, id);
     const add = (record, fromKey, toKey, source) => {
         if (!fromKey || !toKey || fromKey === toKey) return;
         const id = JSON.stringify([source, fromKey, toKey, record.note.kind, fold(record.note.topic)]);
         const from = ensurePerson(fromKey, record.note.from), to = ensurePerson(toKey, record.note.to);
+        if (source === 'archive' && record.note.visibility === 'public') {
+            publicNames.add(fold(record.note.from));
+            publicNames.add(fold(record.note.to));
+        }
         if (!edges.has(id)) {
             const edge = { from, to, source, history: [] };
             edges.set(id, edge);
+            from.outgoing.push(edge);
+            // The two endpoint references serve legacy lookup, never a second direction.
             from.edges.push(edge);
             to.edges.push(edge);
         }
@@ -111,15 +122,23 @@ export function buildRelationshipIndex(archive, characters = {}, { generationEnd
             add({ note, roundRange: growth.sourceRound ? String(growth.sourceRound) : '', endMessageId: -1 }, from, to, 'growth');
         }
     }
-    return { people, edges, owners };
+    // Register historical spellings only after resolving all keys against the ledger.
+    for (const person of people.values()) {
+        for (const name of person.names) if (usableName(name)) addName(owners, name, person.id);
+    }
+    return { people, edges, owners, publicNames };
+}
+
+// Archive UI only: includes limited notes and optional growth. Never use this for prompt injection.
+export function outgoingRelationships(index, personId) {
+    if (typeof personId !== 'string' || !personId.trim()) return [];
+    const id = index.people.has(personId) ? personId : personKey(index.owners, personId);
+    return index.people.get(id)?.outgoing.slice() ?? [];
 }
 
 // Match full names before substrings. Ambiguous ledger aliases and names inside longer identities cannot activate another person.
 function mentionedPeople(index, text) {
-    const query = fold(text), owners = new Map([...index.owners].map(([word, ids]) => [word, new Set(ids)]));
-    for (const person of index.people.values()) {
-        for (const name of person.names) if (usableName(name)) addName(owners, name, person.id);
-    }
+    const query = fold(text), { owners, publicNames } = index;
     const matches = new Map(), occupied = new Uint8Array(query.length);
     const words = [...owners.keys()].filter(word => query.includes(word)).sort((a, b) => b.length - a.length);
     for (const word of words) {
@@ -129,7 +148,8 @@ function mentionedPeople(index, text) {
                 || (/[a-z0-9_]$/.test(word) && /[a-z0-9_]/.test(query[end] || '')) || occupied.subarray(start, end).some(Boolean)) continue;
             occupied.fill(1, start, end);
             const ids = owners.get(word);
-            if (ids.size === 1) matches.set(ids.values().next().value, word);
+            // A private-only alias still blocks a shorter match, but cannot reveal its owner.
+            if (ids.size === 1 && publicNames.has(word)) matches.set(ids.values().next().value, word);
         }
     }
     return matches;
@@ -149,5 +169,5 @@ export function recallRelationships(index, query) {
 export function relationshipHints(archive, characters, dialogue, startMessageId) {
     const index = buildRelationshipIndex(archive, characters, { generationEnd: startMessageId - 1 });
     const hints = recallRelationships(index, dialogue).map(({ note }) => [note.from, note.to, note.kind, note.topic]);
-    return hints.length ? '\n【既有公开关系事项，供沿用方向和事项名，证据取自本段】\n' + JSON.stringify(hints) : '';
+    return hints.length ? '\n【既有公开关系：[主体,对象,类别,事项]。仅供同方向沿用事项名，不推断反向或知情范围，证据取自本段】\n' + JSON.stringify(hints) : '';
 }

@@ -237,7 +237,7 @@ export function buildChatHistoryReplacement(memory, fullChat, coreChat, settings
     for (const { note, roundRange, endMessageId } of relationshipHits) {
         const text = '【人物关系 · 第 ' + roundRange + ' 轮】\n' + note.from + ' → ' + note.to + ' · '
             + RELATION_KINDS[note.kind] + ' · ' + note.topic + ' · ' + (note.status === 'ended' ? '已结束' : '当时成立')
-            + '\n' + note.evidence + '\n后续正文的关系变化优先。';
+            + '\n' + note.evidence + '\n仅表示主体对对象的单向关系，不推断反向关系，也不默认对象或玩家知情。后续正文的关系变化优先。';
         events.push({ position: endMessageId + 0.35, sequence: events.length, message: narrator(text, 'relationship', roundRange) });
     }
     const worldMode = resolveWorldMode(settings);

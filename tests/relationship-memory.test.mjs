@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { buildRelationshipIndex, normalizeRelationNotes, recallRelationships } from '../relationship-memory.js';
+import { buildRelationshipIndex, normalizeRelationNotes, outgoingRelationships, recallRelationships, relationshipHints } from '../relationship-memory.js';
 import { createEmptyMemoryData, DEFAULT_SETTINGS, summarizeSingleTurn, rollbackMemoryFromMessageIndex } from '../memory-engine.js';
 import { createMemoryBackup, parseMemoryBackup } from '../memory-backup.js';
 import { buildChatHistoryReplacement } from '../history-builder.js';
@@ -10,6 +10,70 @@ const note = (extra = {}) => ({ from: '阿绫', to: '沈舟', fromKey: '阿绫',
 const entry = (round, ...relationNotes) => ({ id: 'L0_' + round, level: 0, text: '人物关系变化。', roundRange: String(round),
     startMessageId: round * 2 - 2, endMessageId: round * 2 - 1, relationNotes });
 const characters = { 阿绫: { canonicalName: '阿绫', aliases: ['绫姑娘'] }, 沈舟: { canonicalName: '沈舟', aliases: ['沈先生'] } };
+
+const friend = note({ kind: 'attitude', topic: '看待对方', knownBy: ['阿绫'], evidence: '阿绫当众称沈舟为朋友。' });
+const enemy = note({ from: '沈舟', to: '阿绫', fromKey: '沈舟', toKey: '阿绫', kind: 'attitude', topic: friend.topic,
+    visibility: 'limited', knownBy: ['沈舟'], evidence: '沈舟心里却把阿绫当作敌人。' });
+
+test('outgoing lookup uses stable subject keys, includes empty ledger people and never mirrors a note', () => {
+    const ledger = { a: characters.阿绫, b: characters.沈舟, c: { canonicalName: '苏云', aliases: ['沈先生'] } };
+    const index = buildRelationshipIndex([entry(1, friend)], ledger);
+    assert.deepEqual([...index.people.keys()], ['a', 'b', 'c']);
+    assert.equal(index.people.get('c').name, '苏云');
+    assert.equal(index.edges.size, 1);
+    const edges = outgoingRelationships(index, '绫姑娘');
+    assert.deepEqual(edges.map(edge => [edge.from.id, edge.to.id]), [['a', 'b']]);
+    edges.pop();
+    assert.equal(outgoingRelationships(index, 'a').length, 1);
+    for (const key of ['b', 'c', '未知', undefined]) assert.deepEqual(outgoingRelationships(index, key), []);
+    const reverse = buildRelationshipIndex([entry(1, enemy)], ledger);
+    assert.equal(outgoingRelationships(reverse, 'b').length, 1);
+    assert.deepEqual(outgoingRelationships(reverse, '沈先生'), []);
+});
+
+test('opposite attitudes keep separate audiences and histories across renaming, backup and rollback', () => {
+    const memory = createEmptyMemoryData();
+    const ended = { ...friend, from: '绫姑娘', fromKey: '绫姑娘', status: 'ended', knownBy: [], evidence: '绫姑娘与沈舟公开绝交。' };
+    memory.archivePool = [entry(1, friend, enemy), entry(2, ended)];
+    memory.levels[0] = structuredClone(memory.archivePool);
+    const restored = parseMemoryBackup(JSON.stringify(createMemoryBackup(memory, 'fixture')), 'fixture').memory;
+    const index = buildRelationshipIndex(restored.archivePool, characters);
+    assert.equal(index.edges.size, 2);
+    const [forward] = outgoingRelationships(index, '阿绫'), [backward] = outgoingRelationships(index, '沈舟');
+    assert.deepEqual(forward.history.map(record => record.note), [friend, ended]);
+    assert.deepEqual(backward.history.map(record => record.note), [enemy]);
+    assert.deepEqual(recallRelationships(index, '沈先生').map(hit => hit.note), [ended]);
+    rollbackMemoryFromMessageIndex(restored, 2);
+    const earlier = buildRelationshipIndex(restored.archivePool, characters);
+    assert.deepEqual(outgoingRelationships(earlier, '阿绫')[0].latest.note, friend);
+    assert.deepEqual(outgoingRelationships(earlier, '沈舟')[0].latest.note, enemy);
+});
+
+test('model keys cannot reverse subjects and knownBy is neither mirrored nor filled in', () => {
+    const records = normalizeRelationNotes([{ ...friend, fromKey: '沈舟', toKey: '阿绫' }, { ...enemy, knownBy: [] }],
+        { characters, fromModel: true, sourceText: friend.evidence + enemy.evidence });
+    assert.deepEqual(records, [friend, { ...enemy, knownBy: [] }]);
+    const index = buildRelationshipIndex([entry(1, ...records), entry(2, { ...enemy, visibility: 'public', evidence: '沈舟公开与阿绫为敌。' })], characters);
+    assert.deepEqual(recallRelationships(index, '沈舟和阿绫').map(hit => [hit.note.from, hit.note.to]), [['沈舟', '阿绫'], ['阿绫', '沈舟']]);
+});
+
+test('private aliases never activate public recall and private reverse evidence stays out of both prompts', () => {
+    const memory = createEmptyMemoryData();
+    const privateNote = { ...enemy, from: '沈舟的密名', topic: '隐秘敌意', knownBy: ['知情人'], evidence: '私密原文' };
+    memory.archivePool = [entry(1, friend, privateNote)];
+    const index = buildRelationshipIndex(memory.archivePool, characters);
+    assert.equal(outgoingRelationships(index, privateNote.from)[0].latest.note, privateNote);
+    assert.deepEqual(recallRelationships(index, privateNote.from), []);
+    assert.equal(relationshipHints(memory.archivePool, characters, privateNote.from, 2), '');
+    const hints = relationshipHints(memory.archivePool, characters, '沈先生', 2);
+    assert.match(hints, /\["阿绫","沈舟","attitude","看待对方"\]/);
+    const chat = [true, false, true].map(is_user => ({ is_user, mes: '沈先生呢？' }));
+    const result = buildChatHistoryReplacement(memory, chat, chat, { ...DEFAULT_SETTINGS, relationshipMemory: true, autoHideOldMessages: false },
+        [], '', { relationshipLedger: { characters }, generationEnd: 2, relationshipQuery: '沈先生' });
+    assert.match(result.text, /阿绫 → 沈舟/);
+    assert.match(result.text, /不推断反向关系/);
+    assert.doesNotMatch(hints + JSON.stringify(result), /沈舟的密名|知情人|隐秘敌意|私密原文|沈舟 → 阿绫/);
+});
 
 test('both endpoints find directed debts with separate topics and complete change history', () => {
     const index = buildRelationshipIndex([entry(1, note(), note({ topic: '银钱' })), entry(3, note({ status: 'ended', evidence: '阿绫当众将铜印还给沈舟。' }))], characters);
@@ -25,6 +89,8 @@ test('limited knowledge and legacy growth remain excluded from relationship reca
     const index = buildRelationshipIndex([entry(1, note()), entry(2, note({ visibility: 'limited', knownBy: ['阿绫'], evidence: '阿绫私下怀疑沈舟。' }))],
         { ...characters, 阿绫: { ...characters.阿绫, growth: [{ dimension: 'relationship', target: '沈舟', key: '信任', state: '怀疑', evidence: '旧私密记录' }] } }, { includeGrowth: true });
     assert.equal(index.people.get('沈舟').edges.length, 2);
+    assert.deepEqual(outgoingRelationships(index, '沈舟'), []);
+    assert.deepEqual(outgoingRelationships(index, '阿绫').map(edge => edge.source), ['archive', 'growth']);
     assert.deepEqual(recallRelationships(index, '阿绫和沈舟'), []);
     assert.equal(recallRelationships(buildRelationshipIndex([entry(1, note()), entry(2, note({ visibility: 'limited' }))], characters, { generationEnd: 1 }), '沈舟').length, 1);
 });
@@ -64,7 +130,11 @@ test('relationship extraction uses the same L0 request and rejects unquoted opti
         assert.deepEqual(memory.archivePool[0].relationNotes, [note()]);
     }
     assert.equal(calls.length, 3);
-    assert.ok(calls.every(call => call.messages[0].content.includes('relationNotes')));
+    assert.ok(calls.every(call => {
+        const prompt = call.messages[0].content;
+        return prompt.includes('relationNotes') && prompt.includes('禁止自动复制反向关系')
+            && prompt.includes('每个方向独立判断 visibility 和 knownBy');
+    }));
 });
 
 test('normal generation uses public relationship history within its source boundary', () => {

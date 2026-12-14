@@ -1,0 +1,439 @@
+import {
+    applyStateChanges, deepClone, getStateLedgerCursor, isTodoActive, ledgerItemIdentity,
+    normalizeCharacterItems, parseRoundRange, resolveStateLedgerAfterEntry,
+} from './memory-engine.js';
+import { normalizeGrowth, normalizeGrowthRemovals } from './character-memory.js';
+import { validateTodo } from './todo-memory.js';
+
+const lists = ['inventory', 'placedItems'];
+const commands = lists.flatMap(field => [field + 'Add', field + 'Remove']);
+const statusFields = ['location', 'addressing', 'bodyStatus', 'statusAndAction', 'wear', 'present', 'viewTarget', 'viewTargetVisible'];
+const todoCommands = ['todosAdd', 'todosComplete', 'todosCancel', 'todosExpire'];
+const todoFields = ['id', 'text', 'ownerId', 'participantIds', 'awareIds', 'counterparty', 'due', 'source'];
+const labels = { inventory: '随身', placedItems: '放置', location: '地点', addressing: '称呼', bodyStatus: '身体状态',
+    statusAndAction: '行动', wear: '穿戴', present: '在场', viewTarget: '视线', viewTargetVisible: '视线可见' };
+const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+const pick = (obj, keys) => Object.fromEntries(keys.filter(k => Object.hasOwn(obj, k)).map(k => [k, obj[k]]));
+const text = value => typeof value === 'string' && value.trim();
+const record = value => value && typeof value === 'object' && [null, Object.prototype].includes(Object.getPrototypeOf(value));
+const character = (ledger, name) => Object.hasOwn(ledger.characters, name) && !['__proto__', 'constructor', 'prototype'].includes(name)
+    && record(ledger.characters[name]) ? ledger.characters[name] : null;
+function check(ok, message) { if (!ok) throw Error(message); }
+function only(value, fields) {
+    check(record(value) && Object.keys(value).every(k => fields.includes(k)), '含未选择、未知或受保护的字段');
+}
+
+// Extra guard for old descriptions where distinguishing details follow a colon.
+function itemInfo(value) {
+    const id = ledgerItemIdentity(value);
+    const base = id.replace(/\([^()]*\)/g, '');
+    const raw = value.normalize('NFKC').toLowerCase().replace(/\s/g, '');
+    const numbers = raw.match(/(?:编号|序号|型号|no\.?|#)[:：-]?[a-z0-9一二三四五六七八九十零-]+|[a-z]*\d+[a-z]*|[一二三四五六七八九十]+号/g) || [];
+    const colors = raw.match(/[深浅暗淡亮鲜浓墨绛橘粉玫天湖宝藏酒米]?[红橙黄绿青蓝紫黑白灰棕褐金银粉]/g) || [];
+    const owners = [...raw.matchAll(/(?:所有[者人]|持有[者人]|主人|归属|属于|物主)[:：为是]?([^(),;。:]+)|(?:^|[(,;:])([^(),;:]+?)(?:的|专用|所有)/g)]
+        .map(m => m[1] || m[2]);
+    const marks = [numbers, colors, owners].map(values => [...new Set(values)].sort().join('|'));
+    const stem = base.replace(/手机|移动电话|智能电话/g, '手机').replace(/钥匙串|锁匙/g, '钥匙')
+        .replace(/项坠|吊坠/g, '挂坠').replace(/指环/g, '戒指').replace(/手提包|挎包/g, '包')
+        .replace(/衬衣/g, '衬衫').replace(/色|的/g, '');
+    return { value, id, base, marks, stem };
+}
+function compatible(a, b) {
+    return a.marks.every((mark, i) => !mark || !b.marks[i] || mark === b.marks[i]);
+}
+function resembles(a, b) {
+    if (a.id === b.id || a.base === b.base || a.stem === b.stem) return true;
+    const [short, long] = a.stem.length <= b.stem.length ? [a.stem, b.stem] : [b.stem, a.stem];
+    return short.length >= 2 && (long.includes(short) || long.endsWith(short.slice(-2)));
+}
+function locked(info, item) {
+    return (info.removedItemsLock || []).some(raw => {
+        const lock = itemInfo(raw);
+        return lock.id === item.id || (resembles(lock, item) && compatible(lock, item));
+    });
+}
+function occurrences(info) {
+    return lists.flatMap(field => (info[field] || []).filter(text).map(value => ({ ...itemInfo(value), field })));
+}
+function itemText(entry) { return `${labels[entry.field]}·${entry.value}`; }
+
+export function scanLedgerCleanup(memory, scopes, rows, warnings) {
+    if (!scopes.has('items')) return;
+    const owners = new Map();
+    for (const [name, info] of Object.entries(memory.stateLedger.characters)) {
+        const groups = new Map();
+        for (const item of occurrences(info)) {
+            if (!item.id) { warnings.push(`${name} 的物品缺少稳定名称：${item.value}`); continue; }
+            if (!groups.has(item.id)) groups.set(item.id, []);
+            groups.get(item.id).push(item);
+        }
+        const candidates = [];
+        for (const [id, group] of groups) {
+            const keep = group.at(-1);
+            if (owners.has(id)) warnings.push(`${owners.get(id)} 与 ${name} 都有「${keep.value}」，请核对归属，不跨人合并。`);
+            else owners.set(id, name);
+            if (locked(info, keep)) { warnings.push(`${name} 的「${keep.value}」涉及卸装锁，已保留。`); continue; }
+            if (group.length === 1) { candidates.push(keep); continue; }
+            if (!group.every(item => same(item.marks, keep.marks))) {
+                warnings.push(`${name} 的「${keep.base}」编号、颜色或所有者有歧义，已保留。`);
+                continue;
+            }
+            const safe = group.every(item => item.field === keep.field);
+            if (!safe) warnings.push(`${name} 的「${keep.value}」同时出现在随身与放置清单，请确认去向。`);
+            suggest(group, keep, safe);
+        }
+        const ambiguous = new Set();
+        for (const a of candidates) {
+            if (a.id !== a.base) continue;
+            const similar = candidates.filter(b => b !== a && resembles(a, b) && compatible(a, b));
+            if (similar.length > 1) {
+                ambiguous.add(a);
+                warnings.push(`${name} 的「${a.value}」对应多个相似物品，无法凭裸名判断保留项。`);
+            }
+        }
+        for (const [i, a] of candidates.entries()) {
+            for (const b of candidates.slice(i + 1)) {
+                if (!resembles(a, b) || ambiguous.has(a) || ambiguous.has(b)) continue;
+                if (!compatible(a, b) || (a.base === b.base && a.id !== a.base && b.id !== b.base)) {
+                    warnings.push(`${name} 的「${a.value}」与「${b.value}」特征不同，请勿用裸名合并。`);
+                    continue;
+                }
+                const keep = a.id.length > b.id.length ? a : b;
+                const other = keep === a ? b : a;
+                if (other.marks.some((mark, j) => mark && !keep.marks[j])) continue;
+                suggest([a, b], keep, false);
+            }
+        }
+        function suggest(group, keep, safe) {
+            const ids = new Set(group.map(item => item.id));
+            const read = current => occurrences(current).filter(item => ids.has(item.id));
+            const expected = read(info);
+            const title = `${name} · ${safe ? '物品去重' : '疑似同物，确认保留项'}`;
+            rows.push({ title, before: group.map(itemText).join('、'), after: itemText(keep), safe,
+                evidence: safe ? '同一人物、同一清单、相同物品标识，保留最后一次记录。' : '名称相近或所在清单不同，仅在确认是同一实物后勾选。',
+                apply(draft) {
+                    const current = character(draft.stateLedger, name);
+                    check(current && same(read(current), expected) && !group.some(item => locked(current, item)), `${title}冲突：物品或卸装锁已变化`);
+                    for (const field of new Set(group.map(item => item.field))) {
+                        const list = current[field];
+                        const index = keep.field !== field ? -1 : field === 'placedItems' || !safe
+                            ? list.lastIndexOf(keep.value) : list.findIndex(v => ids.has(ledgerItemIdentity(v)));
+                        current[field] = list.flatMap((v, i) => i === index ? [keep.value] : ids.has(ledgerItemIdentity(v)) ? [] : [v]);
+                    }
+                } });
+        }
+    }
+}
+
+export function ledgerCleanupRequest(memory, scopes) {
+    const context = {};
+    const rules = [
+        '返回 {"edits":[{"evidence":"本段原文的连续短摘录","changes":{}}]}，无修正返回 {"edits":[]}。每组只处理一件事，不能漏掉关联方。',
+        '参考是当前账本。只根据本段明确事实校正仍有效的当前记录，不重放早期过程，不因未提及而删除。人物仅用已有账本键，禁止修改身份、时间、轮次或未列字段。',
+    ];
+    if (['characters', 'items', 'growth', 'todos'].some(k => scopes.has(k))) {
+        const fields = ['canonicalName', 'aliases'];
+        if (scopes.has('items')) fields.push(...lists, 'removedItemsLock');
+        if (scopes.has('characters')) fields.push(...statusFields, 'locationEvidence', 'addressingEvidence');
+        context.characters = Object.fromEntries(Object.entries(memory.stateLedger.characters).map(([name, info]) => {
+            const current = pick(info, fields);
+            if (scopes.has('growth')) current.growth = (info.growth || []).filter(g => g.dimension !== 'relationship')
+                .map(g => pick(g, ['dimension', 'key', 'target', 'state', 'evidence', 'time', 'trigger']));
+            return [name, current];
+        }));
+    }
+    if (scopes.has('characters')) rules.push(`changes.characters[人物键] 可写 ${statusFields.join('、')}，present 和 viewTargetVisible 为布尔，其余为当前完整文本，地点和称呼必须有原文依据。不得解除卸装锁。`);
+    if (scopes.has('items')) rules.push(`changes.characters[人物键] 仅用 ${commands.join('、')} 字符串数组操作物品，每组一件。沿用含颜色、编号、所有者的稳定名称，冒号后写现状。转交、放下、取回须同组写出来源 Remove 与目标 Add。同物异名须有明确同一实物证据，Remove 旧名并 Add 保留项。不得操作卸装锁。`);
+    if (scopes.has('growth')) rules.push('changes.characters[人物键].growth 用 [{dimension,key,state}]，可附 trigger、time；growthRemove 用 [{dimension,key}] 精确删除。dimension 仅 lifeStage、nature、cognition、personality、values，前两者以维度名为 key。不要返回历史或关系。');
+    if (scopes.has('todos')) {
+        context.todosAndPromises = (memory.stateLedger.todosAndPromises || []).map(t => typeof t === 'string' ? { text: t }
+            : pick(t, [...todoFields, 'completed', 'status']));
+        rules.push(`changes.todosAdd 使用 [{${todoFields.join(',')}}]，新增省略 id，修改沿用唯一原 id，参与和知情者为人物键数组。todosComplete、todosCancel、todosExpire 只用已有未结事项的 id 数组。保留已完成及共享约定的身份。`);
+    }
+    return { instruction: rules.join('\n'), context: deepClone(context) };
+}
+
+// An edit is a transaction. Each part observes and writes only the selected slot.
+// Re-check every observation before touching the draft, including both sides of transfers.
+function statusPart(ledger, name, key, value, round, evidence, visible) {
+    const info = character(ledger, name);
+    const fields = [key];
+    const patch = { [key]: value };
+    let stamp;
+    if (key === 'location' || key === 'addressing') {
+        stamp = key + 'Round';
+        patch[key + 'Evidence'] = evidence;
+        fields.push(key + 'Evidence', stamp);
+    } else if (key === 'viewTarget' || key === 'viewTargetVisible') {
+        stamp = 'viewSeenRound';
+        if (visible !== undefined) patch.viewTargetVisible = visible;
+        fields.splice(0, 1, 'viewTarget', 'viewTargetVisible', stamp);
+    } else if (key === 'present') {
+        stamp = 'lastSeenRound';
+        fields.push(stamp);
+    }
+    check(!(info[stamp] > round || (!stamp && info.lastSeenRound > round)), `${name} 的${labels[key]}有更新记录`);
+    const next = changeCharacter(name, info, patch, round);
+    if (key === 'wear') {
+        check(same(next.removedItemsLock, info.removedItemsLock || []) && same(next.inventory, normalizeCharacterItems(info).inventory)
+            && !(info.removedItemsLock || []).some(v => value.includes(itemInfo(v).base)), '穿戴修正涉及卸装锁或随身物品');
+    }
+    const read = state => {
+        const person = character(state, name);
+        return person && pick(person, key === 'wear' ? [...fields, 'inventory', 'removedItemsLock'] : fields);
+    };
+    const view = key === 'viewTarget' && visible !== undefined;
+    const show = person => view ? `${person[key]}（${person.viewTargetVisible ? '可见' : '不可见'}）` : person[key];
+    return { slots: [[name, fields[0]]], read, label: `${name} · ${labels[key]}`, before: show(info), after: show(next),
+        write(state) { Object.assign(state.characters[name], pick(next, fields)); } };
+}
+
+function changeCharacter(name, info, patch, round) {
+    const result = applyStateChanges({ characters: { [name]: info } }, {
+        version: 1, baseRound: round, changes: { characters: { [name]: patch } },
+    }, round);
+    const next = character(result, name);
+    check(next, '人物无法准确定位');
+    return next;
+}
+
+function growthPart(ledger, name, op, raw, round, evidence) {
+    const remove = op === 'growthRemove';
+    only(raw, ['dimension', 'key', 'target', ...(remove ? [] : ['state', 'before', 'trigger', 'time', 'evidence'])]);
+    check(raw.dimension !== 'relationship' && !raw.target && (!raw.evidence || raw.evidence === evidence), '不允许变更关系成长或伪造依据');
+    const [entry] = remove ? normalizeGrowthRemovals([raw], { strict: true }) : normalizeGrowth([{ ...raw, evidence }], { strict: true });
+    check(entry.key === raw.key, '成长键不准确');
+    const matches = g => g.dimension === entry.dimension && g.key === entry.key;
+    const read = state => (character(state, name)?.growth || []).filter(matches);
+    const old = read(ledger);
+    check(old.length <= 1 && (!remove || old.length) && !(old[0]?.sourceRound > round), '成长项不存在、有歧义或已有后续变化');
+    const next = changeCharacter(name, { ...character(ledger, name), growth: old }, { [op]: [entry] }, round);
+    const updated = next.growth?.find(matches);
+    return { slots: [[name, 'growth', entry.dimension, entry.key]], read, label: `${name} · 成长「${entry.key}」`,
+        before: old[0]?.state, after: updated?.state,
+        write(state) {
+            const person = state.characters[name];
+            const list = person.growth || [];
+            const index = list.findIndex(matches);
+            if (index < 0) list.push(deepClone(updated));
+            else list.splice(index, 1, ...(updated ? [deepClone(updated)] : []));
+            if (list.length) person.growth = list;
+            else delete person.growth;
+        } };
+}
+
+function todoPart(ledger, op, raw, round) {
+    const list = ledger.todosAndPromises || [];
+    const add = op === 'todosAdd';
+    const id = add ? raw?.id : raw;
+    if (add) {
+        only(raw, todoFields);
+        for (const field of ['participantIds', 'awareIds']) check(raw[field] === undefined || Array.isArray(raw[field]), '待办参与者格式无效');
+        for (const name of [raw.ownerId, ...(raw.participantIds || []), ...(raw.awareIds || [])]) {
+            check(name === undefined || name === '' || (text(name) && character(ledger, name)), '待办人员须为已有人物键');
+        }
+    } else check(text(id), '待办结算需要原 ID');
+    const byId = list.filter(t => t.id === id && id);
+    const old = byId[0];
+    check(!id || (byId.length === 1 && isTodoActive(old) && !(old.sourceRound > round)), '待办 ID 不唯一、不存在、已结算或已有后续变化');
+    const key = value => String(value || '').replace(/\s/g, '').toLowerCase();
+    const matchesText = t => key(t.text ?? t) === key(raw.text);
+    if (add) {
+        validateTodo({ text: old?.text, ...raw });
+        check(!raw.text || !list.some(t => t !== old && matchesText(t)), '同文待办可能共享其他 ID，请核对归属');
+    }
+    // Isolate the selected record: the regular state updater prunes older completed todos.
+    const result = applyStateChanges({ characters: ledger.characters, todosAndPromises: old ? [old] : [] }, {
+        version: 1, baseRound: round, changes: { [op]: [raw] },
+    }, round).todosAndPromises;
+    const next = result[0];
+    check(result.length === 1 && (old ? next.id === id : !list.some(t => t.id === next.id)), '待办共享 ID 冲突');
+    const read = state => (state.todosAndPromises || []).filter(t => t.id === next.id || (add && raw.text && matchesText(t)));
+    const show = t => t && [t.text, t.completed ? '完成' : t.status === 'expired' ? '失效' : t.status === 'cancelled' ? '取消' : '待办',
+        t.ownerId && `主责 ${t.ownerId}`, t.participantIds?.length && `参与 ${t.participantIds.join('、')}`,
+        t.awareIds?.length && `知情 ${t.awareIds.join('、')}`, t.counterparty, t.due, t.source].filter(Boolean).join(' · ');
+    return { slots: [['todo', next.id]], read, label: `待办 · ${next.id}`,
+        before: show(old), after: show(next),
+        write(state) {
+            const todos = state.todosAndPromises ??= [];
+            if (old) todos[todos.findIndex(t => t.id === id)] = deepClone(next);
+            else todos.push(deepClone(next));
+        } };
+}
+
+function itemPart(ledger, ops, round) {
+    const adds = ops.filter(o => o.add), removes = ops.filter(o => !o.add);
+    check(adds.length <= 1 && removes.length <= 1, '每组只能修正一件物品');
+    const add = adds[0], remove = removes[0];
+    const items = ops.map(op => {
+        const info = character(ledger, op.name);
+        const existing = occurrences(info);
+        const matches = existing.filter(item => item.id === op.id);
+        const related = existing.filter(item => item.base === op.base);
+        check(op.id && matches.length <= 1 && !(op.id === op.base && related.some(item => item.id !== op.id)), '物品裸名有歧义或重复');
+        check(!locked(info, op), '物品受卸装锁保护');
+        if (!op.add) check(matches.length && matches[0].field === op.field, '原持有人或物品位置不符，无法安全移除');
+        const item = matches[0];
+        check(!item || (compatible(item, op) && (!op.add || item.marks.every((mark, j) => !mark || op.marks[j]))), '物品编号、颜色或所有者冲突');
+        return { ...op, old: item };
+    });
+    const prior = items.find(o => !o.add)?.old;
+    if (add && remove) {
+        check(compatible(prior, add) && prior.marks.every((mark, j) => !mark || add.marks[j]), '物品编号、颜色或所有者不一致');
+        check(prior.id === add.id || prior.base !== add.base || prior.id === prior.base, '不能合并同名不同特征的物品');
+    }
+    const ids = new Set(ops.map(o => o.id));
+    const names = new Set(ops.map(o => o.name));
+    const read = state => Object.entries(state.characters).flatMap(([name, info]) => {
+        const found = occurrences(info).filter(item => ids.has(item.id)).map(item => [item.field, item.value]);
+        if (!names.has(name) && !found.length) return [];
+        return [[name, found, info.removedItemsLock || [], info.wear || '日常衣着']];
+    });
+    const before = read(ledger);
+    if (add) check(!before.some(([name, found]) => name !== add.name && name !== remove?.name && found.some(([, v]) => ledgerItemIdentity(v) === add.id)), '物品已有其他持有人，转交须同时更新双方');
+    const changes = [];
+    for (const name of names) {
+        const info = character(ledger, name);
+        const patch = Object.fromEntries(ops.filter(o => o.name === name).map(o => [o.command, [o.value]]));
+        // Restrict engine normalization to this object. Unrelated duplicates are separate suggestions.
+        const selected = Object.fromEntries(lists.map(k => [k, (info[k] || []).filter(v => ids.has(ledgerItemIdentity(v)))]));
+        const next = changeCharacter(name, { ...info, ...selected }, patch, round);
+        if (add?.name === name) check(next[add.field].includes(add.value), '目标物品与穿戴或卸装锁冲突');
+        for (const field of lists) {
+            if (same(selected[field], next[field])) continue;
+            changes.push({ name, field, values: next[field] });
+        }
+    }
+    const show = records => records.flatMap(([name, found]) => found.map(([field, value]) => `${name}·${labels[field]}·${value}`)).join('、');
+    return { slots: [...ids].map(id => ['物品', id]), read, label: names.size > 1 ? '物品转交' : '物品校正',
+        before: show(before), after: show(before.map(([name, found]) => [name, [...found.filter(([field]) => !changes.some(c => c.name === name && c.field === field)),
+            ...changes.filter(c => c.name === name).flatMap(c => c.values.map(value => [c.field, value]))]])),
+        write(state) {
+            for (const { name, field, values } of changes) {
+                const person = state.characters[name];
+                person[field] = [...(person[field] || []).filter(v => !ids.has(ledgerItemIdentity(v))), ...values];
+            }
+        } };
+}
+
+function compileEdit(ledger, scopes, source, edit) {
+    only(edit, ['evidence', 'changes']);
+    const { changes, evidence } = edit;
+    const { round, sourceText } = source;
+    check(text(evidence) && evidence.length <= 500 && sourceText.includes(evidence), '依据未在该段原文中找到');
+    only(changes, ['characters', ...(scopes.has('todos') ? todoCommands : [])]);
+    const allowed = [...(scopes.has('characters') ? statusFields : []), ...(scopes.has('items') ? commands : []),
+        ...(scopes.has('growth') ? ['growth', 'growthRemove'] : [])];
+    const parts = [], items = [];
+    check(changes.characters === undefined || record(changes.characters), '人物变更须为对象');
+    for (const [name, patch] of Object.entries(changes.characters || {})) {
+        check(character(ledger, name), '人物不存在或身份不明确');
+        only(patch, allowed);
+        for (const [key, value] of Object.entries(patch)) {
+            if (statusFields.includes(key)) {
+                if (key === 'viewTargetVisible' && 'viewTarget' in patch) continue;
+                parts.push(statusPart(ledger, name, key, value, round, evidence, patch.viewTargetVisible));
+                continue;
+            }
+            check(Array.isArray(value) && value.length <= 100, '物品或成长变更须为有效数组');
+            for (const raw of value) {
+                if (commands.includes(key)) {
+                    check(text(raw) && raw.length <= 500, '物品须为有效名称');
+                    items.push({ name, field: lists.find(k => key.startsWith(k)), command: key,
+                        add: key.endsWith('Add'), ...itemInfo(raw.trim()) });
+                } else parts.push(growthPart(ledger, name, key, raw, round, evidence));
+            }
+        }
+    }
+    if (items.length) {
+        check(!parts.length, '物品转交与人物状态须分组');
+        if (items.length === 1 && /交给|递给|转交|送给|归还给|交还|转赠|交到|递到/.test(evidence)) {
+            throw Error('转交需同组核对原持有人与接收人');
+        }
+        parts.push(itemPart(ledger, items, round));
+    }
+    for (const command of todoCommands) if (Object.hasOwn(changes, command)) {
+        check(Array.isArray(changes[command]), '待办变更须为数组');
+        for (const raw of changes[command]) parts.push(todoPart(ledger, command, raw, round));
+    }
+    check(parts.length, '没有有效变更');
+    const slots = parts.flatMap(p => p.slots.map(s => JSON.stringify(s)));
+    check(new Set(slots).size === slots.length, '同组重复操作一个字段或共享 ID');
+    return { parts, slots, evidence };
+}
+
+function suggestion(ledger, edit, round) {
+    const changed = edit.parts.filter(p => !same(p.before, p.after));
+    if (!changed.length) return null;
+    const title = changed.map(p => p.label).join('、');
+    const format = key => changed.map(p => String(p[key] ?? '') || '（无）').join('；');
+    const expected = deepClone(edit.parts.map(p => p.read(ledger)));
+    return { title, before: format('before'), after: format('after'), evidence: `第 ${round} 轮：${edit.evidence}`, safe: false,
+        apply(draft) {
+            const state = draft.stateLedger;
+            check(edit.parts.every((p, i) => same(p.read(state), expected[i])
+                && p.slots.every(([name]) => name === 'todo' || name === '物品' || character(state, name))), `${title}冲突：账本已变化，请重新核对`);
+            for (const part of changed) part.write(state);
+        } };
+}
+
+// Work backwards. Even a later confirmation of the current value supersedes an earlier edit.
+// A gap or a failed batch breaks the proof for all earlier rounds, never for later ones.
+export function reviewLedgerCleanup(memory, scopes, sources, rows, warnings) {
+    if (!sources.length) return;
+    const cursor = getStateLedgerCursor(memory);
+    const archive = (memory.archivePool || []).filter(e => e.level === 0);
+    const ledger = memory.stateLedger;
+    let expectedEnd = cursor.round || sources.at(-1).round;
+    const claimed = new Set();
+    const frames = [];
+    for (let i = sources.length - 1; i >= 0; i--) {
+        const source = sources[i];
+        const { round, sourceText, payload } = source;
+        const matching = archive.filter(e => parseRoundRange(e.roundRange).end === round);
+        const entry = source.entry || matching[0];
+        const range = entry ? parseRoundRange(entry.roundRange) : { start: round, end: round };
+        const latest = i === sources.length - 1;
+        if (!Number.isSafeInteger(round) || round < 1 || round !== expectedEnd || range.end !== round || !range.start
+            || matching.length > 1 || (source.entry && !matching.includes(entry)) || (archive.length && !entry)
+            || (entry?.stateRound != null && entry.stateRound !== round)
+            || (latest && cursor.endMessageId >= 0 && entry && cursor.endMessageId !== entry.endMessageId)
+            || !text(sourceText)) {
+            warnings.push(`第 ${round} 轮与当前账本之间有缺段或进度不符，已跳过该轮及更早的校正。`);
+            break;
+        }
+        expectedEnd = range.start - 1;
+        frames.push({ entry });
+        let invalid = false;
+        try {
+            only(payload, ['edits']);
+            check(payload.edits === undefined || Array.isArray(payload.edits), '账本建议须为数组');
+            for (const edit of [...(payload.edits || [])].reverse()) {
+                try {
+                    const plan = compileEdit(ledger, scopes, source, edit);
+                    const superseded = plan.slots.some(slot => claimed.has(slot));
+                    for (const slot of plan.slots) claimed.add(slot);
+                    if (superseded) { warnings.push(`第 ${round} 轮建议与较新记录冲突，已保留后者。`); continue; }
+                    const row = suggestion(ledger, plan, round);
+                    if (!row) continue;
+                    if (!latest) {
+                        const unchanged = frames.every(frame => {
+                            if (!frame.entry) return false;
+                            if (!('state' in frame)) frame.state = resolveStateLedgerAfterEntry(memory, frame.entry);
+                            return frame.state && plan.parts.every(p => same(p.read(frame.state), p.read(ledger)));
+                        });
+                        if (!unchanged) { warnings.push(`第 ${round} 轮「${row.title}」有后续变化或缺少历史依据，已保留当前账本。`); continue; }
+                    }
+                    rows.push(row);
+                } catch (error) {
+                    invalid = true;
+                    warnings.push(`第 ${round} 轮账本建议已跳过：${error.message}`);
+                }
+            }
+        } catch (error) {
+            invalid = true;
+            warnings.push(`第 ${round} 轮账本结果无效：${error.message}`);
+        }
+        if (invalid && i) { warnings.push('后续核对不完整，已跳过更早的账本校正。'); break; }
+    }
+}

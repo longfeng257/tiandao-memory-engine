@@ -376,6 +376,60 @@ test("deletion reconciliation keeps every surviving summary aligned with its AI 
     }
 });
 
+test("deleting a middle round rebases surviving L0 state snapshots", () => {
+    const chat = [];
+    for (let round = 1; round <= 3; round++) {
+        chat.push({ is_user: true, mes: `第${round}轮输入` });
+        chat.push({ is_user: false, name: "角色", mes: `第${round}轮回复` });
+    }
+    const previousFingerprint = buildChatMessageFingerprint(chat);
+    const snapshot = (todos, marker) => ({
+        time: marker,
+        characters: {},
+        todosAndPromises: todos,
+    });
+    const data = createEmptyMemoryData();
+    const first = {
+        id: "L0_1", level: 0, roundRange: "1", startMessageId: 0, endMessageId: 1,
+        text: "第一轮", postStateSnapshot: snapshot([
+            { id: "todo_gate", text: "保留的约定", completed: false },
+        ], "第一轮"),
+    };
+    const removed = {
+        id: "L0_2", level: 0, roundRange: "2", startMessageId: 2, endMessageId: 3,
+        text: "第二轮", postStateSnapshot: snapshot([
+            { id: "todo_gate", text: "保留的约定", completed: false, status: "cancelled" },
+            { id: "todo_tmp", text: "被删轮新增", completed: false },
+        ], "第二轮"),
+    };
+    const third = {
+        id: "L0_3", level: 0, roundRange: "3", startMessageId: 4, endMessageId: 5,
+        text: "第三轮", postStateSnapshot: snapshot([
+            { id: "todo_gate", text: "保留的约定", completed: false, status: "cancelled" },
+            { id: "todo_tmp", text: "被删轮新增", completed: false },
+            { id: "todo_after", text: "后续约定", completed: false },
+        ], "第三轮"),
+    };
+    data.archivePool = [first, removed, third];
+    data.levels[0] = [first, removed, third];
+    data.stateLedger = third.postStateSnapshot;
+    data.lastProcessedMessageId = 5;
+    data.lastProcessedRound = 3;
+
+    chat.splice(2, 2);
+    assert.equal(reconcileMemoryAfterMessageDeletion(
+        data,
+        chat,
+        previousFingerprint,
+        buildChatMessageFingerprint(chat),
+    ), true);
+
+    assert.deepEqual(data.archivePool.map(item => item.roundRange), ["1", "2"]);
+    assert.deepEqual(data.stateLedger.todosAndPromises.map(todo => todo.id), ["todo_gate", "todo_after"]);
+    assert.equal(data.stateLedger.todosAndPromises.find(todo => todo.id === "todo_gate").status, undefined);
+    assert.equal(data.stateLedger.todosAndPromises.some(todo => todo.id === "todo_tmp"), false);
+});
+
 test("deleting inside a grouped L0 invalidates that group but preserves later groups", () => {
     const chat = [];
     for (let round = 1; round <= 6; round++) {
@@ -2336,9 +2390,10 @@ test("injected ledger puts the user's own entry first", () => {
 
 test("completed todos are not injected as active tasks", () => {
     const data = createEmptyMemoryData();
+    data.stateLedger.characters.玩家甲 = {};
     data.stateLedger.todosAndPromises = [
-        { id: "todo_open", text: " OPEN_TASK ", completed: false },
-        { id: "todo_done", text: "DONE_TASK", completed: true, completedRound: 4 },
+        { id: "todo_open", text: " OPEN_TASK ", ownerId: "玩家甲", participantIds: [], awareIds: [], completed: false },
+        { id: "todo_done", text: "DONE_TASK", ownerId: "玩家甲", participantIds: [], awareIds: [], completed: true, completedRound: 4 },
     ];
     const prompt = buildInjectedMemoryPrompt(data, [], "玩家甲");
 

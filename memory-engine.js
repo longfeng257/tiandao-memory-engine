@@ -5,7 +5,7 @@ import { PLACE_EXTRACTION_RULE, normalizePlaceNotes, placeArchiveHints } from '.
 import { RELATION_EXTRACTION_RULE, normalizeRelationNotes, relationshipHints } from './relationship-memory.js';
 import { resolveWorldMode, worldExtractionRule, normalizeWorldNotes, normalizeWorldDecisions, worldStoryHints, worldStoryBaseline } from './world-story.js';
 export { cleanMessageText } from "./host-prompt.js";
-import { buildStateUpdateInstruction, parseStateUpdateJson, stripStateUpdateBlocks, CURRENT_CHARACTER_STATE_RULES } from "./state-protocol.js";
+import { buildStateUpdateInstruction, parseStateUpdateJson, stripStateUpdateBlocks, CURRENT_CHARACTER_STATE_RULES, TODO_RULES, GROWTH_TRANSITION_RULE } from "./state-protocol.js";
 import { safeParseJSON, SUMMARY_FACTS_ONLY_RULE, sanitizeSummaryFlourish } from "./summary-sanitizer.js";
 export { safeParseJSON, SUMMARY_FACTS_ONLY_RULE, sanitizeSummaryFlourish } from "./summary-sanitizer.js";
 import {
@@ -54,7 +54,9 @@ export {
 } from "./raw-vectors.js";
 
 import { CHARACTER_MEMORY_RULES, CHARACTER_CONTINUITY_RULES, normalizeCharacterMemory, normalizeGrowth, normalizeGrowthRemovals, mergeGrowth, shouldTrackCharacter, formatCharacterGrowth, rebaseGrowthStorage, isGenericCharacterAlias, characterDisplayName } from "./character-memory.js";
-export { formatCharacterGrowth, characterDisplayName } from "./character-memory.js";
+export { formatCharacterGrowth, formatGrowthTimeline, characterDisplayName } from "./character-memory.js";
+import { normalizeTodoList, pruneExpiredCompletedTodos, mergeTodoList, applyTodoChanges, isTodoActive, isTodoKnown, isTodoInvolved, validateTodo } from './todo-memory.js';
+export { normalizeTodoList, pruneExpiredCompletedTodos, mergeTodoList, isTodoActive, isTodoKnown, isTodoInvolved };
 
 /**
  * 溯微记忆引擎 (Tiandao Memory Engine) - 核心引擎模块
@@ -94,7 +96,7 @@ export const DEFAULT_SETTINGS = {
     customStripTags: "",   // 备用排除标签（留空则不内置任何排除标签）
 
     // 悬浮窗设置
-    widgetTheme: "porcelain", // 内置看板主题: starlight=碎梦星河 | sakura=樱雾晴空 | matcha=雾抹茶笺 | porcelain=宣纸朱砂
+    widgetTheme: "rose",      // 默认玫瑰花窗，旧版宋瓷设置仍可使用
     widgetFontScale: 100,     // 悬浮窗字号百分比，100 保持当前显示大小
     widgetFontFamily: "inherit", // inherit=跟随酒馆 | sans=现代无衬线 | serif=书卷宋体
 
@@ -126,7 +128,6 @@ const ACTIVE_LEVEL_MIN_KEEP = { 0: 6, 1: 4, 2: 3 };
 const TOP_LEVEL_ANCHOR_COUNT = 4;
 const TOP_LEVEL_RECENT_COUNT = 12;
 const TOP_LEVEL_ACTIVE_CAP = TOP_LEVEL_ANCHOR_COUNT + TOP_LEVEL_RECENT_COUNT;
-const TODO_LIMIT = 8;
 const STATE_KEYFRAME_INTERVAL = 20;
 const STATE_STORAGE_VERSION = 2;
 const pendingBackfillSaves = new WeakMap();
@@ -367,9 +368,47 @@ function buildStateDelta(previous, next) {
     return { t: "v", v: deepClone(next) };
 }
 
+// Replay only the todo field. A snapshot or replacement delta may also contain
+// growth already relinked by rebaseGrowthStorage and legacy appearance fields.
+function rebaseArchivedTodos(entries, retained, mapRound) {
+    let original = null;
+    let surviving = new Map();
+    for (const item of entries) {
+        const delta = item.postStateDelta;
+        const snapshot = item.postStateSnapshot || (delta?.t === 'v' ? delta.v : null);
+        const patch = delta?.t === 'o' && delta.v.todosAndPromises;
+        if (!snapshot && (!original || delta?.t !== 'o')) {
+            original = null;
+            continue; // Do not repair a broken state chain with a guessed baseline.
+        }
+        if (!snapshot && !patch) continue;
+        const todos = normalizeTodoList(snapshot ? snapshot.todosAndPromises : patch.v);
+        const before = original;
+        original = new Map(todos.map(todo => [todo.id, todo]));
+        if (!retained.has(item)) continue;
+        if (!before) surviving = new Map();
+        for (const id of before?.keys() || []) if (!original.has(id)) surviving.delete(id);
+        for (const [id, todo] of original) {
+            const previous = before?.get(id);
+            if (previous && JSON.stringify(previous) === JSON.stringify(todo)) continue;
+            const next = { ...todo };
+            if (todo.sourceRound) {
+                const round = mapRound(todo.sourceRound);
+                if (round === null) continue;
+                next.sourceRound = round;
+            }
+            if (todo.completedRound) next.completedRound = mapRound(todo.completedRound) ?? 0;
+            surviving.set(id, next);
+        }
+        const result = [...surviving.values()].map(todo => deepClone(todo));
+        if (snapshot) snapshot.todosAndPromises = result;
+        else delta.v.todosAndPromises = { t: 'v', v: result };
+    }
+}
+
 function buildCurrentStateDelta(previous, next) {
     const delta = buildStateDelta(previous, next);
-    if (delta.t !== "o") return delta;
+    if (!delta || delta.t !== "o") return delta;
     const characters = delta.v.characters;
     if (characters && characters.t !== "o") return delta;
     for (const [name, info] of Object.entries(next.characters || {})) {
@@ -553,7 +592,7 @@ export function applyStateChanges(previous, payload, roundNumber = 0) {
     // Treat model output as untrusted data; never apply arbitrary JSON paths or executable instructions.
     if (payload?.version !== 1 || !Number.isInteger(payload.baseRound) || payload.baseRound < 0 || !isPlainObject(payload.changes)) throw Error('状态变更结构无效');
     const patch = payload.changes;
-    const allowed = new Set(['time', 'characters', 'todosAdd', 'todosComplete']);
+    const allowed = new Set(['time', 'characters', 'todosAdd', 'todosComplete', 'todosCancel', 'todosExpire']);
     if (Object.keys(patch).some(key => !allowed.has(key))) throw Error('状态变更含未知字段');
     if (patch.time !== undefined && typeof patch.time !== 'string') throw Error('故事时间必须为文本');
     if (patch.characters !== undefined && !isPlainObject(patch.characters)) throw Error('人物状态格式无效');
@@ -600,26 +639,21 @@ export function applyStateChanges(previous, payload, roundNumber = 0) {
         ], true);
         incoming.removedItemsLock = list(change.removedItemsLockAdd, 'removedItemsLockAdd');
         incoming.unlockedItems = unlock;
-        const merged = mergeCharacterRecord(key, old, incoming, name, roundNumber, existingKeys.has(key) ? previous.characters[key] : null, identityChars);
+        const merged = mergeCharacterRecord(key, old, incoming, name, roundNumber,
+            existingKeys.has(key) ? previous.characters[key] : null, identityChars, patch.time);
         knownChars[key] = merged;
         if (shouldTrackCharacter(key, merged, { existing: existingKeys.has(key) })) chars[key] = merged;
         else delete chars[key];
     }
-    const completed = new Set(list(patch.todosComplete, 'todosComplete'));
-    const todos = pruneExpiredCompletedTodos(previous.todosAndPromises, roundNumber).map(todo => {
-        if (todo.completed || (!completed.has(todo.id) && !completed.has(todo.text))) return todo;
-        return { ...todo, completed: true, completedRound: roundNumber, completedBy: 'model' };
-    });
-    const knownTodos = new Set(todos.map(todo => todoMatchKey(todo.text)));
-    for (const item of list(patch.todosAdd, 'todosAdd')) {
-        const text = item.trim().slice(0, 300);
-        const key = todoMatchKey(text);
-        if (knownTodos.has(key)) continue;
-        knownTodos.add(key);
-        todos.push({ text, completed: false });
-    }
+    const todos = applyTodoChanges(resolveTodoPeople(previous.todosAndPromises, identityChars),
+        { ...patch, todosAdd: resolveTodoPeople(patch.todosAdd, identityChars) }, roundNumber);
     return normalizeStateLedger({ ...previous, ...(patch.time !== undefined ? { time: patch.time } : {}),
         characters: chars, todosAndPromises: todos });
+}
+
+// 成长历史只用于账本回看，独立提取和合并归档都只发送当前项。
+function omitGrowthHistory(key, value) {
+    return key === 'history' && typeof this.dimension === 'string' && typeof this.key === 'string' ? undefined : value;
 }
 
 export async function extractStateChanges(settings, ledger, turn, options = {}) {
@@ -631,7 +665,7 @@ export async function extractStateChanges(settings, ledger, turn, options = {}) 
         try {
             const output = await callIndependentLLM(settings, [
                 { role: 'system', content: buildStateUpdateInstruction(baseRound) },
-                { role: 'user', content: '【状态快照】\n' + JSON.stringify(ledger) + '\n【本次剧情原文】\n' + stripStateUpdateBlocks(turn.dialogueText) },
+                { role: 'user', content: '【状态快照】\n' + JSON.stringify(ledger, omitGrowthHistory) + '\n【本次剧情原文】\n' + stripStateUpdateBlocks(turn.dialogueText) },
             ], { signal: options.signal });
             const payload = parseStateUpdateJson(output);
             if (payload.baseRound !== baseRound) throw Error('状态基准轮次不匹配');
@@ -2047,7 +2081,10 @@ export function reconcileMemoryAfterMessageDeletion(
             - numOr(b.endMessageId, parseRoundRange(b.roundRange).end)
         );
     const oldRanges = new Map(oldL0.map(item => [item, parseRoundRange(item.roundRange)]));
-    const oldGrowthStorage = new Map(oldL0.map(item => [item, item.postStateSnapshot || item.postStateDelta]));
+    const oldGrowthStorage = new Map(oldL0.map(item => [
+        item,
+        deepClone(item.postStateSnapshot || item.postStateDelta),
+    ]));
     const retained = [];
     const retainedSet = new Set();
     const verifiedSet = new Set();
@@ -2155,28 +2192,28 @@ export function reconcileMemoryAfterMessageDeletion(
     }
 
     // Keep the evidence round attached to surviving story, including growth stored in deltas.
-    const mappedGrowthRounds = new Map();
-    const mapGrowthRound = round => {
-        if (!mappedGrowthRounds.has(round)) {
+    const mappedSourceRounds = new Map();
+    const mapSourceRound = round => {
+        if (!mappedSourceRounds.has(round)) {
             const owner = oldL0.find(item => {
                 const range = oldRanges.get(item);
                 return round >= range.start && round <= range.end;
             });
-            mappedGrowthRounds.set(round, !owner ? round : retainedSet.has(owner)
+            mappedSourceRounds.set(round, !owner ? round : retainedSet.has(owner)
                 ? round + roundMap.get(owner) - oldRanges.get(owner).end : null);
         }
-        return mappedGrowthRounds.get(round);
+        return mappedSourceRounds.get(round);
     };
     const precedingGrowth = new Map(), sourceGrowth = new Map();
     for (const item of oldL0) {
         // Read the original transition before restoring growth into the surviving record.
         const previousSourceGrowth = new Map(sourceGrowth);
-        rebaseGrowthStorage(oldGrowthStorage.get(item), mapGrowthRound, null, [], sourceGrowth);
+        rebaseGrowthStorage(oldGrowthStorage.get(item), mapSourceRound, null, [], sourceGrowth);
         if (retainedSet.has(item)) rebaseGrowthStorage(item.postStateSnapshot || item.postStateDelta,
-            mapGrowthRound, precedingGrowth, [], previousSourceGrowth);
+            mapSourceRound, precedingGrowth, [], previousSourceGrowth);
     }
-    rebaseGrowthStorage(memoryData.stateLedger, mapGrowthRound, new Map(precedingGrowth), [], new Map(sourceGrowth));
-    rebaseGrowthStorage(previousState, mapGrowthRound, new Map(precedingGrowth), [], new Map(sourceGrowth));
+    rebaseGrowthStorage(memoryData.stateLedger, mapSourceRound, new Map(precedingGrowth), [], new Map(sourceGrowth));
+    rebaseGrowthStorage(previousState, mapSourceRound, new Map(precedingGrowth), [], new Map(sourceGrowth));
     memoryData.archivePool = retained;
     if (reconcileRawVectorsAfterDeletion(memoryData, previous, current, cutoff, removedCount)) changed = true;
 
@@ -2212,6 +2249,7 @@ export function reconcileMemoryAfterMessageDeletion(
     memoryData.pendingFarHistory = keptPending;
 
     const removedL0 = oldL0.filter(item => !retainedSet.has(item));
+    if (removedL0.length) rebaseArchivedTodos(oldL0, retainedSet, mapSourceRound);
     for (const key of ["farHistory", "fadedHistory"]) {
         const history = memoryData[key];
         if (!(key === "farHistory" ? history?.text : numOr(history?.count, 0) > 0)) continue;
@@ -2799,9 +2837,7 @@ function normalizeStateLedger(value, { preserveLegacyAppearance = false } = {}) 
     return {
         time: asString(source.time, "未知时间"),
         characters,
-        todosAndPromises: normalizeTodoList(
-            Array.isArray(source.todosAndPromises) ? source.todosAndPromises : [],
-        ),
+        todosAndPromises: normalizeTodoList(resolveTodoPeople(source.todosAndPromises, characters)),
     };
 }
 
@@ -2814,111 +2850,34 @@ function hashTodoText(text) {
     return (hash >>> 0).toString(36);
 }
 
-function normalizeTodoItem(item, index, usedIds) {
-    const source = typeof item === "string" ? { text: item } : item;
-    if (!source || typeof source !== "object" || Array.isArray(source)) return null;
-    const text = String(source.text ?? source.title ?? source.content ?? source.task ?? "").trim().slice(0, 300);
-    if (!text) return null;
+// 只用已有稳定键或唯一别名定位人物，不能从待办正文猜测归属。
+export function todoViewerId(characters, name) {
+    const id = typeof name === 'string' ? name.trim() : '';
+    if (!id || !isSafeObjectKey(id) || isPlaceholderCharacterKey(id)) return '';
+    if (Object.hasOwn(characters, id)) return id;
+    if (isGenericCharacterAlias(id)) return '';
+    const matches = Object.entries(characters).filter(([key, info]) =>
+        [...characterAliases(key, info)].some(alias => alias.toLowerCase() === id.toLowerCase()));
+    return matches.length === 1 ? matches[0][0] : matches.length ? '' : id;
+}
 
-    const rawId = typeof source.id === "string" ? source.id.trim() : "";
-    const baseId = /^[A-Za-z0-9_.:-]{1,100}$/.test(rawId)
-        ? rawId
-        : `todo_${hashTodoText(text)}`;
-    let id = baseId;
-    let suffix = 2;
-    while (usedIds.has(id)) {
-        id = `${baseId}_${suffix++}`;
-    }
-    usedIds.add(id);
-
-    const status = String(source.status || "").toLowerCase();
-    const completed = source.completed === true
-        || source.done === true
-        || String(source.completed || "").toLowerCase() === "true"
-        || status === "completed";
-    const completedBy = completed && ["player", "model"].includes(source.completedBy)
-        ? source.completedBy
-        : "";
-    return {
-        id,
-        text,
-        completed,
-        completedRound: completed ? Math.max(0, numOr(source.completedRound, 0)) : 0,
-        completedBy,
+function resolveTodoPeople(items, characters) {
+    if (!Array.isArray(items)) return items;
+    const names = new Map();
+    const resolve = name => {
+        if (typeof name !== 'string') return name;
+        if (!names.has(name)) names.set(name, todoViewerId(characters, name) || name);
+        return names.get(name);
     };
-}
-
-export function normalizeTodoList(value, limit = TODO_LIMIT) {
-    if (!Array.isArray(value)) return [];
-    const usedIds = new Set();
-    const todos = [];
-    for (let index = 0; index < value.length && todos.length < limit; index++) {
-        const todo = normalizeTodoItem(value[index], index, usedIds);
-        if (todo) todos.push(todo);
-    }
-    return todos;
-}
-
-export function pruneExpiredCompletedTodos(value, roundNumber = 0) {
-    const round = Math.max(0, numOr(roundNumber, 0));
-    return normalizeTodoList(value, TODO_LIMIT)
-        .filter(todo => !todo.completed || round <= 0 || todo.completedRound >= round);
-}
-
-function todoMatchKey(text) {
-    return String(text || "").toLowerCase().replace(/\s+/g, "");
-}
-
-export function mergeTodoList(previousValue, incomingValue, roundNumber = 0) {
-    const round = Math.max(0, numOr(roundNumber, 0));
-    const previous = pruneExpiredCompletedTodos(previousValue, round);
-    if (!Array.isArray(incomingValue)) return previous;
-
-    const incoming = normalizeTodoList(incomingValue, TODO_LIMIT);
-    const previousById = new Map(previous.map(todo => [todo.id, todo]));
-    const previousByText = new Map();
-    for (const todo of previous) {
-        const key = todoMatchKey(todo.text);
-        if (key && !previousByText.has(key)) previousByText.set(key, todo);
-    }
-
-    const merged = [];
-    const seen = new Set();
-    const consumedPrevious = new Set();
-    for (const todo of incoming) {
-        const matched = previousById.get(todo.id)
-            || previousByText.get(todoMatchKey(todo.text))
-            || null;
-        if (matched) consumedPrevious.add(matched.id);
-        const next = {
-            id: matched?.id || todo.id,
-            text: todo.text,
-            completed: todo.completed,
-            completedRound: todo.completed
-                ? Math.max(round, todo.completedRound, matched?.completedRound || 0)
-                : 0,
-            completedBy: todo.completed
-                ? (todo.completedBy || matched?.completedBy || "model")
-                : "",
-        };
-        const dedupeKey = next.id || todoMatchKey(next.text);
-        if (seen.has(dedupeKey)) continue;
-        seen.add(dedupeKey);
-        merged.push(next);
-        if (merged.length >= TODO_LIMIT) break;
-    }
-
-    // 模型有时会漏掉仍有效的约定；未明确完成或过期的旧待办要继续保留，
-    // 不能被一次空数组返回静默清空。
-    for (const todo of previous) {
-        if (merged.length >= TODO_LIMIT) break;
-        if (todo.completed || consumedPrevious.has(todo.id)) continue;
-        const idKey = todo.id || todoMatchKey(todo.text);
-        if (seen.has(idKey)) continue;
-        seen.add(idKey);
-        merged.push(todo);
-    }
-    return merged;
+    return items.map(item => {
+        if (!isPlainObject(item)) return item;
+        const todo = { ...item };
+        if (todo.ownerId) todo.ownerId = resolve(todo.ownerId);
+        for (const field of ['participantIds', 'awareIds']) {
+            if (Array.isArray(todo[field])) todo[field] = [...new Set(todo[field].map(resolve))];
+        }
+        return todo;
+    });
 }
 
 function findCharacterKey(previousChars, incomingName, incomingInfo) {
@@ -2967,7 +2926,7 @@ function stableGrowthTargets(entries, characters) {
         ? { ...entry, target: findCharacterKey(characters, entry.target, {}) || entry.target } : entry);
 }
 
-function mergeCharacterRecord(previousName, oldInfo, incoming, incomingName, roundNumber, baseInfo = oldInfo, characters = {}) {
+function mergeCharacterRecord(previousName, oldInfo, incoming, incomingName, roundNumber, baseInfo = oldInfo, characters = {}, storyTime = '') {
     const appearance = mergeCharacterAppearance(oldInfo, incoming);
     const wear = appearance.wear;
     const items = normalizeCharacterItems({
@@ -3042,7 +3001,7 @@ function mergeCharacterRecord(previousName, oldInfo, incoming, incomingName, rou
     const characterMemory = normalizeCharacterMemory({ ...oldInfo, ...incoming });
     const growth = mergeGrowth(stableGrowthTargets(normalizeGrowth(oldInfo?.growth), characters),
         stableGrowthTargets(normalizeGrowth(incoming?.growth, { strict: true }), characters), roundNumber,
-        stableGrowthTargets(normalizeGrowthRemovals(incoming?.growthRemove, { strict: true }), characters));
+        stableGrowthTargets(normalizeGrowthRemovals(incoming?.growthRemove, { strict: true }), characters), storyTime);
     if (growth.length) characterMemory.growth = growth;
     else delete characterMemory.growth;
     return {
@@ -3080,10 +3039,10 @@ export function mergeStateLedger(oldLedger, parsedLedger, roundNumber = 0) {
     const nextChars = next.characters && typeof next.characters === "object" && !Array.isArray(next.characters)
         ? next.characters
         : null;
+    const identityChars = characterIdentityIndex(previousChars, nextChars);
     const mergedTodos = mergeTodoList(
-        previous.todosAndPromises,
-        next.todosAndPromises,
-        roundNumber,
+        resolveTodoPeople(previous.todosAndPromises, identityChars),
+        resolveTodoPeople(next.todosAndPromises, identityChars), roundNumber,
     );
 
     if (!nextChars) {
@@ -3096,7 +3055,6 @@ export function mergeStateLedger(oldLedger, parsedLedger, roundNumber = 0) {
 
     const mergedChars = {};
     const knownChars = { ...previousChars };
-    const identityChars = characterIdentityIndex(previousChars, nextChars);
     const consumedPreviousKeys = new Set();
 
     // 先按稳定身份匹配本轮返回的个体，命中别名时沿用旧键名。
@@ -3118,6 +3076,7 @@ export function mergeStateLedger(oldLedger, parsedLedger, roundNumber = 0) {
             roundNumber,
             matchedKey && Object.prototype.hasOwnProperty.call(previousChars, matchedKey) ? previousChars[matchedKey] : null,
             identityChars,
+            next.time,
         );
         knownChars[previousName] = mergedChars[previousName];
     }
@@ -3249,12 +3208,15 @@ export async function summarizeSingleTurn(settings, memoryData, turnInfo) {
         ? `\n【归档区间起点对应账本时间参考】${intervalTime}`
         : "";
     const archiveTimeSource = `【归档区间时间依据】第 ${roundRange} 轮；时间锚点仅取原文、对应摘要或该区间对应账本中的明示信息，无依据时可省略。${timeAnchorHint}`;
-    working.stateLedger.todosAndPromises = pruneExpiredCompletedTodos(
-        working.stateLedger.todosAndPromises,
-        currentRound,
-    );
+    const promptStateLedger = {
+        ...stateInputLedger,
+        todosAndPromises: pruneExpiredCompletedTodos(
+            stateInputLedger?.todosAndPromises,
+            currentRound,
+        ),
+    };
 
-    const currentStateJson = JSON.stringify(stateInputLedger, null, 2);
+    const currentStateJson = JSON.stringify(promptStateLedger, omitGrowthHistory, 2);
 
     const l0SelectionAndLengthRule = `   - **以后为什么还要记（L0 取舍标准）**：保留关键事件、**末轮结果与最终决定**，以及少量以后能用上的具体细节（如文件名、期限、约定地点、物品/状态关键变化）；普通寒暄或无后续影响的过场动作（如“甲递水，乙喝了”）可略过；若过场中夹带关键事件（如“甲递水时将密信交给乙，乙答应周五前送达”），保留传信方式与期限等关键细节。
    - **篇幅软目标（${summaryWordLimit}，原文信息少就写少，严禁为凑字数注水或逐轮复述）**：完整保留末轮结果；总结不是续写或文学润色，不得升华主题、渲染气氛、揣测心理、添加比喻/隐喻或结尾套话。`;
@@ -3290,6 +3252,7 @@ ${l0SelectionAndLengthRule}
 2. **按重要人物追踪物理状态与长期成长 (characters)**：
    - 仅收录上方人物收录规则允许的个体。重要的无名人物必须注明持续主线作用；背景人物只在摘要中叙述必要事件。
    - importance、importanceReason、named 按实际身份和剧情分量填写；growth 只返回本段有明确依据的新状态或变化项，state 简洁表达当前结果，不追加成长经过。省略的旧成长继续保留；growthRemove 用旧项的 dimension、target、key 精确移除被替代、重复或失效的项，先删除再写入新状态。
+   - ${GROWTH_TRANSITION_RULE}
    - 同一人物沿用上一段账本中的键名；上一段账本中的条目若本段未明确离场，应继续增量更新，不要无故删除。
      * **location**：该个体当前具体所在的地点/房间；只在原文明示当前所在或明确迁移时更新，区分常住地、临时所在和计划目的地。
      * **locationEvidence**：支持本段地点更新的原文短句；没有新证据时沿用旧地点。
@@ -3311,7 +3274,8 @@ ${l0SelectionAndLengthRule}
    - “询问某人……尚未回应”“某事尚未决定是否……”这类细节，除非确实构成关键伏笔，否则不要列入待办。
    - 每条写成独立、可判断是否完成的事项；沿用上一段对象的 id，新条目的 id 使用空字符串。
    - 未完成时 completed=false；本段明确完成的事项 completed=true，下一次归档后会被自动移除。
-   - 最多保留 8 条，按对后续剧情的重要性取舍。不要强行把约定归到某个角色名下。
+   - ${TODO_RULES}
+   - 明确取消或已失效的旧事项沿用 id，分别写 status="cancelled" 或 "expired"，不要推测过期。
 
 请严格按以下 JSON 结构返回：
 {
@@ -3326,7 +3290,7 @@ ${l0SelectionAndLengthRule}
         "importance": "supporting",
         "importanceReason": "已发生的持续主线作用、稳定关系或后续可用事实",
         "named": true,
-        "growth": [{"key":"该方面稳定名称","dimension":"cognition","target":"","state":"简洁的当前判断与选择方式","evidence":"一句简短、可核对的事实或短对话"}],
+        "growth": [{"key":"该方面稳定名称","dimension":"cognition","target":"","before":"变化前状态","state":"简洁的当前判断与选择方式","trigger":"促成改变的事件","time":"明示的剧情时间","evidence":"一句简短、可核对的事实或短对话"}],
         "growthRemove": [],
         "location": "人物最后一次有依据的所在地点，单独提到住处或计划目的地时沿用旧值",
         "locationEvidence": "本段支持地点的原文短句；未变化时沿用旧账本",
@@ -3348,6 +3312,8 @@ ${l0SelectionAndLengthRule}
       {
         "id": "沿用上一段的 id；新条目留空",
         "text": "需要跨轮跟进的重要约定或待办",
+        "ownerId": "主责人物键", "participantIds": [], "awareIds": [],
+        "counterparty": "约定对象", "due": "明确期限", "source": "本段依据",
         "completed": false
       }
     ]
@@ -3456,6 +3422,10 @@ ${dialogueText}
                     parsedStateUpdate = parseStateUpdateJson(JSON.stringify(parsed.stateUpdate));
                     if (parsedStateUpdate.baseRound !== stateBaseRound) throw Error("合并请求的状态基准不匹配");
                     applyStateChanges(stateInputLedger, parsedStateUpdate, currentRound);
+                } else if (!summaryOnly && parsed.stateLedger?.todosAndPromises !== undefined) {
+                    const tasks = parsed.stateLedger.todosAndPromises;
+                    if (!Array.isArray(tasks)) throw Error("待办必须为数组");
+                    for (const task of tasks) validateTodo(task);
                 }
                 break;
             }
@@ -3883,7 +3853,7 @@ export function buildInjectedMemoryPrompt(
         return 0;
     });
     const limitedEntries = entries.slice(0, 200);
-    const primaryKey = primaryName && chars[primaryName] ? primaryName : "";
+    const primaryKey = todoViewerId(chars, primaryName);
     for (const [name, original] of limitedEntries) {
         if (!original) continue;
         const info = { ...original, ...normalizeCharacterItems(original), ...normalizeCharacterAppearance(original) };
@@ -3914,9 +3884,11 @@ export function buildInjectedMemoryPrompt(
             : options.worldSimulation ? "（归档时离场，场外活动可继续发展）" : "（暂离场）";
         const characterIdentity = options.includeGrowthIdentity
             ? `\n    - 账本人物键（更新时沿用）: ${identityJson(name)}` : "";
+        // 关系成长没有公开依据，仅保留当前视角本人的记录。
+        const visibleGrowth = normalizeGrowth(info.growth).filter(entry => entry.dimension !== 'relationship' || (primaryKey && name === primaryKey));
         const growthIdentities = options.includeGrowthIdentity
-            ? normalizeGrowth(info.growth).map(({ key, dimension, target }) => identityJson({ key, dimension, target })) : [];
-        const growthText = formatCharacterGrowth(info, chars).map((entry, index) =>
+            ? visibleGrowth.map(({ key, dimension, target }) => identityJson({ key, dimension, target })) : [];
+        const growthText = formatCharacterGrowth({ growth: visibleGrowth }, chars).map((entry, index) =>
             `\n    - 长期成长·${entry.label}: ${entry.state}`
             + (growthIdentities[index] ? `；更新标识: ${growthIdentities[index]}` : "")
         ).join("");
@@ -3932,10 +3904,19 @@ export function buildInjectedMemoryPrompt(
         });
     }
 
-    const activeTodos = normalizeTodoList(ledger.todosAndPromises)
-        .filter(todo => !todo.completed);
+    const activeTodos = normalizeTodoList(resolveTodoPeople(ledger.todosAndPromises, chars))
+        .filter(todo => isTodoActive(todo) && primaryKey && isTodoKnown(todo, primaryKey));
+    const displayPerson = key => characterDisplayName(key, chars[key]);
     const todoLines = activeTodos.length > 0
-        ? activeTodos.map(todo => `  * 📌 ${todo.text}`).join("\n")
+        ? activeTodos.map(todo => {
+            const details = [todo.ownerId ? '主责：' + displayPerson(todo.ownerId) : '归属待定'];
+            if (todo.participantIds?.length) details.push('参与：' + todo.participantIds.map(displayPerson).join('、'));
+            if (!isTodoInvolved(todo, primaryKey)) details.push(displayPerson(primaryKey) + '仅知情，不参与');
+            if (todo.counterparty) details.push('约定对象：' + todo.counterparty);
+            if (todo.due) details.push('期限：' + todo.due);
+            if (options.includeGrowthIdentity) details.push('id=' + identityJson(todo.id));
+            return '  * 📌 ' + todo.text + '（' + details.join('；') + '）';
+        }).join('\n')
         : "  * 无";
 
     const timelineItems = [];
@@ -4127,10 +4108,9 @@ export function buildNarrativeStoryView(memoryData) {
         lines.push(`🕰 远史编年：\n${farHistoryText}\n`);
     }
 
-    const activeTodos = normalizeTodoList(ledger.todosAndPromises)
-        .filter(todo => !todo.completed);
+    const activeTodos = normalizeTodoList(ledger.todosAndPromises).filter(isTodoActive);
     if (activeTodos.length > 0) {
-        lines.push(`📌 待办与约定事项：\n${activeTodos.map(todo => "  • " + todo.text).join("\n")}\n`);
+        lines.push(`📌 待办与约定事项：\n${activeTodos.map(todo => "  • 【" + (todo.ownerId || "归属待定") + "】" + todo.text).join("\n")}\n`);
     }
 
     lines.push(`📜 剧情时间线脉络（按一问一答轮数）：`);

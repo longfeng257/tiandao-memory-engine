@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import vm from "node:vm";
 import { readFile } from "node:fs/promises";
 import * as engine from "../memory-engine.js";
+import * as cleanup from '../memory-cleanup.js';
 import * as recovery from "../recovery-store.js";
 import * as history from "../history-builder.js";
 import * as hostPrompt from "../host-prompt.js";
@@ -79,7 +80,7 @@ function harness({ renderTimeline = false, nativeSync = false, events = false } 
     };
     installStorage(current);
     const scope = vm.createContext({
-        ...engine, ...recovery, ...history, ...hostPrompt, ...stateProtocol, ...hostPersistence, ...visibility, ...bridge, ...memoryBackup, ...longTermMemory, ...factVectors, createSummaryTaskGate,
+        ...cleanup, ...engine, ...recovery, ...history, ...hostPrompt, ...stateProtocol, ...hostPersistence, ...visibility, ...bridge, ...memoryBackup, ...longTermMemory, ...factVectors, createSummaryTaskGate,
         window: {}, SillyTavern: { getContext: () => current },
         document: { getElementById: id => nodes.get(id) || null },
         FileReader: Reader, confirm: () => true, console,
@@ -99,6 +100,7 @@ function harness({ renderTimeline = false, nativeSync = false, events = false } 
     scope.renderTimeline = renderTimeline;
     scope.nativeSync = nativeSync; scope.registerEvents = events;
     vm.runInContext(source + '\nconst nativeSyncHidden = syncHiddenMessagesState; updateFloatingWidgetUI = () => { if (renderTimeline) renderStoryTimeline(); }; renderRecoveryPoints = () => {}; if (!renderTimeline) renderStoryTimeline = () => {}; if (!nativeSync) syncHiddenMessagesState = () => {}; updateStatusBar = text => messages.push(text); globalThis.api = { scanChatHistory, organizeStoryMemory, runStoryResummarize, resummarizeStoryRange, getPendingBacklog, buildResummarizePlan, resummarizeRoundInPlace, refreshLedgerFromLatestL0, enqueueLiveStateUpdates, enqueuePendingAiTurns, processSingleAiTurn, refreshPromptInjection, retryPendingSummarySave, retryHierarchyMerges, getPendingSummarySave, recoverPendingSummaries, renderStoryRecoveryState, invalidateActiveSummaryWork, syncLegacyHidden: nativeSyncHidden, saveChatMemory, registerMemoryEvents, flushVisibility: () => visibilitySaveQueue, getCachedRoundIndex, interceptor: globalThis.tiandaoMemoryInterceptor, requestSummaryTaskStop, checkpointBeforeChange, importMemoryJsonFile, restoreSelectedRecovery, buildTimelineHtml, buildLedgerHtml, getLedgerFreshness, invalidateRoundIndexCache, updateTodoCompletion, deleteLedgerItem, memoryOperationBusy, clearCurrentChatMemory, saveStoryEntry: window.tiandaoSaveStoryEntry, preview: () => lastInjectionPreview, setScope: value => {storyMemoryScope=value}, setSearch: value => {storySearchQuery=value} }; if (registerEvents) registerMemoryEvents();', scope);
+    vm.runInContext('Object.assign(api, { bindCleanupPanel, cleanup: () => cleanupPreview, selectLedgerCharacter, filterLedger: value => { todoViewFilter = value; } });', scope);
     return { api: scope.api, nodes, readers, messages, current: () => current, switchTo: value => { installStorage(value); current = value; },
         persist: value => persisted.set(contextKey(current), structuredClone(value || current.chatMetadata)),
         emit: (name, ...args) => eventSource.emit(name, ...args), nativeSaves: () => nativeSaves, swipeRefreshes: () => swipeRefreshes,
@@ -1783,7 +1785,87 @@ for (const [enabled, type] of [[false, 'normal'], [true, 'normal'], [true, 'quie
     });
 }
 
-test("character growth shows current states with evidence and rounds collapsed per entry", () => {
+test('ledger compares real saved rounds, skips missing baselines and escapes changed values', () => {
+    const h = harness(), memory = h.current().chatMetadata.tiandao_memory;
+    const overview = () => h.api.buildLedgerHtml(memory).split('<section class="sw-ledger-characters"')[0];
+    assert.match(overview(), /暂无可对比的上次快照/);
+    const first = structuredClone(memory.stateLedger);
+    first.characters.旅人.inventory = ['铜钥匙'];
+    engine.recordStateLedger(memory, { roundNumber: 1, endMessageId: 1 }, first);
+    const second = structuredClone(memory.stateLedger);
+    second.time = '正午';
+    Object.assign(second.characters.旅人, { location: '城外<渡口>', inventory: [], placedItems: ['铜钥匙：石桌'] });
+    engine.recordStateLedger(memory, { roundNumber: 2, endMessageId: 3 }, second);
+    const before = structuredClone(memory);
+    const html = overview();
+    assert.match(html, /R1 → R2 · 4 项变化/);
+    assert.match(html, /<s>清晨<\/s> → <strong>正午/);
+    assert.match(html, /<s>城门<\/s> → 城外&lt;渡口&gt;/);
+    assert.match(html, /移除[\s\S]*随身道具[\s\S]*新增[\s\S]*放置物品/);
+    assert.match(html, /data-ledger-jump="旅人"/);
+    assert.deepEqual(memory, before);
+    memory.stateSync = null;
+    memory.lastProcessedRound = 5;
+    memory.lastProcessedMessageId = 9;
+    memory.archivePool = [{ level: 0, roundRange: '1-3', endMessageId: 5, postStateSnapshot: second }];
+    assert.match(overview(), /R3 → R5 · 无变动/);
+    assert.doesNotMatch(overview(), /铜钥匙|城外/);
+});
+
+test('ledger overview limits new promises, details and scopes to the resolved viewer', () => {
+    const h = harness(), ctx = h.current(), memory = ctx.chatMetadata.tiandao_memory;
+    memory.lastProcessedRound = 1;
+    memory.lastProcessedMessageId = 1;
+    memory.stateLedger.characters.守卫 = { present: false, viewTarget: '不可见目击', viewTargetVisible: false };
+    memory.stateLedger.todosAndPromises = [
+        { id: 'mine', ownerId: '旅人', participantIds: ['守卫'], text: '共同巡城', sourceRound: 1 },
+        { id: 'other', ownerId: '守卫', awareIds: ['旅人'], text: '修城门' },
+        { id: 'private', ownerId: '守卫', text: '私下赴约', source: '私密依据', sourceRound: 1 },
+        { id: 'legacy', text: '旧档待办' },
+    ];
+    const render = () => h.api.buildLedgerHtml(memory).split('<section class="sw-ledger-characters"');
+    const [overview, characters] = render();
+    assert.match(overview, /本轮新立约定 · 1/);
+    assert.match(overview, /3 未完成/);
+    assert.match(overview, /仅知情/);
+    assert.doesNotMatch(overview, /私下赴约|私密依据/);
+    assert.match(characters, /私下赴约/);
+    assert.doesNotMatch(characters, /不可见目击/);
+    h.api.filterLedger('others');
+    const other = render()[0].split('<div class="tiandao-todo-box">')[1];
+    assert.match(other, /修城门/);
+    assert.doesNotMatch(other, /共同巡城|私下赴约|旧档待办/);
+    ctx.chat[0].name = '守卫';
+    const [ambiguous] = render();
+    assert.match(ambiguous, /旧档待办/);
+    assert.doesNotMatch(ambiguous, /共同巡城|修城门|私下赴约|data-todo-scope/);
+});
+
+test('ledger directory selection and comparison survive refresh and reset on chat switch', () => {
+    const h = harness(), ctx = h.current(), memory = ctx.chatMetadata.tiandao_memory;
+    ctx.extensionSettings['tiandao-memory-engine'].relationshipMemory = true;
+    memory.stateLedger.characters.引路人 = { present: false, canonicalName: '沈舟', lastSeenRound: 3 };
+    const html = h.api.buildLedgerHtml(memory);
+    assert.match(html, /当前在场 · 1[\s\S]*暂离场 · 1/);
+    assert.match(html, /data-ledger-card="引路人" hidden/);
+    assert.match(html, /data-character-relations="引路人"/);
+    h.nodes.set('tiandao_widget_body', { scrollTop: 50 });
+    const cards = ['旅人', '引路人'].map(name => ({ dataset: { ledgerCard: name }, parentElement: { prepend() {} },
+        querySelector: () => ({ getAttribute: () => 'true' }) }));
+    const root = { querySelectorAll: selector => selector === '[data-ledger-card]' ? cards : [], querySelector: () => null };
+    h.api.selectLedgerCharacter(root, '引路人', false, false);
+    assert.deepEqual(cards.map(card => card.hidden), [true, false]);
+    h.api.selectLedgerCharacter(root, '', true, false);
+    assert.deepEqual(cards.map(card => card.hidden), [false, false]);
+    const compared = h.api.buildLedgerHtml(memory);
+    assert.match(compared, /data-ledger-person="引路人" aria-pressed="true"/);
+    assert.ok(compared.indexOf('data-ledger-card="引路人"') < compared.indexOf('data-ledger-card="旅人"'));
+    h.switchTo(makeContext('other'));
+    h.current().chatMetadata.tiandao_memory.stateLedger.characters.引路人 = { present: false };
+    assert.match(h.api.buildLedgerHtml(h.current().chatMetadata.tiandao_memory), /data-ledger-card="引路人" hidden/);
+});
+
+test("character growth shows non-relationship transitions with evidence and rounds collapsed per entry", () => {
     const h = harness();
     const memory = h.current().chatMetadata.tiandao_memory;
     memory.stateLedger.characters.旅人.inventory = ["铜钥匙"];
@@ -1791,25 +1873,22 @@ test("character growth shows current states with evidence and rounds collapsed p
         key: "对导师的判断", dimension: "relationship", target: '导师 <林舟> & 同伴', state: '<img src=x onerror="bad()">先核实命令',
         evidence: '明确要求先查 <卷宗> & 再行动 "一起核对"', sourceRound: 7,
     }, {
-        key: "处理承诺", dimension: "values", target: "", state: "先确认代价，再作承诺",
-        evidence: "询问新约定的条件后才同意同行", sourceRound: 12,
+        key: "处理承诺", dimension: "values", target: "", before: "只凭感觉答应", state: "先确认代价，再作承诺",
+        trigger: "询问新约定的条件", time: "第三日", evidence: "询问新约定的条件后才同意同行", sourceRound: 12,
     }];
     const html = h.api.buildLedgerHtml(memory);
-    assert.match(html, /<details class="tiandao-char-growth"><summary>长期成长 · 2 项<\/summary>/);
+    assert.match(html, /<details class="tiandao-char-growth" open><summary>成长轨迹 · 1 项<\/summary>/);
     const entries = [...html.matchAll(/<div class="tiandao-char-growth-entry">([\s\S]*?)<\/details>\s*<\/div>/g)];
-    assert.equal(entries.length, 2);
-    const [firstState, firstEvidence] = entries[0][1].split('<details class="tiandao-char-growth-evidence">');
-    assert.match(firstState, /<b>关系与信任 · 导师 &lt;林舟&gt; &amp; 同伴<\/b>: &lt;img src=x onerror=&quot;bad\(\)&quot;&gt;先核实命令/);
-    assert.doesNotMatch(firstState, /依据：|第 7 轮确认/);
-    assert.match(firstEvidence, /<summary>依据与确认轮次<\/summary>/);
-    assert.match(firstEvidence, /依据：明确要求先查 &lt;卷宗&gt; &amp; 再行动 &quot;一起核对&quot;/);
-    assert.match(firstEvidence, /第 7 轮确认/);
-    const [secondState, secondEvidence] = entries[1][1].split('<details class="tiandao-char-growth-evidence">');
-    assert.match(secondState, /<b>价值与动机<\/b>: 先确认代价，再作承诺/);
-    assert.doesNotMatch(secondState, /依据：|第 12 轮确认/);
-    assert.match(secondEvidence, /依据：询问新约定的条件后才同意同行/);
-    assert.match(secondEvidence, /第 12 轮确认/);
-    assert.doesNotMatch(html, /<img src=x|<卷宗>|<林舟>/);
+    assert.equal(entries.length, 1);
+    const [state, evidence] = entries[0][1].split(/<details class="tiandao-char-growth-evidence" data-fold="[^"]+">/);
+    assert.match(state, /<b>价值与动机 · 处理承诺<\/b>/);
+    assert.match(state, /只凭感觉答应<\/span>\s*<span class="tiandao-growth-arrow"[^>]*>→<\/span>\s*<strong>先确认代价，再作承诺<\/strong>/);
+    assert.match(state, /契机：询问新约定的条件/);
+    assert.match(state, /第三日/);
+    assert.doesNotMatch(state, /依据：|查看依据/);
+    assert.match(evidence, /<summary>查看依据<\/summary>/);
+    assert.match(evidence, /询问新约定的条件后才同意同行/);
+    assert.doesNotMatch(html, /<img src=x|<卷宗>|<林舟>|导师 &lt;/);
     assert.match(html, /随身道具/);
     assert.match(html, /铜钥匙/);
 });
@@ -1822,7 +1901,10 @@ test("character appearance renders body, action and wear on separate rows withou
     });
     const before = structuredClone(memory.stateLedger);
     const html = h.api.buildLedgerHtml(memory);
-    assert.match(html, /<div class="tiandao-char-prop"><b>身体状态<\/b>: 左前臂擦伤已包扎<\/div>\s*<div class="tiandao-char-prop"><b>当前行动<\/b>: 正在核对渡口地图<\/div>\s*<div class="tiandao-char-prop"><b>衣物追踪<\/b><\/div>\s*<div class="tiandao-char-prop"><b>当前穿着<\/b>: 靛蓝外套、灰色长裤<\/div>/);
+    const fields = html.split('<div class="sw-ledger-fields">')[1];
+    assert.deepEqual([...fields.matchAll(/<div class="tiandao-char-prop"><b>([^<]+)<\/b>: ([^<]+)<\/div>/g)].map(([, label, value]) => [label, value]), [
+        ['所在位置', '城门'], ['当前穿着', '靛蓝外套、灰色长裤'], ['身体状态', '左前臂擦伤已包扎'], ['当前行动', '正在核对渡口地图'],
+    ]);
     assert.doesNotMatch(html, /状态行动/);
     assert.deepEqual(memory.stateLedger, before);
 });
@@ -1897,7 +1979,7 @@ test("clothing and item tracking show carried and placed objects separately", ()
     const removedStart = html.indexOf("已脱下/摘下记录");
     const propsStart = html.indexOf("<b>随身道具</b>");
     const placedStart = html.indexOf("<b>放置物品</b>");
-    assert.match(html, /<b>衣物追踪<\/b>/);
+    assert.match(html, /<details class="tiandao-char-removed-section">\s*<summary>已脱下\/摘下记录 · 1<\/summary>/);
     assert.match(html, /<b>当前穿着<\/b>: 深灰色西装/);
     assert.ok(removedStart >= 0 && propsStart > removedStart && placedStart > propsStart);
     assert.match(html.slice(propsStart, placedStart), /铜钥匙：随身携带/);
@@ -2122,6 +2204,83 @@ function storyGapFixture(h, count = 5) {
     engine.normalizeMemoryData(memory);
     const missing = engine.collectMissingAiTurns(ctx.chat, memory);
     return { ctx, memory, missing };
+}
+
+function cleanupFixture() {
+    const h = harness(), { ctx, memory } = hierarchyRetryFixture(h, 1);
+    const note = { from: '阿岚', to: '沈舟', fromKey: '阿岚', toKey: '沈舟', kind: 'debt', topic: '铜印', status: 'active', visibility: 'public', knownBy: [], evidence: '阿岚向沈舟借了铜印。' };
+    ctx.chat[1].mes = note.evidence;
+    memory.archivePool[0].relationNotes = [note, { ...note }];
+    const ui = {};
+    for (const key of ['open', 'panel', 'summary', 'review', 'results', 'apply', 'close']) {
+        const node = { setAttribute() {}, addEventListener(type, callback) { this[type] = callback; },
+            querySelectorAll() { return [{ dataset: { cleanupScope: 'relations' } }]; } };
+        h.nodes.set('tiandao_cleanup_' + key, node);
+        ui[key] = node;
+    }
+    h.api.bindCleanupPanel();
+    return { h, ui, ctx, memory };
+}
+
+test('cleanup preview stays local and a failed save retries the chosen draft with one recovery point', async t => {
+    const { h, ui, ctx, memory } = cleanupFixture();
+    let saves = 0, calls = 0;
+    t.mock.method(globalThis, 'fetch', async () => { calls++; throw Error('unexpected network request'); });
+    ctx.saveMetadata = async () => { if (++saves === 1) throw Error('offline'); };
+    const before = JSON.stringify(memory);
+    ui.open.click();
+    assert.match(ui.results.innerHTML, /阿岚 → 沈舟/);
+    assert.equal(h.api.cleanup().selected.size, 1);
+    ui.close.click();
+    assert.equal(saves, 0);
+    assert.equal(JSON.stringify(memory), before);
+    ui.open.click();
+    await ui.apply.click();
+    assert.equal(JSON.stringify(ctx.chatMetadata.tiandao_memory), before);
+    assert.equal(ctx.chatMetadata.suwei_memory_recovery_v1, undefined);
+    assert.equal(h.api.getPendingSummarySave()?.kind, 'cleanup');
+    assert.equal(await h.api.retryPendingSummarySave(), true);
+    assert.equal(ctx.chatMetadata.tiandao_memory.archivePool[0].relationNotes.length, 1);
+    assert.equal(ctx.chatMetadata.suwei_memory_recovery_v1.length, 1);
+    assert.equal(saves, 2);
+    assert.equal(calls, 0);
+    assert.equal(ui.open.disabled, false);
+});
+
+for (const outcome of ['success', 'edit', 'switch', 'stop', 'invalid']) {
+    test('cleanup request holds no live edits through ' + outcome, async t => {
+        const { h, ui, ctx, memory } = cleanupFixture();
+        const before = JSON.stringify(memory);
+        let saves = 0, calls = 0;
+        ctx.saveMetadata = async () => { saves++; };
+        t.mock.method(globalThis, 'fetch', async (_url, options) => {
+            calls++;
+            const body = JSON.parse(options.body);
+            assert.doesNotMatch(JSON.stringify(body), /l0_summary|第1轮事实/);
+            if (outcome === 'stop') h.api.requestSummaryTaskStop();
+            if (outcome === 'switch') h.switchTo(makeContext('other'));
+            if (outcome === 'edit') ctx.chat[1].mes += '改动';
+            return mergeJsonResponse(outcome === 'invalid' ? '{"l0_summary":"覆盖"}' : '{"archive":{"relationNotes":[]}}');
+        });
+        ui.open.click();
+        await ui.review.click();
+        assert.equal(calls, 1);
+        assert.equal(saves, 0);
+        assert.equal(JSON.stringify(memory), before);
+        assert.equal(ctx.chatMetadata.suwei_memory_recovery_v1, undefined);
+        assert.equal(h.api.memoryOperationBusy(), false);
+        if (outcome === 'success') {
+            assert.equal(h.api.cleanup().plan.calls, 1, h.messages.join('\n'));
+            await ui.apply.click();
+            assert.equal(saves, 1);
+            assert.equal(ctx.chatMetadata.tiandao_memory.archivePool[0].relationNotes.length, 1);
+            assert.equal(ctx.chatMetadata.tiandao_memory.archivePool[0].text, '第1轮事实');
+        } else {
+            assert.equal(h.api.cleanup()?.plan.calls, undefined);
+            if (outcome === 'edit' || outcome === 'switch') await ui.apply.click();
+            assert.equal(saves, 0);
+        }
+    });
 }
 
 function hierarchyTransactionFixture(h, count = 10) {

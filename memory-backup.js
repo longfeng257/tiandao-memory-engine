@@ -2,6 +2,7 @@ import { normalizeMemoryData } from "./memory-engine.js";
 import { normalizeLongTermFacts, normalizeFactVectors } from "./long-term-memory.js";
 import { normalizeCharacterMemory } from "./character-memory.js";
 import { normalizePlaceNotes } from './place-memory.js';
+import { validateTodo } from './todo-memory.js';
 import { normalizeRelationNotes } from './relationship-memory.js';
 import { normalizeWorldNotes, normalizeWorldDecisions } from './world-story.js';
 
@@ -64,22 +65,29 @@ function validateLedger(value, path) {
         const field = `${path}.todosAndPromises`;
         requireValid(Array.isArray(value.todosAndPromises), field);
         for (const todo of value.todosAndPromises) {
-            // Legacy ledgers also stored plain strings and used title/content/task for the text.
-            if (isNonemptyText(todo)) continue;
-            requireValid(isRecord(todo) && isNonemptyText(todo.text ?? todo.title ?? todo.content ?? todo.task), field);
-            for (const key of ["id", "text", "title", "content", "task", "status", "completedBy"]) optional(todo, key, isText, field);
-            for (const key of ["completed", "done"]) optional(todo, key, isBoolean, field);
-            optional(todo, "completedRound", isInt, field);
+            // 旧字符串、文本别名和正式记录使用同一套规则，避免读档时静默截断。
+            try { validateTodo(todo); } catch (error) { throw new Error(field + '：' + error.message); }
         }
     }
 }
 
 function validateStateDelta(value, path, depth = 0, valuePath = []) {
     requireValid(isRecord(value) && depth <= 24, path);
+    // 引擎按整组值保存数组，按对象回放会把旧待办列表变成空对象。
+    if (valuePath.length === 1 && valuePath[0] === 'todosAndPromises') {
+        requireValid(value.t !== 'o', `${path}.todosAndPromises`);
+    }
     if (value.t === "d") {
         requireValid(!owns(value, "v"), path);
     } else if (value.t === "v") {
         requireValid(owns(value, "v"), path);
+        const [root, name, key] = valuePath;
+        if (!valuePath.length) validateLedger(value.v, path);
+        else if (valuePath.length === 1 && ['characters', 'todosAndPromises'].includes(root)) validateLedger({ [root]: value.v }, path);
+        else if (root === 'characters' && valuePath.length === 2) validateLedger({ characters: { [name]: value.v } }, path);
+        else if (root === 'characters' && key === 'growth' && valuePath.length === 3) {
+            validateLedger({ characters: { [name]: { growth: value.v } } }, path);
+        }
         if (valuePath.length === 3 && valuePath[0] === "characters"
             && ["inventory", "placedItems", "removedItemsLock"].includes(valuePath[2])) {
             requireValid(isTextList(value.v), `${path}.${valuePath.join(".")}`);

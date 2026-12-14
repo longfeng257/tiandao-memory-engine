@@ -124,6 +124,26 @@ test("tab arrows, Home/End and click keep one tab stop and exactly one panel vis
     check(0);
 });
 
+test('overview and characters share a panel without hiding the selected view', async () => {
+    const { element, node, ui } = harness();
+    const list = element();
+    const ledger = node('ledger'), archive = node('archive');
+    const tabs = [ledger, ledger, archive].map(panel => {
+        const tab = element();
+        tab.setAttribute('role', 'tab');
+        tab.setAttribute('aria-controls', panel.id);
+        list.appendChild(tab);
+        return tab;
+    });
+    ui.bindWidgetTabs(list);
+    for (const selected of [0, 1, 2, 0]) {
+        await tabs[selected].fire('click');
+        assert.equal(ledger.hidden, selected === 2);
+        assert.equal(archive.hidden, selected !== 2);
+        assert.equal(tabs[selected].getAttribute('aria-selected'), 'true');
+    }
+});
+
 test("model list keyboard traversal, selection, Escape and Tab preserve focus order", async () => {
     const { document, node, ui } = harness();
     const input = node("model", ""), toggle = node("toggle");

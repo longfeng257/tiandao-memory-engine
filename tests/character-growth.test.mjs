@@ -2,8 +2,14 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
     CHARACTER_MEMORY_RULES, normalizeGrowth, normalizeGrowthRemovals, mergeGrowth,
-    normalizeCharacterMemory, formatCharacterGrowth,
+    normalizeCharacterMemory, formatCharacterGrowth, formatGrowthTimeline, rebaseGrowthStorage,
 } from '../character-memory.js';
+import {
+    applyStateChanges, mergeStateLedger, createEmptyMemoryData, recordStateLedger,
+    buildChatMessageFingerprint, reconcileMemoryAfterMessageDeletion, resolveStateLedgerAfterEntry,
+    rollbackMemoryFromMessageIndex,
+} from '../memory-engine.js';
+import { createMemoryBackup, parseMemoryBackup } from '../memory-backup.js';
 
 const growth = (extra = {}) => ({
     key: '对导师的信任', dimension: 'relationship', target: '导师-1',
@@ -227,7 +233,8 @@ test('growth updates and precisely removes tail identities beyond entry 100', ()
     assert.equal(next.length, 124);
     assert.deepEqual(next.slice(0, 120), previous.slice(0, 120));
     assert.equal(next.some(entry => entry.key === previous[120].key), false);
-    assert.deepEqual(next.at(-1), { ...incoming, sourceRound: 8 });
+    const { state, evidence, sourceRound } = previous.at(-1);
+    assert.deepEqual(next.at(-1), { ...incoming, sourceRound: 8, before: state, history: [{ state, evidence, sourceRound }] });
     assert.deepEqual(mergeGrowth(next, [], 9, [selector(incoming)]), next.slice(0, -1));
     assert.deepEqual(previous, growthSeries(125));
 });
@@ -252,6 +259,167 @@ test('101-entry update and removal commands reject atomically even when identiti
         assert.throws(() => mergeGrowth(previous, [{ ...previous[0], state: '新判断' }], 8, removals), /100/);
         assert.equal(JSON.stringify(previous), before);
     }
+});
+
+const decision = (state, extra = {}) => ({
+    key: '求证', dimension: 'cognition', target: '', state, evidence: `决定${state}`, ...extra,
+});
+const timeline = facts => formatGrowthTimeline({ growth: facts });
+
+test('timeline retains reversals, sorts across aspects and keeps the injection view current', () => {
+    const initial = decision('听从安排', { before: '自行安排', trigger: '交接工作', time: '春末' });
+    const first = mergeGrowth([], [initial, growth()], 1);
+    const second = mergeGrowth(first, [decision('坚持核查', { before: '伪造前态', trigger: '发现误报', time: '初夏' })], 3);
+    const third = mergeGrowth(second, [decision('听从安排', { trigger: '失去判断信心' })], 7);
+    const facts = mergeGrowth(third, [decision('成年', { key: '年龄', dimension: 'lifeStage' })], 8);
+    const label = '认知与判断 · 求证';
+    assert.deepEqual(timeline(facts), [
+        { label: '人生阶段', before: '', state: '成年', trigger: '', time: '', evidence: '决定成年', sourceRound: 8 },
+        { label, before: '坚持核查', state: '听从安排', trigger: '失去判断信心', time: '', evidence: '决定听从安排', sourceRound: 7 },
+        { label, before: '听从安排', state: '坚持核查', trigger: '发现误报', time: '初夏', evidence: '决定坚持核查', sourceRound: 3 },
+        { label, before: '自行安排', state: '听从安排', trigger: '交接工作', time: '春末', evidence: '决定听从安排', sourceRound: 1 },
+    ]);
+    assert.deepEqual(formatCharacterGrowth({ growth: facts })[0], {
+        label: '认知与判断', key: '求证', state: '听从安排', evidence: '决定听从安排', sourceRound: 7,
+    });
+    assert.deepEqual(timeline(mergeGrowth(third, [], 9, [selector(initial)])), []);
+    assert.deepEqual(timeline([decision('旧档')])[0], {
+        label, before: '', state: '旧档', trigger: '', time: '', evidence: '决定旧档', sourceRound: 0,
+    });
+});
+
+test('time is explicit, falls back only to a supplied story anchor and never dates unchanged states', () => {
+    const fact = decision('等待确认');
+    const first = mergeGrowth([], [fact], 1, [], '未知时间');
+    assert.equal(timeline(first)[0].time, '');
+    assert.deepEqual(mergeGrowth(first, [fact], 2, [], '次日'), first);
+    const next = mergeGrowth(first, [decision('自行查证')], 3, [], ' 初冬 ');
+    const last = mergeGrowth(next, [decision('共同查证', { time: '冬至' })], 4, [], '冬季');
+    assert.deepEqual(timeline(last).map(row => row.time), ['冬至', '初冬', '']);
+});
+
+for (const mode of ['full', 'incremental']) test(mode + ' accepts echoed history but only local changes create points', () => {
+    const update = (old, facts, round) => {
+        const characters = { 阿岚: { growth: facts } };
+        return mode === 'full' ? mergeStateLedger(old, { characters }, round)
+            : applyStateChanges(old, { version: 1, baseRound: round - 1, changes: { characters } }, round);
+    };
+    const forged = { history: [{ state: '虚构过去', evidence: '伪证', sourceRound: 1 }], sourceRound: 999 };
+    const first = update({}, [decision('独自判断', forged)], 1);
+    const next = update(first, [decision('反复核查', { ...forged, before: '虚构前态', time: '叙事第三天' })], 2);
+    const current = next.characters.阿岚.growth;
+    assert.deepEqual(timeline(current).map(row => [row.before, row.state, row.sourceRound]), [
+        ['独自判断', '反复核查', 2], ['', '独自判断', 1],
+    ]);
+    const echoed = update(next, structuredClone(current), 3);
+    const rephrased = update(echoed, [decision('反复核查', { ...forged, evidence: '再次核查', time: '秋天' })], 4);
+    assert.deepEqual(rephrased.characters.阿岚.growth, current);
+    const changed = update(echoed, [{ ...current[0], ...forged, state: '愿意求援' }], 5);
+    assert.deepEqual(timeline(changed.characters.阿岚.growth).map(row => row.state), ['愿意求援', '反复核查', '独自判断']);
+    for (const field of ['before', 'time', 'trigger']) {
+        assert.throws(() => update(next, [decision('无效', { [field]: [] })], 3), /角色成长/);
+    }
+});
+
+test('strict backup validation checks every nested point and keeps long flat histories', () => {
+    const memory = createEmptyMemoryData();
+    let facts = [];
+    for (let round = 1; round <= 105; round++) facts = mergeGrowth(facts, [decision('判断' + round)], round);
+    memory.stateLedger.characters.阿岚 = { growth: facts };
+    const serialized = JSON.stringify(createMemoryBackup(memory, 'fictional-timeline', 100));
+    assert.deepEqual(parseMemoryBackup(serialized, 'fictional-timeline').memory.stateLedger.characters.阿岚.growth, facts);
+    const entry = facts[0], last = entry.history.at(-1);
+    for (const invalid of [null, 1, {}, [null], [{ ...last, history: [] }], [{ ...last, unknown: 1 }],
+        [{ ...last, time: 2 }], [{ ...last, evidence: '' }], [{ ...last, before: [] }], [{ ...last, trigger: {} }],
+        [{ ...last, sourceRound: -1 }], [{ ...last, sourceRound: 1.2 }], [{ ...last, sourceRound: Number.MAX_SAFE_INTEGER + 1 }],
+        [...entry.history, { ...last, sourceRound: '1' }]]) {
+        const malformed = { ...entry, history: invalid };
+        memory.stateLedger.characters.阿岚.growth = [malformed];
+        assert.throws(() => parseMemoryBackup(JSON.stringify(memory), ''), /角色成长/);
+        assert.equal(normalizeGrowth([malformed])[0].state, entry.state);
+    }
+});
+
+test('malformed history fails backup validation in archived and live replacement deltas', () => {
+    const facts = mergeGrowth(mergeGrowth([], [decision('自行核查')], 1), [decision('共同查证')], 2);
+    facts[0].history[0].sourceRound = -1;
+    const ledger = { characters: { 阿岚: { growth: facts } } };
+    const path = ['characters', '阿岚', 'growth'];
+    for (const [depth, value] of [ledger, ledger.characters, ledger.characters.阿岚, facts].entries()) {
+        const postStateDelta = path.slice(0, depth).reduceRight((child, key) => ({ t: 'o', v: { [key]: child } }), { t: 'v', v: value });
+        const memory = createEmptyMemoryData();
+        memory.archivePool = [{ level: 0, text: '合成事件', roundRange: '2', postStateDelta }];
+        assert.throws(() => parseMemoryBackup(JSON.stringify(memory), ''), /角色成长历史/);
+        memory.archivePool = [];
+        memory.stateSync = { version: 1, base: { round: 0, endMessageId: -1, ledger: {} },
+            entries: [{ round: 2, endMessageId: 3, postStateDelta }] };
+        assert.throws(() => parseMemoryBackup(JSON.stringify(memory), ''), /角色成长历史/);
+    }
+});
+
+test('a lone surviving snapshot drops deleted references and restores the last surviving point', () => {
+    const states = ['自行查证', '听从指示', '自行查证', '先询问同伴'];
+    const facts = states.reduce((old, state, index) => mergeGrowth(old, [decision(state, { time: '第' + index + '天' })], index + 1), []);
+    const rebase = removed => {
+        const ledger = { characters: { 阿岚: { growth: structuredClone(facts) } } };
+        rebaseGrowthStorage(ledger, round => removed.includes(round) ? null : round - removed.filter(n => n < round).length);
+        return formatGrowthTimeline(ledger.characters.阿岚).map(row => [row.sourceRound, row.before, row.state]);
+    };
+    assert.deepEqual(rebase([1, 4]), [[2, '听从指示', '自行查证'], [1, '', '听从指示']]);
+    assert.deepEqual(rebase([2]), [[3, '自行查证', '先询问同伴'], [1, '', '自行查证']]);
+    assert.deepEqual(rebase([1, 2, 3, 4]), []);
+});
+
+test('undoing a removal keeps restored history through later changes to the same aspect', () => {
+    const previous = new Map();
+    let facts = [];
+    for (const [index, state] of ['初始', '被移除', '重建', '变化', '反复'].entries()) {
+        if (index === 1) {
+            facts = mergeGrowth(facts, [], 2, [selector(facts[0])]);
+            continue; // The removal round will be deleted, so only replay surviving records.
+        }
+        facts = mergeGrowth(facts, [decision(state)], index + 1);
+        const ledger = { characters: { 阿岚: { growth: structuredClone(facts) } } };
+        rebaseGrowthStorage(ledger, round => round > 2 ? round - 1 : round, previous);
+    }
+    assert.deepEqual(timeline(previous.get('阿岚')).map(row => [row.before, row.state, row.sourceRound]), [
+        ['变化', '反复', 4], ['重建', '变化', 3], ['初始', '重建', 2], ['', '初始', 1],
+    ]);
+});
+
+for (const snapshot of [true, false]) test('deleting a middle transition relinks surviving ' + (snapshot ? 'snapshots' : 'deltas') + ' after reload', () => {
+    const memory = createEmptyMemoryData(), chat = [];
+    for (const [index, state] of ['独自判断', '盲从', '查验记录'].entries()) {
+        const round = index + 1;
+        chat.push({ is_user: true, mes: '模拟提问' + round }, { is_user: false, mes: '模拟回答' + round });
+        const ledger = mergeStateLedger(memory.stateLedger, {
+            characters: { 阿岚: { growth: [decision(state)] } },
+            todosAndPromises: [{ id: `task_${round}`, text: `记录${round}` }],
+        }, round);
+        recordStateLedger(memory, { endMessageId: round * 2 - 1, roundNumber: round }, ledger);
+        const item = { id: 'transition-' + round, level: 0, text: '模拟事件' + round, roundRange: String(round),
+            startMessageId: index * 2, endMessageId: index * 2 + 1,
+            ...(snapshot || !index ? { postStateSnapshot: structuredClone(ledger) }
+                : { postStateDelta: structuredClone(memory.stateSync.entries.at(-1).postStateDelta) }) };
+        memory.levels[0].push(item);
+        memory.archivePool.push(item);
+        memory.lastProcessedRound = round;
+        memory.lastProcessedMessageId = item.endMessageId;
+    }
+    memory.stateSync = null;
+    const before = buildChatMessageFingerprint(chat);
+    chat.splice(2, 2);
+    reconcileMemoryAfterMessageDeletion(memory, chat, before, buildChatMessageFingerprint(chat));
+    const restored = parseMemoryBackup(JSON.stringify(memory), '').memory;
+    const archived = resolveStateLedgerAfterEntry(restored, restored.archivePool.at(-1));
+    for (const ledger of [restored.stateLedger, archived]) {
+        assert.deepEqual(ledger.todosAndPromises.map(todo => [todo.id, todo.sourceRound]), [['task_1', 1], ['task_3', 2]]);
+        assert.deepEqual(formatGrowthTimeline(ledger.characters.阿岚).map(row => [row.sourceRound, row.before, row.state]), [
+            [2, '独自判断', '查验记录'], [1, '', '独自判断'],
+        ]);
+    }
+    rollbackMemoryFromMessageIndex(restored, 2);
+    assert.deepEqual(formatGrowthTimeline(restored.stateLedger.characters.阿岚).map(row => row.state), ['独自判断']);
 });
 
 test('growth instructions require concise replacement states and explicit precise removal commands', () => {

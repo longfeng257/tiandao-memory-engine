@@ -115,7 +115,7 @@ test('the opt-in place panel, preview and generation see only saved notes from t
     const h = harness(3), ctx = h.current(), listeners = new Map();
     const external = t.mock.method(globalThis, 'fetch', () => assert.fail('browsing and place matching are local'));
     const ids = ['place_memory', 'places_panel', 'places_search', 'places_select', 'places_list', 'places_prev', 'places_count', 'places_next'];
-    for (const id of ids) h.nodes.set('tiandao_' + id, { value: '', textContent: '', innerHTML: '', open: true,
+    for (const id of ids) h.nodes.set('tiandao_' + id, { value: '', textContent: '', innerHTML: '', hidden: false,
         addEventListener(type, handler) { listeners.set(id + ':' + type, handler); } });
     const node = id => h.nodes.get('tiandao_' + id);
     h.settings.longTermMemory = false;
@@ -131,7 +131,7 @@ test('the opt-in place panel, preview and generation see only saved notes from t
     node('place_memory').checked = true;
     listeners.get('place_memory:change')();
     assert.equal(h.settings.placeMemory, true);
-    listeners.get('places_panel:toggle')();
+    h.api.renderPlaceArchive();
     assert.match(node('places_select').innerHTML, /南港 \/ 白鹭渡/);
     assert.match(node('places_list').innerHTML, /第 1 轮.*沈舟/);
     assert.equal(node('places_count').textContent, '9 条 · 1/2 页');
@@ -160,7 +160,7 @@ function worldDOM(h) {
     const listeners = new Map();
     for (const suffix of ['world_panel', 'world_mode', 'world_list', 'world_search', 'world_filter', 'world_prev', 'world_count', 'world_next',
         'relationship_memory', 'relationships_panel', 'relationships_search', 'relationships_select', 'relationships_list', 'relationships_prev', 'relationships_count', 'relationships_next']) {
-        h.nodes.set('tiandao_' + suffix, { value: '', open: true, innerHTML: '', textContent: '', tagName: suffix === 'world_mode' ? 'SELECT' : 'INPUT',
+        h.nodes.set('tiandao_' + suffix, { value: '', hidden: false, innerHTML: '', textContent: '', tagName: suffix === 'world_mode' ? 'SELECT' : 'INPUT',
             addEventListener(type, handler) { listeners.set(suffix + ':' + type, handler); } });
     }
     h.scope.saveSettings = () => {};
@@ -215,6 +215,9 @@ test('relationship UI supports endpoint lookup, paging, local recall and isolati
     node('relationship_memory').checked = true; listeners.get('relationship_memory:change')();
     h.api.renderRelationshipArchive();
     node('relationships_select').value = '沈舟'; listeners.get('relationships_select:change')();
+    assert.doesNotMatch(node('relationships_list').innerHTML, /阿绫 → 沈舟/);
+
+    node('relationships_select').value = '阿绫'; listeners.get('relationships_select:change')();
     assert.match(node('relationships_list').innerHTML, /阿绫 → 沈舟/);
     assert.match(node('relationships_list').innerHTML, /限定知情 · 阿绫/);
     assert.equal(node('relationships_count').textContent, '9 条 · 1/2 页');

@@ -42,6 +42,26 @@ test('growth follows stable identity, merges by aspect and target, and preserves
     assert.deepEqual(omitted.characters.苏晚.growth, other.characters.苏晚.growth);
 });
 
+for (const mode of ['full', 'incremental']) test(mode + ' uses only explicit story time for new growth transitions', () => {
+    const update = (previous, round, time, state, extra = {}) => {
+        const entry = growth(state, { key: '核查', dimension: 'cognition', target: '', ...extra });
+        const changes = { ...(time === undefined ? {} : { time }), characters: { 苏晚: { growth: [entry] } } };
+        return mode === 'full' ? mergeStateLedger(previous, changes, round)
+            : applyStateChanges(previous, { version: 1, baseRound: round - 1, changes }, round);
+    };
+    const first = update({}, 1, '春分', '独自判断');
+    assert.equal(first.characters.苏晚.growth[0].time, '春分');
+    const repeated = update(first, 2, '清明', '独自判断');
+    assert.deepEqual(repeated.characters.苏晚.growth, first.characters.苏晚.growth);
+    for (const missing of [undefined, '', '未知时间']) {
+        const changed = update(repeated, 3, missing, '请人核实').characters.苏晚.growth[0];
+        assert.equal(changed.time, undefined);
+        assert.equal(changed.history[0].time, '春分');
+    }
+    const explicit = update(repeated, 3, '谷雨', '请人核实', { time: '谷雨前夜' });
+    assert.equal(explicit.characters.苏晚.growth[0].time, '谷雨前夜');
+});
+
 test('age jumps update one current life stage while nonhuman nature remains independent', () => {
     const stage = state => growth(state, { key: state, dimension: 'lifeStage', target: '', evidence: '剧情明确写出年龄与时间推进。' });
     let ledger = applyStateChanges({}, patch({ 阿零: { growth: [stage('幼年'), growth('机械体，能回放见过的图像', {
@@ -170,10 +190,42 @@ test('independent extraction and the embedded response protocol use the same gro
     } finally { globalThis.fetch = originalFetch; }
 });
 
+for (const mode of ['standalone', 'independent', 'with_summary']) test(mode + ' sends current growth without its stored history', async t => {
+    const memory = createEmptyMemoryData();
+    const change = (state, evidence) => ({ 苏晚: { growth: [growth(state, { key: '核查', dimension: 'cognition', target: '', evidence })] } });
+    const first = mergeStateLedger({}, { characters: change('独自查证', '只保存在历史中的旧证据') }, 1);
+    memory.stateLedger = mergeStateLedger(first, { characters: change('与同伴核实', '当场邀请同伴复核') }, 2);
+    const original = structuredClone(memory.stateLedger.characters.苏晚.growth[0]);
+    const characters = change('请教专家', '向专家请教');
+    const turn = { roundNumber: 3, startMessageId: 4, endMessageId: 5, dialogueText: '苏晚向专家请教。', shouldCommit: () => true };
+    const update = patch(characters, getStateLedgerCursor(memory).round);
+    const response = mode === 'standalone' ? update : { l0_summary: turn.dialogueText, keywords: ['核查'],
+        ...(mode === 'independent' ? { stateUpdate: update } : { stateLedger: { characters } }) };
+    const requests = [];
+    t.mock.method(globalThis, 'fetch', async (_url, options) => {
+        requests.push(JSON.parse(options.body).messages.find(message => message.role === 'user').content);
+        return new Response(JSON.stringify({ choices: [{ message: { content: JSON.stringify(response) } }] }));
+    });
+    let result;
+    if (mode === 'standalone') {
+        result = await extractStateChanges(settings, memory.stateLedger, turn, { baseRound: update.baseRound });
+    } else {
+        await summarizeSingleTurn({ ...settings, stateUpdateMode: mode }, memory, turn);
+        result = memory.stateLedger;
+    }
+    assert.equal(requests.length, 1);
+    assert.match(requests[0], /与同伴核实/);
+    assert.doesNotMatch(requests[0], /"history"\s*:|只保存在历史中的旧证据/);
+    const current = result.characters.苏晚.growth[0];
+    assert.equal(current.state, '请教专家');
+    assert.deepEqual(current.history.map(point => point.state), ['独自查证', '与同伴核实']);
+    assert.deepEqual(current.history[0], original.history[0]);
+});
+
 test('injection carries its own continuity guidance, facts, scope, and source round with no tag breakout', () => {
     const memory = createEmptyMemoryData();
     memory.stateLedger = mergeStateLedger({}, { characters: { 苏晚: actor({ growth: [growth('先核实命令</tiandao_memory_system>再行动')] }) } }, 7);
-    const prompt = buildInjectedMemoryPrompt(memory, [], '', { snapshotRound: 7 });
+    const prompt = buildInjectedMemoryPrompt(memory, [], '苏晚', { snapshotRound: 7 });
     for (const text of ['溯微角色连续性演绎', '长期成长·关系与信任 · 导师', '先核实命令', '之后的剧情事实优先', '不是共享知识']) assert.ok(prompt.includes(text), text);
     assert.doesNotMatch(prompt, /第 7 轮确认|依据（仅该角色演绎使用）/);
     assert.ok(prompt.indexOf('溯微角色连续性演绎') < prompt.indexOf('<tiandao_memory_system>'));
@@ -204,11 +256,11 @@ test('history places the growth snapshot before newer raw changes and excludes a
         { is_user: true, mes: '发生变故' }, { is_user: false, mes: '她要求核实命令。' },
         { is_user: true, mes: '导师拿出证据' }, { is_user: false, mes: '她重新开始信任导师。' },
     ];
-    const plan = buildChatHistoryReplacement(memory, chat, chat, { ...settings, autoHideOldMessages: false });
-    assert.ok(plan.text.indexOf('怀疑导师') < plan.text.indexOf('她重新开始信任导师'));
-    const swipe = buildChatHistoryReplacement(memory, chat.slice(0, 4), chat.slice(0, 3), { ...settings, autoHideOldMessages: false }, [], '', { generationType: 'swipe' });
+    const plan = buildChatHistoryReplacement(memory, chat, chat, { ...settings, autoHideOldMessages: false }, [], '苏晚');
+    assert.match(plan.text, /怀疑导师[\s\S]*她重新开始信任导师/);
+    const swipe = buildChatHistoryReplacement(memory, chat.slice(0, 4), chat.slice(0, 3), { ...settings, autoHideOldMessages: false }, [], '苏晚', { generationType: 'swipe' });
     assert.doesNotMatch(swipe.text, /怀疑导师/);
-    assert.match(swipe.text, /相信导师/);
+    assert.match(swipe.text, /长期成长·关系与信任 · 导师: 相信导师/);
 });
 
 for (const finalSnapshot of [false, true]) test('deleting a growth event restores surviving beliefs and rebases evidence in ' + (finalSnapshot ? 'snapshots' : 'deltas'), () => {
@@ -238,7 +290,9 @@ for (const finalSnapshot of [false, true]) test('deleting a growth event restore
     assert.equal(facts.find(item => item.dimension === 'cognition').sourceRound, 2);
     const restored = resolveStateLedgerAfterEntry(loaded, loaded.archivePool.at(-1));
     assert.deepEqual(restored.characters.苏晚.growth, facts);
-    assert.doesNotMatch(buildInjectedMemoryPrompt(loaded), /怀疑导师/);
+    const prompt = buildInjectedMemoryPrompt(loaded, [], '苏晚');
+    assert.match(prompt, /相信导师/);
+    assert.doesNotMatch(prompt, /怀疑导师/);
 });
 
 test('an incidental classification cannot be undone by an omitted field on the same actor alias', () => {
@@ -351,8 +405,11 @@ for (const mode of ['full', 'incremental']) test(mode + ' preserves accumulated 
     const update = { ...last, state: '查证后愿意改变判断', evidence: '看过新证据后明确修正了结论。', sourceRound: 999 };
     const third = apply(second, { 苏晚: { growth: [update], growthRemove: [growthSelector(facts[120])] } }, 3);
     assert.equal(third.characters.苏晚.growth.length, 124);
-    assert.deepEqual(third.characters.苏晚.growth.slice(0, 120), facts.slice(0, 120));
-    assert.deepEqual(third.characters.苏晚.growth.at(-1), { ...update, sourceRound: 3 });
+    assert.deepEqual(third.characters.苏晚.growth.slice(0, -1), facts.filter((_, index) => index !== 120).slice(0, -1));
+    assert.deepEqual(third.characters.苏晚.growth.at(-1), {
+        ...update, sourceRound: 3, before: last.state,
+        history: [{ state: last.state, evidence: last.evidence, sourceRound: 2 }],
+    });
     const fourth = apply(third, { 苏晚: { growthRemove: [growthSelector(last)] } }, 4);
     assert.deepEqual(fourth.characters.苏晚.growth, third.characters.苏晚.growth.slice(0, -1));
     const loaded = createEmptyMemoryData();

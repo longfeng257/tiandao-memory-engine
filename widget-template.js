@@ -2,7 +2,7 @@
 export function buildWidgetMarkup() {
     return `
         <button type="button" id="tiandao_widget_pill" class="tiandao-widget-pill" aria-haspopup="dialog" aria-expanded="false" aria-controls="tiandao_widget_card" title="溯微长线记忆引擎 (点击展开/折叠，可任意拖拽)">
-            <span id="tiandao_pill_orb" class="tiandao-pill-orb" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M20.24 12.24a6 6 0 0 0-8.49-8.49L5 10.5V19h8.5z"/><line x1="16" y1="8" x2="2" y2="22"/></svg></span>
+            <span id="tiandao_pill_orb" class="tiandao-pill-orb" aria-hidden="true"><svg viewBox="0 0 24 24"><rect x="5" y="5" width="14" height="14" rx="2"/><path d="M9 9h6v6H9z"/></svg></span>
             <span id="tiandao_widget_badge" class="tiandao-pill-badge">就绪</span>
             <span class="tiandao-pill-dot" aria-hidden="true"></span>
         </button>
@@ -11,14 +11,18 @@ export function buildWidgetMarkup() {
                 <div class="tiandao-dock-telemetry">
                     <div class="tiandao-dock-status-group">
                         <span class="tiandao-dock-dot" aria-hidden="true"></span>
+                        <span id="tiandao_dock_round" class="tiandao-dock-chip" hidden></span>
                         <span id="tiandao_dock_badge" class="tiandao-dock-chip">就绪</span>
+                        <span id="tiandao_dock_time" class="tiandao-dock-time" hidden></span>
                     </div>
                     <button type="button" id="tiandao_widget_close_btn" class="tiandao-card-close" aria-label="关闭溯微看板" title="关闭溯微看板">&times;</button>
                 </div>
                 <div class="tiandao-segmented-control" role="tablist" aria-label="溯微主导航">
-                    <button type="button" id="tiandao_tab_ledger_btn" class="tiandao-segment-btn active" role="tab" aria-label="状态看板" aria-controls="tiandao_tab_ledger_content" aria-selected="true" tabindex="0"><i class="fa-solid fa-book-bookmark" aria-hidden="true"></i><span>看板</span></button>
+                    <button type="button" id="tiandao_tab_ledger_btn" class="tiandao-segment-btn active" role="tab" aria-label="总览" aria-controls="tiandao_tab_ledger_content" aria-selected="true" tabindex="0"><i class="fa-solid fa-book-bookmark" aria-hidden="true"></i><span>总览</span></button>
+                    <button type="button" id="tiandao_tab_characters_btn" class="tiandao-segment-btn" role="tab" aria-label="人物" aria-controls="tiandao_tab_ledger_content" aria-selected="false" tabindex="-1"><i class="fa-solid fa-user-group" aria-hidden="true"></i><span>人物</span></button>
+                    <button type="button" id="tiandao_tab_archive_btn" class="tiandao-segment-btn" role="tab" aria-label="档案" aria-controls="tiandao_tab_archive_content" aria-selected="false" tabindex="-1"><i class="fa-solid fa-compass" aria-hidden="true"></i><span>档案</span><span id="tiandao_review_count" class="tiandao-nav-count" hidden></span></button>
                     <button type="button" id="tiandao_tab_story_btn" class="tiandao-segment-btn" role="tab" aria-label="剧情" aria-controls="tiandao_tab_story_content" aria-selected="false" tabindex="-1"><i class="fa-solid fa-scroll" aria-hidden="true"></i><span>剧情</span></button>
-                    <button type="button" id="tiandao_tab_debug_btn" class="tiandao-segment-btn" role="tab" aria-label="调试" aria-controls="tiandao_tab_debug_content" aria-selected="false" tabindex="-1"><i class="fa-solid fa-bug" aria-hidden="true"></i><span>调试</span></button>
+                    <button type="button" id="tiandao_tab_debug_btn" class="tiandao-segment-btn" role="tab" aria-label="诊断" aria-controls="tiandao_tab_debug_content" aria-selected="false" tabindex="-1"><i class="fa-solid fa-wave-square" aria-hidden="true"></i><span>诊断</span></button>
                     <button type="button" id="tiandao_tab_settings_btn" class="tiandao-segment-btn" role="tab" aria-label="溯微设置" aria-controls="tiandao_tab_settings_content" aria-selected="false" tabindex="-1"><i class="fa-solid fa-sliders" aria-hidden="true"></i><span>设置</span></button>
                 </div>
             </div>
@@ -52,7 +56,7 @@ export function buildWidgetMarkup() {
             </div>
             <div id="tiandao_widget_body" class="tiandao-card-body">
                 <!-- Tab 1: 状态看板 -->
-                <div id="tiandao_tab_ledger_content" class="tiandao-tab-page" role="tabpanel" aria-labelledby="tiandao_tab_ledger_btn">
+                <div id="tiandao_tab_ledger_content" data-view="ledger" class="tiandao-tab-page" role="tabpanel" aria-labelledby="tiandao_tab_ledger_btn">
                     <div id="tiandao_widget_body_inner" class="tiandao-ledger-list">
                         <!-- 动态内容 -->
                     </div>
@@ -95,7 +99,7 @@ export function buildWidgetMarkup() {
                         </div>
                     </div>
                     <details class="tiandao-story-operations">
-                        <summary><i class="fa-solid fa-wand-magic-sparkles" aria-hidden="true"></i> 按轮次整理</summary>
+                        <summary><span class="tiandao-sec-mark" aria-hidden="true"></span><span class="tiandao-sec-title">轮次整理</span></summary>
                         <div class="tiandao-story-range-bar">
                             <div class="tiandao-story-range-fields" role="group" aria-labelledby="tiandao_story_range_label">
                                 <span id="tiandao_story_range_label" class="tiandao-story-range-label">轮次</span>
@@ -120,9 +124,44 @@ export function buildWidgetMarkup() {
                                 <i class="fa-solid fa-arrows-rotate" aria-hidden="true"></i> 重新总结全部
                             </button>
                         </div>
+                        <div class="tiandao-cleanup">
+                            <button type="button" id="tiandao_cleanup_open" class="tiandao-btn tiandao-btn-sm" aria-controls="tiandao_cleanup_panel">重新梳理 · 保留剧情</button>
+                            <section id="tiandao_cleanup_panel" aria-labelledby="tiandao_cleanup_open" hidden>
+                                <p class="tiandao-cleanup-hint">打开或更改范围时自动在本地扫描，不调用 API。长期事实请到「档案 → 事实」处理。</p>
+                                <div class="tiandao-cleanup-scopes" role="group" aria-label="检查范围">
+                                    <label><input type="checkbox" data-cleanup-scope="items" checked />物品</label>
+                                    <label><input type="checkbox" data-cleanup-scope="relations" checked />关系</label>
+                                    <label><input type="checkbox" data-cleanup-scope="characters" />人物</label>
+                                    <label><input type="checkbox" data-cleanup-scope="growth" />成长</label>
+                                    <label><input type="checkbox" data-cleanup-scope="todos" />待办</label>
+                                    <label><input type="checkbox" data-cleanup-scope="places" />地点</label>
+                                    <label><input type="checkbox" data-cleanup-scope="world" />支线</label>
+                                </div>
+                                <p id="tiandao_cleanup_summary" role="status" aria-label="已检查范围、截至轮次及批次数"></p>
+                                <div class="tiandao-cleanup-review">
+                                    <p id="tiandao_cleanup_disclosure" class="tiandao-cleanup-hint">仅在手动启动核对后，才会将所选记录及对应的已归档原文发送至总结 API。</p>
+                                    <button type="button" id="tiandao_cleanup_review" class="tiandao-btn tiandao-btn-sm" aria-describedby="tiandao_cleanup_disclosure">按原文核对</button>
+                                </div>
+                                <div id="tiandao_cleanup_results"></div>
+                                <div class="tiandao-cleanup-actions">
+                                    <button type="button" id="tiandao_cleanup_apply" class="tiandao-btn tiandao-btn-primary tiandao-btn-sm">应用所选</button>
+                                    <button type="button" id="tiandao_cleanup_close" class="tiandao-btn tiandao-btn-sm">放弃预览</button>
+                                </div>
+                            </section>
+                        </div>
                     </details>
-                    <details class="tiandao-story-operations" id="tiandao_places_panel">
-                        <summary>世界档案 · 地点</summary>
+                    <div id="tiandao_story_page_timeline" class="tiandao-story-page"></div>
+                </div>
+
+                <div id="tiandao_tab_archive_content" class="tiandao-tab-page" role="tabpanel" aria-labelledby="tiandao_tab_archive_btn" hidden>
+                    <nav class="tiandao-bookmarks" role="tablist" aria-label="档案分卷书签">
+                        <button type="button" role="tab" id="tiandao_book_places" aria-controls="tiandao_places_panel" class="tiandao-bookmark active" aria-selected="true" tabindex="0">地点</button>
+                        <button type="button" role="tab" id="tiandao_book_relationships" aria-controls="tiandao_relationships_panel" class="tiandao-bookmark" aria-selected="false" tabindex="-1">关系</button>
+                        <button type="button" role="tab" id="tiandao_book_world" aria-controls="tiandao_world_panel" class="tiandao-bookmark" aria-selected="false" tabindex="-1">支线</button>
+                        <button type="button" role="tab" id="tiandao_book_facts" aria-controls="tiandao_facts_panel" class="tiandao-bookmark" aria-selected="false" tabindex="-1">事实</button>
+                    </nav>
+                    <section class="tiandao-story-operations" id="tiandao_places_panel" role="tabpanel" aria-labelledby="tiandao_book_places">
+                        <h3 class="tiandao-book-heading"><span class="tiandao-sec-mark" aria-hidden="true"></span><span class="tiandao-sec-title">地点留痕</span></h3>
                         <input id="tiandao_places_search" type="search" class="tiandao-input tiandao-full-width" aria-label="搜索地点、区域或人物" placeholder="搜索地点、区域或人物" />
                         <select id="tiandao_places_select" class="tiandao-select tiandao-full-width" aria-label="选择地点"></select>
                         <div id="tiandao_places_list"></div>
@@ -131,10 +170,10 @@ export function buildWidgetMarkup() {
                             <span id="tiandao_places_count" class="tiandao-field-caption" role="status"></span>
                             <button type="button" id="tiandao_places_next" class="tiandao-btn tiandao-btn-sm">下一页</button>
                         </div>
-                    </details>
-                    <details class="tiandao-story-operations" id="tiandao_relationships_panel">
-                        <summary>世界档案 · 人物关系</summary>
-                        <input id="tiandao_relationships_search" type="search" class="tiandao-input tiandao-full-width" aria-label="搜索人物或别名" placeholder="搜索人物或别名" />
+                    </section>
+                    <section class="tiandao-story-operations" id="tiandao_relationships_panel" role="tabpanel" aria-labelledby="tiandao_book_relationships" hidden>
+                        <h3 class="tiandao-book-heading"><span class="tiandao-sec-mark" aria-hidden="true"></span><span class="tiandao-sec-title">人物关系</span></h3>
+                        <input id="tiandao_relationships_search" type="search" class="tiandao-input tiandao-full-width" aria-label="搜索人物、关系、事项或依据" placeholder="搜索人物、关系、事项或依据" />
                         <select id="tiandao_relationships_select" class="tiandao-select tiandao-full-width" aria-label="选择人物"></select>
                         <div id="tiandao_relationships_list"></div>
                         <div class="tiandao-action-grid">
@@ -142,9 +181,9 @@ export function buildWidgetMarkup() {
                             <span id="tiandao_relationships_count" class="tiandao-field-caption" role="status"></span>
                             <button type="button" id="tiandao_relationships_next" class="tiandao-btn tiandao-btn-sm">下一页</button>
                         </div>
-                    </details>
-                    <details class="tiandao-story-operations" id="tiandao_world_panel">
-                        <summary>世界剧情 · 离场与支线</summary>
+                    </section>
+                    <section class="tiandao-story-operations" id="tiandao_world_panel" role="tabpanel" aria-labelledby="tiandao_book_world" hidden>
+                        <h3 class="tiandao-book-heading"><span class="tiandao-sec-mark" aria-hidden="true"></span><span class="tiandao-sec-title">幕后支线</span></h3>
                         <label class="tiandao-field-caption" for="tiandao_world_mode">剧情推进方式</label>
                         <select id="tiandao_world_mode" class="tiandao-select tiandao-full-width">
                             <option value="off">关闭剧情推进</option>
@@ -165,9 +204,9 @@ export function buildWidgetMarkup() {
                             <span id="tiandao_world_count" class="tiandao-field-caption" role="status"></span>
                             <button type="button" id="tiandao_world_next" class="tiandao-btn tiandao-btn-sm">下一页</button>
                         </div>
-                    </details>
-                    <details class="tiandao-story-operations" id="tiandao_facts_panel">
-                        <summary>长期事实</summary>
+                    </section>
+                    <section class="tiandao-story-operations" id="tiandao_facts_panel" role="tabpanel" aria-labelledby="tiandao_book_facts" hidden>
+                        <h3 class="tiandao-book-heading"><span class="tiandao-sec-mark" aria-hidden="true"></span><span class="tiandao-sec-title">长期事实</span></h3>
                         <p class="tiandao-field-caption">独立保存已确认事实；人物态度等变化不写入长期事实。拿不准的客观事项只会列入待确认，不会自动注入剧情。</p>
                         <div class="tiandao-card-panel" aria-label="待确认事实">
                             <strong>待确认</strong>
@@ -186,26 +225,25 @@ export function buildWidgetMarkup() {
                             <button type="button" id="tiandao_facts_next" class="tiandao-btn tiandao-btn-sm">下一页</button>
                         </div>
                         <button type="button" id="tiandao_facts_extract" class="tiandao-btn tiandao-btn-sm">从旧历史提取事实</button>
-                    </details>
-                    <div id="tiandao_story_page_timeline" class="tiandao-story-page"></div>
+                    </section>
                 </div>
 
                 <!-- Tab 3: 诊断与运行状态 -->
                 <div id="tiandao_tab_debug_content" class="tiandao-tab-page" role="tabpanel" aria-labelledby="tiandao_tab_debug_btn" hidden>
                     <p id="tiandao_widget_summary_info" class="tiandao-diagnostic-meta"></p>
                     <details class="tiandao-diagnostic-panel">
-                        <summary>状态账本同步</summary>
+                        <summary><span class="tiandao-sec-mark" aria-hidden="true"></span><span class="tiandao-sec-title">账本同步</span></summary>
                         <div id="tiandao_debug_ledger_freshness"></div>
                     </details>
                     <details class="tiandao-diagnostic-panel" id="tiandao_injection_preview">
-                        <summary>聊天记录替换预览</summary>
+                        <summary><span class="tiandao-sec-mark" aria-hidden="true"></span><span class="tiandao-sec-title">注入预览</span></summary>
                         <p id="tiandao_injection_info" class="tiandao-field-caption"></p>
                         <p class="tiandao-field-caption">角色卡、世界书与预设仍由酒馆管理。</p>
                         <textarea id="tiandao_injection_text" class="tiandao-preview-text" readonly aria-label="聊天记录替换文本" spellcheck="false"></textarea>
                         <button type="button" id="tiandao_injection_copy" class="tiandao-btn tiandao-btn-sm">复制聊天记录</button>
                     </details>
                     <details class="tiandao-diagnostic-panel">
-                        <summary>运行统计（本次页面会话）</summary>
+                        <summary><span class="tiandao-sec-mark" aria-hidden="true"></span><span class="tiandao-sec-title">运行统计</span></summary>
                         <p id="tiandao_runtime_stats" class="tiandao-field-caption"></p>
                     </details>
                 </div>
@@ -224,7 +262,8 @@ export function buildWidgetMarkup() {
                         <!-- 核心运行与轮次裁剪 -->
                         <div class="tiandao-card-panel">
                             <div class="tiandao-panel-title">
-                                <i class="fa-solid fa-sliders"></i> 核心运行与轮次裁剪
+                                <span class="tiandao-sec-mark" aria-hidden="true"></span>
+                                <span class="tiandao-sec-title">核心运行</span>
                             </div>
                             <div class="tiandao-control-group">
                                 <label class="tiandao-toggle-row">
@@ -270,7 +309,8 @@ export function buildWidgetMarkup() {
                         <!-- 记忆金字塔与注入设置（自「高级」页移入） -->
                         <div class="tiandao-card-panel">
                             <div class="tiandao-panel-title">
-                                <i class="fa-solid fa-layer-group"></i> 记忆金字塔与提示词注入
+                                <span class="tiandao-sec-mark" aria-hidden="true"></span>
+                                <span class="tiandao-sec-title">层级与状态</span>
                             </div>
                             <div class="tiandao-form-row">
                                 <label class="tiandao-field-label" for="tiandao_l0_merge_mode">L0 归档方式</label>
@@ -308,7 +348,8 @@ export function buildWidgetMarkup() {
 
                         <div class="tiandao-card-panel" id="tiandao_history_retrieval_panel">
                             <div class="tiandao-panel-title">
-                                <i class="fa-solid fa-brain" aria-hidden="true"></i> 历史召回
+                                <span class="tiandao-sec-mark" aria-hidden="true"></span>
+                                <span class="tiandao-sec-title">历史召回</span>
                             </div>
                             <div class="tiandao-input-block">
                                 <label class="tiandao-field-caption" for="tiandao_retrieval_source">召回来源</label>
@@ -330,25 +371,26 @@ export function buildWidgetMarkup() {
                                 <span class="tiandao-toggle-label">启用世界档案 · 地点</span>
                                 <input id="tiandao_place_memory" type="checkbox" class="tiandao-checkbox" />
                             </label>
-                            <p class="tiandao-field-caption">随新归档记录地点和约定。提到地名或别名时本地召回，原文依据可在剧情页查看。</p>
+                            <p class="tiandao-field-caption">随归档记录地点和约定，按地名或别名本地召回。依据见「档案 → 地点」。</p>
                         </div>
                         <div class="tiandao-card-panel">
                             <label class="tiandao-toggle-row">
                                 <span class="tiandao-toggle-label">启用世界档案 · 人物关系</span>
                                 <input id="tiandao_relationship_memory" type="checkbox" class="tiandao-checkbox" />
                             </label>
-                            <p class="tiandao-field-caption">记录关系方向与变化。剧情页可从关系双方反查，公开关系随人物名本地召回。</p>
+                            <p class="tiandao-field-caption">在「档案 → 关系」查看方向与变化。公开关系按人名本地召回。</p>
                             <button type="button" id="tiandao_world_open" class="tiandao-link-btn">设置离场人物与剧情推进</button>
                         </div>
                         <div class="tiandao-card-panel" id="tiandao_long_term_settings">
                             <div class="tiandao-panel-title">
-                                <i class="fa-solid fa-book-open" aria-hidden="true"></i> 长期事实
+                                <span class="tiandao-sec-mark" aria-hidden="true"></span>
+                                <span class="tiandao-sec-title">长期事实</span>
                             </div>
                             <label class="tiandao-toggle-row">
                                 <span class="tiandao-toggle-label">启用独立长期事实</span>
                                 <input id="tiandao_long_term_memory" type="checkbox" class="tiandao-checkbox" />
                             </label>
-                            <p class="tiandao-field-caption">随总结保存，独立于历史召回；旧历史在剧情页提取。</p>
+                            <p class="tiandao-field-caption">随总结保存，独立于历史召回。旧历史在「档案 → 事实」提取。</p>
                             <p id="tiandao_facts_retrieval_status" class="tiandao-field-caption" role="status"></p>
                         </div>
                     </div>
@@ -356,8 +398,9 @@ export function buildWidgetMarkup() {
                     <!-- 设置分页 2 · API -->
                     <div id="tiandao_settings_api" class="tiandao-settings-page" role="tabpanel" aria-labelledby="tiandao_settings_api_tab" hidden>
                         <div class="tiandao-card-panel">
-                            <div class="tiandao-panel-title">
-                                <i class="fa-solid fa-bookmark"></i> 总结 API 配置档案
+                            <div class="tiandao-panel-title" aria-label="总结 API 配置档案">
+                                <span class="tiandao-sec-mark" aria-hidden="true"></span>
+                                <span class="tiandao-sec-title">接口档案</span>
                             </div>
                             <div class="tiandao-api-profile-row">
                                 <select id="tiandao_api_profile_select" class="tiandao-select tiandao-api-profile-select" aria-label="已保存的 API 配置"></select>
@@ -379,7 +422,8 @@ export function buildWidgetMarkup() {
                         <!-- 独立总结 API 设置 -->
                         <div class="tiandao-card-panel">
                             <div class="tiandao-panel-title">
-                                <i class="fa-solid fa-plug-circle-bolt"></i> 独立总结 API 设置 (OpenAI 兼容)
+                                <span class="tiandao-sec-mark" aria-hidden="true"></span>
+                                <span class="tiandao-sec-title">总结 API</span>
                             </div>
 
                             <div class="tiandao-input-block">
@@ -466,7 +510,8 @@ export function buildWidgetMarkup() {
                         </div>
                         <div class="tiandao-card-panel" id="tiandao_embedding_service">
                             <div class="tiandao-panel-title">
-                                <i class="fa-solid fa-vector-square" aria-hidden="true"></i> Embedding · 共用向量接口
+                                <span class="tiandao-sec-mark" aria-hidden="true"></span>
+                                <span class="tiandao-sec-title">向量接口</span>
                             </div>
                             <label class="tiandao-toggle-row">
                                 <span class="tiandao-toggle-label">启用 Embedding</span>
@@ -520,7 +565,8 @@ export function buildWidgetMarkup() {
                     <div id="tiandao_settings_data" class="tiandao-settings-page" role="tabpanel" aria-labelledby="tiandao_settings_data_tab" hidden>
                         <div class="tiandao-card-panel" id="tiandao_vector_index_panel">
                             <div class="tiandao-panel-title">
-                                <i class="fa-solid fa-database" aria-hidden="true"></i> 当前聊天 · 向量索引
+                                <span class="tiandao-sec-mark" aria-hidden="true"></span>
+                                <span class="tiandao-sec-title">向量索引</span>
                             </div>
                             <p id="tiandao_vector_index_status" class="tiandao-field-caption" role="status"></p>
                             <section class="tiandao-index-section" aria-labelledby="tiandao_raw_index_title">
@@ -554,7 +600,8 @@ export function buildWidgetMarkup() {
                         <!-- 记忆维护与数据操作（自「高级」页移入） -->
                         <div class="tiandao-card-panel">
                             <div class="tiandao-panel-title">
-                                <i class="fa-solid fa-wrench"></i> 记忆维护与数据操作
+                                <span class="tiandao-sec-mark" aria-hidden="true"></span>
+                                <span class="tiandao-sec-title">记忆维护</span>
                             </div>
                             <div class="tiandao-action-grid">
                                 <button type="button" id="tiandao_backfill_btn" class="tiandao-btn">
@@ -575,7 +622,7 @@ export function buildWidgetMarkup() {
                         </div>
 
                         <div class="tiandao-card-panel">
-                            <div class="tiandao-panel-title"><i class="fa-solid fa-clock-rotate-left"></i> 自动恢复点</div>
+                            <div class="tiandao-panel-title"><span class="tiandao-sec-mark" aria-hidden="true"></span><span class="tiandao-sec-title">备份恢复</span></div>
                             <select id="tiandao_recovery_select" class="tiandao-select tiandao-full-width" aria-label="选择记忆恢复点"></select>
                             <div class="tiandao-action-grid" style="margin-top:8px;">
                                 <button type="button" id="tiandao_recovery_restore" class="tiandao-btn">恢复所选记忆</button>
@@ -586,7 +633,8 @@ export function buildWidgetMarkup() {
                         <!-- 导入与导出 -->
                         <div class="tiandao-card-panel">
                             <div class="tiandao-panel-title">
-                                <i class="fa-solid fa-file-export"></i> 导入与导出
+                                <span class="tiandao-sec-mark" aria-hidden="true"></span>
+                                <span class="tiandao-sec-title">导入导出</span>
                             </div>
                             <div class="tiandao-action-grid">
                                 <button type="button" id="tiandao_export_json_btn" class="tiandao-btn">
@@ -605,27 +653,101 @@ export function buildWidgetMarkup() {
 
                     <!-- 设置分页 4 · 外观 -->
                     <div id="tiandao_settings_appearance" class="tiandao-settings-page" role="tabpanel" aria-labelledby="tiandao_settings_appearance_tab" hidden>
-                        <div class="tiandao-card-panel">
-                            <div class="tiandao-panel-title">
-                                <i class="fa-solid fa-palette"></i> 界面外观
+                        <div class="tiandao-card-panel tiandao-settings-card">
+                            <div class="tiandao-panel-title tiandao-theme-heading">
+                                <span class="tiandao-sec-mark" aria-hidden="true"></span>
+                                <span class="tiandao-sec-title">主题外观</span>
+                                <span id="tiandao_theme_current" class="tiandao-dock-chip" aria-live="polite">玫瑰花窗</span>
+                                <button type="button" id="tiandao_theme_legacy" class="tiandao-btn tiandao-btn-sm" aria-pressed="false">旧版宋瓷</button>
                             </div>
-                            <div class="tiandao-appearance-preview" aria-hidden="true">
-                                <div class="tiandao-appearance-preview-title">溯微 · 剧情时间线</div>
-                                <div class="tiandao-appearance-preview-copy">第 128 轮 · 雨夜，檐下的灯火仍然亮着。</div>
+                            <div id="tiandao_theme_gallery" class="tiandao-theme-gallery" role="group" aria-label="八款特色主题">
+                                <button type="button" class="tiandao-theme-pick-card active" data-theme-pick="rose" aria-pressed="true">
+                                    <span class="tiandao-theme-pick-head">
+                                        <span class="tiandao-theme-sample-orb" aria-hidden="true"></span>
+                                        <strong>玫瑰花窗</strong>
+                                        <span class="tiandao-theme-check" aria-hidden="true">✓</span>
+                                    </span>
+                                    <span class="tiandao-theme-pick-craft">象牙玻璃 · 莓红玫瑰 · 细铜嵌条</span>
+                                </button>
+                                <button type="button" class="tiandao-theme-pick-card" data-theme-pick="moonveil" aria-pressed="false">
+                                    <span class="tiandao-theme-pick-head">
+                                        <span class="tiandao-theme-sample-orb" aria-hidden="true"></span>
+                                        <strong>月白蝶梦</strong>
+                                        <span class="tiandao-theme-check" aria-hidden="true">✓</span>
+                                    </span>
+                                    <span class="tiandao-theme-pick-craft">月白绢纱 · 雾紫蝶翼 · 银线弦月</span>
+                                </button>
+                                <button type="button" class="tiandao-theme-pick-card" data-theme-pick="emerald" aria-pressed="false">
+                                    <span class="tiandao-theme-pick-head">
+                                        <span class="tiandao-theme-sample-orb" aria-hidden="true"></span>
+                                        <strong>翡翠鎏金</strong>
+                                        <span class="tiandao-theme-check" aria-hidden="true">✓</span>
+                                    </span>
+                                    <span class="tiandao-theme-pick-craft">孔雀翎扇 · 阶梯金线 · 祖母绿切面</span>
+                                </button>
+                                <button type="button" class="tiandao-theme-pick-card" data-theme-pick="threadbook" aria-pressed="false">
+                                    <span class="tiandao-theme-pick-head">
+                                        <span class="tiandao-theme-sample-orb" aria-hidden="true"></span>
+                                        <strong>线装手札</strong>
+                                        <span class="tiandao-theme-check" aria-hidden="true">✓</span>
+                                    </span>
+                                    <span class="tiandao-theme-pick-craft">竹纸朱丝栏 · 包背线装脊 · 书卷宋</span>
+                                </button>
+                                <button type="button" class="tiandao-theme-pick-card" data-theme-pick="starglass" aria-pressed="false">
+                                    <span class="tiandao-theme-pick-head">
+                                        <span class="tiandao-theme-sample-orb" aria-hidden="true"></span>
+                                        <strong>琉璃星夜</strong>
+                                        <span class="tiandao-theme-check" aria-hidden="true">✓</span>
+                                    </span>
+                                    <span class="tiandao-theme-pick-craft">鎏金星象仪 · 幻彩折光边 · 八芒罗盘</span>
+                                </button>
+                                <button type="button" class="tiandao-theme-pick-card" data-theme-pick="washipaper" aria-pressed="false">
+                                    <span class="tiandao-theme-pick-head">
+                                        <span class="tiandao-theme-sample-orb" aria-hidden="true"></span>
+                                        <strong>和纸剪影</strong>
+                                        <span class="tiandao-theme-check" aria-hidden="true">✓</span>
+                                    </span>
+                                    <span class="tiandao-theme-pick-craft">草木纤维纸 · 和纸胶带贴 · 手帐虚线</span>
+                                </button>
+                                <button type="button" class="tiandao-theme-pick-card" data-theme-pick="pudding" aria-pressed="false">
+                                    <span class="tiandao-theme-pick-head">
+                                        <span class="tiandao-theme-sample-orb" aria-hidden="true"></span>
+                                        <strong>奶盐布丁</strong>
+                                        <span class="tiandao-theme-check" aria-hidden="true">✓</span>
+                                    </span>
+                                    <span class="tiandao-theme-pick-craft">香草奶油边 · 焦糖海盐绿 · 小布丁章</span>
+                                </button>
+                                <button type="button" class="tiandao-theme-pick-card" data-theme-pick="grimoire" aria-pressed="false">
+                                    <span class="tiandao-theme-pick-head">
+                                        <span class="tiandao-theme-sample-orb" aria-hidden="true"></span>
+                                        <strong>奥术秘典</strong>
+                                        <span class="tiandao-theme-check" aria-hidden="true">✓</span>
+                                    </span>
+                                    <span class="tiandao-theme-pick-craft">天鹅绒法阵 · 哥特鎏金框 · 圣剑血玉</span>
+                                </button>
                             </div>
-                            <div class="tiandao-form-row">
-                                <label class="tiandao-field-label" for="tiandao_widget_theme">看板主题</label>
-                                <select id="tiandao_widget_theme" class="tiandao-select">
-                                    <option value="starlight">碎梦星河 · 夜间星尘</option>
-                                    <option value="sakura">樱雾晴空 · 软萌云朵</option>
-                                    <option value="matcha">雾抹茶笺 · 点阵手账</option>
-                                    <option value="porcelain">宣纸朱砂 · 东方墨韵</option>
-                                </select>
+                            <select id="tiandao_widget_theme" class="tiandao-select" aria-label="看板主题" hidden>
+                                <option value="rose">玫瑰花窗</option>
+                                <option value="moonveil">月白蝶梦</option>
+                                <option value="emerald">翡翠鎏金</option>
+                                <option value="celadon">宋瓷冰裂</option>
+                                <option value="threadbook">线装手札</option>
+                                <option value="starglass">琉璃星夜</option>
+                                <option value="washipaper">和纸剪影</option>
+                                <option value="pudding">奶盐布丁</option>
+                                <option value="grimoire">奥术秘典</option>
+                            </select>
+                        </div>
+                        <div class="tiandao-card-panel tiandao-settings-card">
+                            <div class="tiandao-panel-title tiandao-theme-heading">
+                                <span class="tiandao-sec-mark" aria-hidden="true"></span>
+                                <span class="tiandao-sec-title">字号排版</span>
+                                <button type="button" id="tiandao_reset_appearance_btn" class="tiandao-btn tiandao-btn-sm">恢复默认外观</button>
                             </div>
                             <div class="tiandao-form-row">
                                 <label class="tiandao-field-label" for="tiandao_font_family">界面字体</label>
                                 <select id="tiandao_font_family" class="tiandao-select">
-                                    <option value="inherit">跟随酒馆</option>
+                                    <option value="inherit">跟随主题</option>
                                     <option value="sans">现代无衬线</option>
                                     <option value="serif">书卷宋体</option>
                                 </select>
@@ -642,10 +764,6 @@ export function buildWidgetMarkup() {
                                     <span>宽松</span>
                                 </div>
                             </div>
-                            <div class="tiandao-panel-divider"></div>
-                            <button type="button" id="tiandao_reset_appearance_btn" class="tiandao-btn tiandao-btn-full">
-                                <i class="fa-solid fa-rotate-left"></i> 恢复默认外观
-                            </button>
                             <div class="tiandao-field-caption tiandao-appearance-hint">
                                 只影响溯微悬浮窗与记忆弹窗，不改变酒馆本身的显示设置。
                             </div>

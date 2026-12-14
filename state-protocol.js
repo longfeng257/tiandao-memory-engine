@@ -100,18 +100,22 @@ export const CURRENT_CHARACTER_STATE_RULES = [
     '同一件衣物沿用稳定名称，穿戴清单中每件写一项，按顿号分隔；衣物颜色、编号等实物差异必须保留。穿脱、转交和重穿要在 wear 与卸下记录中反映本段结束时的最终结果，不能同时把同件物品写为已穿和已脱。',
 ].join('\n');
 
+export const GROWTH_TRANSITION_RULE = '沿用同一维度和 key，state 只写改变后的结果，before 只填有依据的旧状态，trigger 写转折事件，time 写原文明示的剧情时间，evidence 写可核对的原文事实。缺失项留空，不虚构历史。可以动摇、退步或反复。单纯亲疏变化归人物关系，只有影响本人长期判断与行为的变化才记入成长。';
+export const TODO_RULES = '每件约定只写一次，ownerId 为主责人的账本键，participantIds 只列共同参与者，awareIds 只列额外知情者。counterparty 为约定对象，due 为明确期限，source 为简短依据。不默认玩家参与或知情，不用发言署名推测归属。未明确的字段用空字符串或空数组。私下约定不要写入公共摘要。';
+
 export function buildStateUpdateInstruction(baseRound = 0, mainResponse = false) {
     const schema = JSON.stringify({ version: 1, baseRound, changes: {
         time: '仅明确变化时填写', characters: { '沿用账本人物名': {
             canonicalName: '仅正文明确揭示或确认姓名时更新，键名沿用旧档', importance: 'supporting', importanceReason: '仅写值得跨轮追踪的具体剧情依据', named: true,
             present: '正文明确重返当前镜头时为 true，明确离开时为 false；仅提到场外动向时保留原值',
-            growth: [{ key: '沿用该方面的稳定名称', dimension: 'cognition', target: '', state: '简洁的当前判断方式，不追加成长经过', evidence: '一句简短、可核对的事实或短对话' }],
+            growth: [{ key: '沿用该方面的稳定名称', dimension: 'cognition', target: '', before: '变化前状态', state: '简洁的当前判断方式，不追加成长经过', trigger: '促成变化的事件', time: '明示的剧情时间', evidence: '一句简短、可核对的事实或短对话' }],
             growthRemove: [{ key: '需移除的旧项稳定名称', dimension: 'cognition', target: '' }],
             location: '仅变化时填写', locationEvidence: '本段支持新地点的原文短句', addressing: '稳定的自称/说话者对对象称呼关系', addressingEvidence: '本段支持称呼变化的原文对话', bodyStatus: '当前仍有效的身体状态，全部消退时用空字符串清空', statusAndAction: '当前仍在持续的可观察行动，结束时清空', wear: '变化时填写身上实际穿着的完整衣着',
             inventoryAdd: ['新增当前随身物品，格式为稳定名称：当前介绍'], inventoryRemove: ['明确消耗、放下或转交的随身物品名'],
             placedItemsAdd: ['新增或更新的放置物品，格式为稳定名称：具体位置与当前状态'], placedItemsRemove: ['明确取回、消耗或转交的放置物品名'],
             removedItemsLockAdd: ['本段脱下的衣物或摘下的饰品及最新去向'], removedItemsLockRemove: ['明确重穿、重戴或转交的物品名'],
-        } }, todosAdd: ['需要跨轮跟进的约定'], todosComplete: ['已完成约定的原文或 id'],
+        } }, todosAdd: [{ text: '需要跨轮跟进的约定', ownerId: '主责人物键', participantIds: [], awareIds: [], counterparty: '', due: '', source: '剧情依据' }],
+        todosComplete: ['已完成约定的原文或 id'], todosCancel: ['已取消的 id'], todosExpire: ['已失效的 id'],
     } });
     const rules = [
         '状态更新协议：仅记录已经发生的事实，比较提供的状态快照与本段剧情结束状态。',
@@ -128,7 +132,8 @@ export function buildStateUpdateInstruction(baseRound = 0, mainResponse = false)
         CHARACTER_MEMORY_RULES,
         '物品增删使用 inventoryAdd、inventoryRemove、placedItemsAdd、placedItemsRemove；放下/取回时同批次更新来源与目标类别，转交时分别更新双方。重新穿戴时把物品写入 removedItemsLockRemove 并更新 wear；整套换装时 wear 写新衣着即可，上一身脱下的衣物由插件自动清除。',
         '私下所见只写对应角色的 viewTarget，禁止写入其他角色；不推测心理，不写氛围、升华、尚未回应或等待玩家。',
-        'todosAdd 只含值得跨轮跟进的明确约定；todosComplete 沿用已有事项原文或 id。没有变化时 changes 返回 {}。',
+        GROWTH_TRANSITION_RULE, TODO_RULES,
+        'todosAdd 只含值得跨轮跟进的明确约定，更新已有约定附原 id；todosComplete 沿用已有事项 id 或唯一原文。明确取消用 todosCancel，已失效用 todosExpire，均只填 id。没有变化时 changes 返回 {}。',
         'baseRound 必须为 ' + baseRound + '，示例结构中的说明文字不是剧情事实，不得照抄：' + schema,
     ];
     if (mainResponse) rules.push(

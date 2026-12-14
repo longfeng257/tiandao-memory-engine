@@ -28,7 +28,7 @@ function build(f, overrides = {}) {
 
 function growthSnapshot(round) {
     return { time: '第' + round + '轮', characters: {
-        ['人物-' + round]: { canonicalName: '林遥' + round, growth: [{
+        ['人物-' + round]: { canonicalName: '林遥' + round, aliases: ['旅人'], growth: [{
             key: '信任-' + round, dimension: 'relationship', target: '对象-' + round,
             state: '当前判断' + round, evidence: '明确约定' + round, sourceRound: round,
         }] },
@@ -55,10 +55,10 @@ test('growth identity injection keeps stable JSON identities alongside display n
         [target]: { canonicalName: '沈砚' },
     }, todosAndPromises: [] } };
     const before = JSON.stringify(memory), options = { ledgerOnly: true, snapshotRound: 2 };
-    const plain = buildInjectedMemoryPrompt(memory, [], '', options);
-    assert.equal(buildInjectedMemoryPrompt(memory, [], '', { ...options, includeGrowthIdentity: false }), plain);
+    const plain = buildInjectedMemoryPrompt(memory, [], characterKey, options);
+    assert.equal(buildInjectedMemoryPrompt(memory, [], characterKey, { ...options, includeGrowthIdentity: false }), plain);
     assert.deepEqual(readGrowthIdentities(plain), { characterKeys: [], selectors: [] });
-    const prompt = buildInjectedMemoryPrompt(memory, [], '', { ...options, includeGrowthIdentity: true });
+    const prompt = buildInjectedMemoryPrompt(memory, [], characterKey, { ...options, includeGrowthIdentity: true });
     assert.deepEqual(readGrowthIdentities(prompt), {
         characterKeys: [characterKey, target],
         selectors: growth.map(({ key, dimension, target }) => ({ key, dimension, target })),
@@ -74,14 +74,39 @@ test('growth identity injection keeps stable JSON identities alongside display n
         entry.evidence = '冗长证据'.repeat(120);
         entry.sourceRound = 999;
     }
-    assert.equal(buildInjectedMemoryPrompt(verboseMemory, [], '', options), plain);
-    assert.equal(buildInjectedMemoryPrompt(verboseMemory, [], '', { ...options, includeGrowthIdentity: true }), prompt);
+    assert.equal(buildInjectedMemoryPrompt(verboseMemory, [], characterKey, options), plain);
+    assert.equal(buildInjectedMemoryPrompt(verboseMemory, [], characterKey, { ...options, includeGrowthIdentity: true }), prompt);
     for (const match of prompt.matchAll(/(?:账本人物键（更新时沿用）: |；更新标识: )([^\n]+)/g)) {
         assert.doesNotMatch(match[1], /[<>]/);
     }
     assert.equal((prompt.match(/<tiandao_memory_system>/g) || []).length, 1);
     assert.equal((prompt.match(/<\/tiandao_memory_system>/g) || []).length, 1);
     assert.equal(JSON.stringify(memory), before);
+});
+
+test('legacy relationship growth and its selector are private to the owner without hiding other growth', () => {
+    const ledger = growthSnapshot(1);
+    const owner = ledger.characters['人物-1'], target = ledger.characters['对象-1'];
+    owner.aliases.push('同名者');
+    target.aliases = ['同名者'];
+    const judgment = { key: '核实线索', dimension: 'cognition', target: '' };
+    owner.growth.push({ ...judgment, state: '查过原件再决定', evidence: '要求查阅原件' });
+    const relation = { key: '信任-1', dimension: 'relationship', target: '对象-1' };
+    const memory = { stateLedger: ledger };
+    const before = structuredClone(memory);
+    for (const viewer of ['人物-1', '林遥1', '旅人', '沈砚1', '', '未登记者', '同名者']) {
+        const self = ['人物-1', '林遥1', '旅人'].includes(viewer);
+        for (const includeGrowthIdentity of [false, true]) {
+            const prompt = buildInjectedMemoryPrompt(memory, [], viewer, { ledgerOnly: true, includeGrowthIdentity });
+            assert.match(prompt, /长期成长·认知与判断: 查过原件再决定/);
+            if (self) assert.match(prompt, /长期成长·关系与信任 · 沈砚1: 当前判断1/);
+            else assert.doesNotMatch(prompt, /长期成长·关系与信任|当前判断1|明确约定1|信任-1/);
+            const { characterKeys, selectors } = readGrowthIdentities(prompt);
+            assert.deepEqual(characterKeys.sort(), includeGrowthIdentity ? ['人物-1', '对象-1'] : []);
+            assert.deepEqual(selectors, includeGrowthIdentity ? (self ? [relation, judgment] : [judgment]) : []);
+        }
+    }
+    assert.deepEqual(memory, before);
 });
 
 for (const generationType of ['normal', 'swipe', 'continue']) {

@@ -110,7 +110,7 @@ test("a collapsed launcher dragged on desktop stays reachable when the viewport 
 for (const rightward of [false, true]) {
     for (const upward of [false, true]) {
         test(`dragging a ${rightward ? "rightward" : "leftward"}/${upward ? "upward" : "downward"} card follows the pointer and clamps the visible surface`, () => {
-            const h = harness({ width: 1440, height: 1000, left: 650, top: upward ? 800 : 200, rightward, upward });
+            const h = harness({ width: 1440, height: 1000, left: rightward ? 120 : 1200, top: upward ? 850 : 100, rightward, upward });
             h.position();
             const listeners = new Map();
             const handle = {
