@@ -1,12 +1,11 @@
 /* =========================================================
    🌌 溯微 (Suwei) - 悬浮记忆引擎样式表
-   八款主题与旧版宋瓷兼容样式由 <html data-sw-theme> 驱动，
+   八款主题由 <html data-sw-theme> 驱动，
    悬浮窗、状态栏与账本弹窗同步换肤。
    ========================================================= */
 
-/* ---------- 旧版基础变量 · 瓷白精修 (porcelain) ---------- */
-:root,
-:root[data-sw-theme="porcelain"] {
+/* ---------- 通用基础变量 ---------- */
+:root {
     --sw-app-font: inherit;
     --sw-app-serif: "Songti SC", "Noto Serif SC", serif;
     --sw-accent: #2f6b61;
@@ -2212,82 +2211,6 @@
     --sw-accent-bright: #ffe7a6;
 }
 
-/* ---------- 旧版宋瓷冰裂 · 青釉朱砂印 (celadon) ---------- */
-:root[data-sw-theme="celadon"],
-:root[data-sw-theme="porcelain"] {
-    --sw-theme-font: -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif;
-    --sw-heading-font: "Songti SC", "Noto Serif CJK SC", "STSong", serif;
-    --sw-surface: #eaf0ed;
-    --sw-surface-2: #dfeae5;
-    --sw-panel-bg: rgba(249, 252, 250, 0.94);
-    --sw-panel-elev: #d0dfd9;
-    --sw-header-bg: rgba(226, 236, 231, 0.93);
-    --sw-tabwell: #dfeae5;
-    --sw-tab-active-bg: #f9fcfa;
-    --sw-ink: #1c2b28;
-    --sw-ink-2: #384d48;
-    --sw-ink-muted: #4f6660;
-    --sw-text: #1c2b28;
-    --sw-text-soft: #384d48;
-    --sw-muted: #4f6660;
-    --sw-placeholder: #627a73;
-    --sw-line: rgba(59, 110, 100, 0.18);
-    --sw-line-strong: rgba(59, 110, 100, 0.36);
-    --sw-accent: #31685e;
-    --sw-accent-bright: #214d45;
-    --sw-accent-fg: #ffffff;
-    --sw-accent-soft: rgba(49, 104, 94, 0.12);
-    --sw-accent-line: rgba(49, 104, 94, 0.28);
-    --sw-accent-tint: rgba(49, 104, 94, 0.1);
-    --sw-seal: #b84435;
-    --sw-seal-soft: rgba(184, 68, 53, 0.12);
-    --sw-ok: #2b7553;
-    --sw-status-bg: #e3efe9;
-    --sw-status-err: #b84435;
-    --sw-status-err-bg: #f9e8e5;
-    --sw-warn-text: #b84435;
-    --sw-warn-bg: #f9e8e5;
-    --sw-banner-bg: #e3ede8;
-    --sw-banner-border: rgba(59, 110, 100, 0.28);
-    --sw-input-bg: #ffffff;
-    --sw-input-border: rgba(59, 110, 100, 0.26);
-    --sw-input-radius: 8px;
-    --sw-btn-bg: #dfeae5;
-    --sw-btn-border: rgba(59, 110, 100, 0.24);
-    --sw-btn-text: #1c2b28;
-    --sw-btn-hover-bg: #d0dfd9;
-    --sw-chip-bg: #dfeae5;
-    --sw-chip-border: rgba(59, 110, 100, 0.22);
-    --sw-chip-text: #384d48;
-    --sw-chip-sel-bg: rgba(49, 104, 94, 0.14);
-    --sw-chip-sel-border: #31685e;
-    --sw-chip-sel-text: #214d45;
-    --sw-info-text: #2b5f56;
-    --sw-info-bg: #e4efeb;
-    --sw-info-border: rgba(49, 104, 94, 0.24);
-    --sw-primary-bg: #31685e;
-    --sw-primary-text: #ffffff;
-    --sw-bg-pattern:
-        url("data:image/svg+xml,%3Csvg width='120' height='120' viewBox='0 0 120 120' xmlns='http://www.w3.org/2000/svg'%3E%3Cpath d='M0 35 L42 18 L76 48 L120 28 M42 18 L38 0 M76 48 L64 95 L120 108 M64 95 L18 120 M0 82 L32 68 L64 95' stroke='%233b6e64' stroke-opacity='0.075' stroke-width='1' fill='none'/%3E%3C/svg%3E"),
-        radial-gradient(circle at 12% 10%, rgba(114, 166, 154, 0.2), transparent 48%),
-        radial-gradient(circle at 88% 90%, rgba(184, 74, 57, 0.08), transparent 45%);
-    --sw-bg-pattern-size: 120px 120px, 100% 100%, 100% 100%;
-    --sw-shell-radius: 14px;
-    --sw-pill-radius: 99px;
-    --sw-card-radius: 12px;
-    --sw-btn-radius: 8px;
-    --sw-card-shadow: 0 3px 10px rgba(28, 43, 40, 0.05), inset 0 1px 0 #ffffff;
-    --sw-shell-shadow: 0 24px 58px rgba(18, 32, 29, 0.32), inset 0 1px 0 rgba(255, 255, 255, 0.9);
-    --sw-cap-bg: linear-gradient(135deg, #f6faf8, #dce8e2);
-    --sw-cap-fg: #1c2b28;
-    --sw-cap-bd: rgba(49, 104, 94, 0.38);
-    --sw-cap-shadow: 0 6px 20px rgba(28, 43, 40, 0.2);
-    --sw-cap-orb-bg: #31685e;
-    --sw-cap-orb-fg: #ffffff;
-    --sw-cap-orb-glow: none;
-    --sw-cap-dot: #2b7553;
-}
-
 /* ---------- 2. 线装手札 · 竹纸朱丝栏 (threadbook) ---------- */
 :root[data-sw-theme="threadbook"],
 :root[data-sw-theme="journal"],
@@ -2966,22 +2889,6 @@
 :root[data-sw-theme="emerald"] :is(.tiandao-segment-btn.active, .tiandao-dock-btn.active, .tiandao-btn-primary) { color: var(--sw-accent-fg); background: linear-gradient(115deg,#d9ac5b,#fae4a4 45%,#deb567); box-shadow: inset 0 0 0 2px #76501e66; }
 :root[data-sw-theme="emerald"] :is(.tiandao-widget-pill, .tiandao-pill-orb) { border-radius: 6px; }
 
-/* 1. 宋瓷冰裂专属工艺：温润顶釉 + 朱砂小方印 */
-:root[data-sw-theme="celadon"] :is(.tiandao-card-panel, .tiandao-settings-card, .tiandao-char-card, .tiandao-todo-box),
-:root[data-sw-theme="porcelain"] :is(.tiandao-card-panel, .tiandao-settings-card, .tiandao-char-card, .tiandao-todo-box) {
-    border-top: 1px solid rgba(255, 255, 255, 0.95);
-}
-:root[data-sw-theme="celadon"] .tiandao-sec-mark,
-:root[data-sw-theme="celadon"] .tiandao-pagecap::before,
-:root[data-sw-theme="porcelain"] .tiandao-sec-mark,
-:root[data-sw-theme="porcelain"] .tiandao-pagecap::before {
-    width: 12px;
-    height: 12px;
-    border-radius: 2px;
-    border: 1.5px solid var(--sw-seal, #b84435);
-    background: radial-gradient(var(--sw-seal, #b84435) 0 38%, rgba(184, 68, 53, 0.14) 42% 100%);
-}
-
 /* 2. 线装手札专属工艺：古籍包背线装书脊 + 朱丝双线内框 + 竖排书卷夹签 */
 :root[data-sw-theme="threadbook"] .tiandao-widget-card {
     border: 2px solid #7d4e38;
@@ -3265,11 +3172,6 @@
 #tiandao_widget_theme[hidden] { display: none; }
 .tiandao-theme-heading { flex-wrap: wrap; }
 .tiandao-theme-heading .tiandao-btn { margin-inline-start: auto; order: 1; }
-#tiandao_theme_legacy[aria-pressed="true"] {
-    color: var(--sw-chip-sel-text);
-    background: var(--sw-chip-sel-bg);
-    border-color: var(--sw-chip-sel-border);
-}
 .tiandao-settings-card:has(.tiandao-theme-gallery) {
     flex-shrink: 0;
     container-type: inline-size;
@@ -3567,8 +3469,15 @@
 }
 
 .tiandao-cleanup {
-    padding: 9px;
-    border-top: 1px solid var(--sw-line);
+    grid-column: 1 / -1;
+    grid-row: 1;
+    min-width: 0;
+    margin-bottom: 10px;
+}
+
+.tiandao-cleanup :is(button, input, summary):focus-visible {
+    outline: 2px solid var(--sw-accent);
+    outline-offset: 2px;
 }
 
 #tiandao_cleanup_panel {
@@ -3585,6 +3494,25 @@
 .tiandao-cleanup input[type="checkbox"] { width: 16px; height: 16px; accent-color: var(--sw-accent); cursor: pointer; }
 .tiandao-cleanup .tiandao-btn:disabled { cursor: default; opacity: .55; }
 
+.tiandao-cleanup-range {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+}
+.tiandao-cleanup-fields, .tiandao-cleanup-pages {
+    display: grid;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+}
+.tiandao-cleanup-fields {
+    flex: 1 1 16em;
+    grid-template-columns: auto minmax(0, 1fr) auto minmax(0, 1fr);
+}
+.tiandao-cleanup-fields input[type=number] { min-width: 0; width: 100%; text-align: center; }
+.tiandao-cleanup-pages { flex: 1 1 14em; grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.tiandao-cleanup-pages .tiandao-btn { min-width: 0; margin: 0; padding-inline: 4px; }
 .tiandao-cleanup-scopes {
     display: grid;
     grid-template-columns: repeat(auto-fit, minmax(min(5.5em, 100%), 1fr));
@@ -3654,7 +3582,7 @@
 .tiandao-cleanup-warnings > summary { font-weight: 600; cursor: pointer; }
 
 @media (max-width: 600px) {
-    .tiandao-story-operations .tiandao-cleanup .tiandao-btn, .tiandao-cleanup-scopes label { min-height: 42px; }
+    .tiandao-widget-card .tiandao-cleanup .tiandao-btn, .tiandao-cleanup-scopes label { min-height: 42px; }
     .tiandao-cleanup .tiandao-btn { width: 100%; font-size: .94em; }
     .tiandao-cleanup-actions .tiandao-btn { flex: 1 1 7em; }
 }
@@ -4044,7 +3972,7 @@
 .tiandao-story-entry .tiandao-entry-meta { flex-wrap: wrap; }
 .tiandao-tab-page:is(#tiandao_tab_settings_content, #tiandao_tab_debug_content) { max-width: 920px; margin-inline: auto; }
 #tiandao_tab_archive_content { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: start; }
-.tiandao-bookmarks { grid-column: 2; grid-row: 1; display: flex; flex-direction: column; gap: 6px; position: sticky; top: 0; padding-block: 10px; }
+.tiandao-bookmarks { grid-column: 2; grid-row: 2; display: flex; flex-direction: column; gap: 6px; position: sticky; top: 0; padding-block: 10px; }
 .tiandao-bookmark {
     cursor: pointer;
     border: 1px solid var(--sw-line-strong);
@@ -4063,7 +3991,7 @@
 #tiandao_tab_archive_content .tiandao-story-operations {
     display: grid;
     grid-column: 1;
-    grid-row: 1;
+    grid-row: 2;
     gap: 12px;
     grid-template-columns: minmax(0,1fr) minmax(0,1fr);
     border-radius: var(--sw-card-radius);
@@ -4254,4 +4182,113 @@
     .sw-ledger-fields { grid-template-columns: minmax(0, 1fr); }
     .sw-ledger-change { grid-template-columns: auto minmax(0, 1fr); }
     .sw-ledger-change > :last-child { grid-column: 1 / -1; }
+}
+
+/* 脉络 · 归档记录与今昔对照 */
+.sw-narrative {
+    color: var(--sw-text);
+    line-height: 1.65;
+    overflow-wrap: anywhere;
+    container: sw-narrative / inline-size;
+}
+.sw-narrative-tools {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px 10px;
+    margin-block-end: 8px;
+    font-variant-numeric: tabular-nums;
+}
+.sw-narrative-tools .tiandao-select {
+    flex: 1 1 14em;
+    min-width: 0;
+    max-width: 100%;
+    min-height: 40px;
+    font: inherit;
+}
+.sw-narrative h4 {
+    margin: 0 0 6px;
+    color: inherit;
+    font: 600 1.06em/1.6 var(--sw-heading-font);
+}
+.sw-narrative-badge {
+    display: inline-block;
+    padding: 1px 7px;
+    margin-inline-end: 8px;
+    border-radius: var(--sw-btn-radius);
+    background: var(--sw-chip-sel-bg);
+    color: var(--sw-chip-sel-text);
+    font-size: .9em;
+}
+.sw-narrative-main { display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; }
+.sw-narrative-row { min-width: 0; padding-inline-start: 10px; border-inline-start: 2px solid var(--sw-accent-line); }
+.sw-narrative-meta { color: var(--sw-ink-2); font-size: .94em; }
+.sw-narrative > .sw-narrative-meta { margin-block-end: 10px; }
+.sw-narrative details { margin-block-start: 8px; border-top: 1px solid var(--sw-line); }
+.sw-narrative details .sw-narrative-row + .sw-narrative-row { margin-block-start: 12px; }
+.sw-narrative summary { cursor: pointer; padding-block: 8px; min-height: 44px; box-sizing: border-box; }
+.sw-narrative summary:hover { background: var(--sw-btn-hover-bg); }
+.sw-narrative :is(summary, select) { transition: none; }
+.sw-narrative :is(summary, select):focus { outline: 2px solid var(--sw-accent); outline-offset: 2px; }
+@container sw-narrative (min-width: 480px) {
+    .sw-narrative-main:has(> :nth-child(2)) { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .sw-narrative-main > .sw-narrative-row:nth-child(3) { grid-column: 1 / -1; }
+}
+@container sw-narrative (max-width: 400px) {
+    .sw-narrative-tools .tiandao-select { order: 1; flex-basis: 100%; min-height: 44px; }
+    .sw-narrative-tools [role="status"] { margin-inline-start: auto; }
+}
+
+/* Personal and world timelines share one reading axis. */
+.sw-narrative:is([data-view="timeline"], [data-view="chronicle"]) article {
+    position: relative;
+    margin-inline-start: 16px;
+}
+.sw-narrative:is([data-view="timeline"], [data-view="chronicle"]) article::before {
+    content: '';
+    position: absolute;
+    inset: 20px auto auto -15px;
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--sw-accent);
+}
+.sw-narrative:is([data-view="timeline"], [data-view="chronicle"]) article:not(:last-child)::after {
+    content: '';
+    position: absolute;
+    inset: 29px auto -26px -12px;
+    border-inline-start: 1px solid var(--sw-accent-line);
+}
+.sw-narrative .sw-relation-edge {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1.45fr) minmax(0, 1fr);
+    align-items: center;
+    gap: 8px;
+    text-align: center;
+}
+.sw-relation-edge button {
+    min-width: 0;
+    min-height: 44px;
+    margin: 0;
+    padding: 4px 6px;
+    color: var(--sw-text);
+    font: inherit;
+    white-space: normal;
+    overflow-wrap: anywhere;
+    background: var(--sw-panel-bg);
+    border: 1px solid var(--sw-accent-line);
+    border-radius: var(--sw-btn-radius);
+    cursor: pointer;
+    transition: none;
+}
+.sw-relation-edge button:hover { background: var(--sw-btn-hover-bg); }
+.sw-relation-edge button[aria-pressed="true"] { background: var(--sw-chip-sel-bg); color: var(--sw-chip-sel-text); border-color: var(--sw-accent); }
+.sw-relation-edge button:focus-visible { outline: 2px solid var(--sw-accent); outline-offset: 2px; }
+.sw-relation-edge > span { font: 500 .9em/1.45 var(--sw-heading-font); }
+.sw-relation-arrow { display: flex; align-items: center; color: var(--sw-accent-bright); font: 1.4em/1 system-ui; }
+.sw-relation-arrow::before { content: ''; flex: 1; border-top: 1px solid currentColor; margin-inline-end: -.17em; }
+@container sw-narrative (max-width: 285px) {
+    .sw-narrative .sw-relation-edge { grid-template-columns: minmax(0, 1fr); gap: 4px; }
+    .sw-relation-arrow { display: inline-block; transform: rotate(90deg); margin-inline-start: 6px; vertical-align: middle; }
+    .sw-relation-arrow::before { display: none; }
 }

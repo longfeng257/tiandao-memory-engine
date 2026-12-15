@@ -173,19 +173,23 @@ function scanTopics(memory, entries, rows, warnings) {
     }
 }
 
-export function scanArchiveCleanup(memory, scopes, rows, warnings) {
-    const entries = list(memory.archivePool).filter(entry => entry?.level === 0).sort((a, b) => a.endMessageId - b.endMessageId);
+export function scanArchiveCleanup(memory, scopes, rows, warnings, pool = memory.archivePool, includeLive = true) {
+    const entries = list(pool).filter(entry => entry?.level === 0).sort((a, b) => a.endMessageId - b.endMessageId);
     for (const field of selected(scopes)) for (const entry of entries) {
         duplicates(rows, archiveTarget(memory, entry, field), note => note && (field.scope !== 'world' || note.kind === 'observed'));
     }
     if (scopes.has('relations')) {
-        scanGrowth(memory, rows);
+        if (includeLive) scanGrowth(memory, rows);
         scanTopics(memory, entries, rows, warnings);
     }
 }
 
+// Legacy review suggestions do not describe an audience or separate story clocks.
+// Keep these records intact instead of applying a partial correction that loses scope.
+const scopedWorld = note => note.actorType === 'faction' || note.occurredAt || note.knownAt || note.channel
+    || note.knownBy?.length || note.knownIn?.length;
 function editable(field, note) {
-    return note && (field.scope !== 'world' || (note.kind === 'observed' && note.decision === 'accepted'));
+    return note && (field.scope !== 'world' || (note.kind === 'observed' && note.decision === 'accepted' && !scopedWorld(note)));
 }
 
 function hints(memory, entry, field) {
@@ -228,7 +232,7 @@ export function archiveCleanupRequest(memory, entry, scopes) {
 // Reuse the persistence validator without its random model-id generator. The caller
 // cannot choose an id, change a decision or turn a proposal into an observation.
 function observation(raw, old, entry, sourceText, ledger, owners) {
-    if (raw.kind !== 'observed' || typeof raw.actor !== 'string' || !sourceText.includes(raw.actor.trim())) return;
+    if (scopedWorld(raw) || raw.kind !== 'observed' || typeof raw.actor !== 'string' || !sourceText.includes(raw.actor.trim())) return;
     const actor = person(owners, raw.actor.trim());
     if (!actor || !Object.hasOwn(ledger, actor) || (old && old.actor !== actor)) return;
     const [note] = normalizeWorldNotes([{ ...raw, actor, id: old?.id ?? 'new', decision: 'accepted' }], { sourceText });
@@ -271,7 +275,9 @@ function protectedChange(entry, field, old, note, owners) {
     }
     if (note.visibility === 'limited' || note.visibility === 'hidden') return false;
     return relations.some(item => item.visibility === 'limited' && overlaps(item.evidence, note.evidence))
-        || list(entry.worldNotes).some(item => item.visibility === 'hidden' && overlaps(item.evidence, note.evidence));
+        || list(entry.worldNotes).some(item => ((item.visibility === 'hidden' || scopedWorld(item)) && overlaps(item.evidence, note.evidence))
+            || (field.scope === 'world' && scopedWorld(item) && item.actor === note.actor && fold(item.thread) === fold(note.thread)))
+        || list(entry.narrativeNotes).some(item => item.visibility === 'private' && overlaps(item.evidence, note.evidence));
 }
 
 function equivalent(field, a, b) {

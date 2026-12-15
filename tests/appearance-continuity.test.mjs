@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
-    normalizeCharacterAppearance, normalizeCharacterItems, mergeStateLedger, applyStateChanges,
+    normalizeCharacterAppearance, normalizeCharacterItems, mergeStateLedger, applyStateChanges, formatWearText, formatRemovedItem,
     createEmptyMemoryData, normalizeMemoryData, recordStateLedger, getStateLedgerCursor,
     getStateLedgerAtMessage, rollbackMemoryFromMessageIndex, resolveStateLedgerAfterEntry,
     buildInjectedMemoryPrompt, buildNarrativeStoryView, summarizeSingleTurn, DEFAULT_SETTINGS,
@@ -375,6 +375,58 @@ test('a failed manual save restores the previous storage chain after a current-s
     assert.equal(getStateLedgerAtMessage(memory, 1).ledger.characters.林舟.bodyStatus, '');
     memory.stateLedger = old; restoreLatestL0StateStorage(capture);
     assert.equal(getStateLedgerAtMessage(reload(memory), 1).ledger.characters.林舟.bodyStatus, '手腕疼痛');
+});
+
+test('legacy clothing uses colon labels only at presentation boundaries', async t => {
+    const memory = createEmptyMemoryData();
+    memory.stateLedger = initial();
+    const person = memory.stateLedger.characters.林舟;
+    person.wear = '白衬衫（袖口卷起，领口敞开）、黑裤(裤脚沾泥)';
+    person.removedItemsLock = ['外套（毛呢）（已脱下）', '眼镜(放在桌上)(已摘下)', '围巾：交给许宁（已脱下/摘下）'];
+    const before = structuredClone(memory.stateLedger);
+    const wear = '白衬衫：袖口卷起，领口敞开、黑裤：裤脚沾泥';
+    assert.equal(formatWearText(person.wear), wear);
+    assert.equal(formatWearText(wear), wear);
+    assert.equal(formatRemovedItem('戒指（已摘下）'), '戒指：已摘下');
+    assert.equal(formatRemovedItem('围巾'), '围巾');
+    assert.equal(formatRemovedItem('“甲：乙”徽章（编号1）：由许宁保管'), '“甲：乙”徽章：编号1，由许宁保管');
+    const outputs = [buildInjectedMemoryPrompt(memory), buildNarrativeStoryView(memory)];
+    t.mock.method(globalThis, 'fetch', async (_url, options) => {
+        const [system, user] = JSON.parse(options.body).messages;
+        assert.match(system.content, /衣服名：介绍/);
+        outputs.push(user.content);
+        return new Response(JSON.stringify({ choices: [{ message: { content: JSON.stringify(patch({}, 1)) } }] }));
+    });
+    await extractStateChanges(settings, memory.stateLedger, { roundNumber: 2, dialogueText: '林舟等候。' }, { baseRound: 1 });
+    assert.equal(outputs.length, 3);
+    for (const output of outputs) {
+        for (const label of [wear, '外套：毛呢', '眼镜：放在桌上', '围巾：交给许宁']) assert.ok(output.includes(label), label);
+        assert.doesNotMatch(output, /（已脱下|\(已摘下|外套（毛呢）/);
+    }
+    assert.match(buildStateUpdateInstruction(1, true), /衣服名：介绍/);
+    assert.deepEqual(memory.stateLedger, before);
+});
+
+test('a colon description can re-wear the exact legacy garment without unlocking a different material', () => {
+    const ledger = initial();
+    ledger.characters.林舟.removedItemsLock = ['围巾（羊绒）（已脱下）', '围巾（真丝）（已脱下）'];
+    const next = applyStateChanges(ledger, patch({ 林舟: { wear: '白衬衫、黑色长裤、围巾：羊绒' } }), 2);
+    assert.deepEqual(next.characters.林舟.removedItemsLock, ['围巾（真丝）（已脱下）']);
+    assert.equal(next.characters.林舟.wear, '白衬衫、黑色长裤、围巾：羊绒');
+});
+
+test('colon descriptions never unlock a mentioned accessory or leave detached fragments after removal', () => {
+    const ledger = initial();
+    const locks = ['徽章编号1：放在盒里', '红色戒指：已摘下', '眼镜（编号1，已摘下）', '眼镜（编号10，已摘下）'];
+    ledger.characters.林舟.removedItemsLock = locks;
+    const wear = '白衬衫：印有红色戒指，袖口卷起、黑色长裤、徽章编号10：别在胸前、深红色戒指：戴在指尖、眼镜：编号10，戴在鼻梁上';
+    const next = applyStateChanges(ledger, patch({ 林舟: { wear } }), 2);
+    assert.deepEqual(next.characters.林舟.removedItemsLock, locks.slice(0, 3));
+    assert.equal(next.characters.林舟.wear, wear);
+    const removed = applyStateChanges(next, patch({ 林舟: { removedItemsLockAdd: ['白衬衫：搭在椅背'] } }), 3);
+    assert.equal(removed.characters.林舟.wear, wear.slice(wear.indexOf('、') + 1));
+    const updated = applyStateChanges(removed, patch({ 林舟: { removedItemsLockAdd: ['白衬衫：由许宁保管'] } }), 4);
+    assert.deepEqual(updated.characters.林舟.removedItemsLock, [...locks.slice(0, 3), '白衬衫：由许宁保管']);
 });
 
 test('independent and embedded state updates share body/action/wear clearing rules', async t => {

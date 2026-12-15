@@ -45,7 +45,7 @@ function harness({ renderTimeline = false, nativeSync = false, events = false } 
         async complete(value) { this.result = value; await this.onload(); }
     }
     const persisted = new Map(), persistedChats = new Map();
-    let nativeSaves = 0, swipeRefreshes = 0, readbacks = 0, readbackAvailable = true;
+    let nativeSaves = 0, swipeRefreshes = 0, readbacks = 0, readbackAvailable = true, confirmFn = () => true;
     const listeners = new Map();
     const eventTypes = Object.fromEntries(["CHAT_CHANGED", "GENERATION_STARTED", "GENERATION_ENDED", "GENERATION_STOPPED", "GENERATE_AFTER_DATA", "CHAT_COMPLETION_PROMPT_READY", "USER_MESSAGE_RENDERED", "CHARACTER_MESSAGE_RENDERED", "MESSAGE_EDITED", "MESSAGE_UPDATED", "MESSAGE_DELETED", "MESSAGE_SWIPED"].map(name => [name, name]));
     const eventSource = { on(name, listener) { if (!listeners.has(name)) listeners.set(name, []); listeners.get(name).push(listener); },
@@ -83,7 +83,7 @@ function harness({ renderTimeline = false, nativeSync = false, events = false } 
         ...cleanup, ...engine, ...recovery, ...history, ...hostPrompt, ...stateProtocol, ...hostPersistence, ...visibility, ...bridge, ...memoryBackup, ...longTermMemory, ...factVectors, createSummaryTaskGate,
         window: {}, SillyTavern: { getContext: () => current },
         document: { getElementById: id => nodes.get(id) || null },
-        FileReader: Reader, confirm: () => true, console,
+        FileReader: Reader, confirm: (...args) => confirmFn(...args), console,
         fetch: async (url, options) => {
             const body = JSON.parse(options?.body || "{}");
             if (url === "/api/chats/get" || url === "/api/chats/group/get") {
@@ -101,7 +101,8 @@ function harness({ renderTimeline = false, nativeSync = false, events = false } 
     scope.nativeSync = nativeSync; scope.registerEvents = events;
     vm.runInContext(source + '\nconst nativeSyncHidden = syncHiddenMessagesState; updateFloatingWidgetUI = () => { if (renderTimeline) renderStoryTimeline(); }; renderRecoveryPoints = () => {}; if (!renderTimeline) renderStoryTimeline = () => {}; if (!nativeSync) syncHiddenMessagesState = () => {}; updateStatusBar = text => messages.push(text); globalThis.api = { scanChatHistory, organizeStoryMemory, runStoryResummarize, resummarizeStoryRange, getPendingBacklog, buildResummarizePlan, resummarizeRoundInPlace, refreshLedgerFromLatestL0, enqueueLiveStateUpdates, enqueuePendingAiTurns, processSingleAiTurn, refreshPromptInjection, retryPendingSummarySave, retryHierarchyMerges, getPendingSummarySave, recoverPendingSummaries, renderStoryRecoveryState, invalidateActiveSummaryWork, syncLegacyHidden: nativeSyncHidden, saveChatMemory, registerMemoryEvents, flushVisibility: () => visibilitySaveQueue, getCachedRoundIndex, interceptor: globalThis.tiandaoMemoryInterceptor, requestSummaryTaskStop, checkpointBeforeChange, importMemoryJsonFile, restoreSelectedRecovery, buildTimelineHtml, buildLedgerHtml, getLedgerFreshness, invalidateRoundIndexCache, updateTodoCompletion, deleteLedgerItem, memoryOperationBusy, clearCurrentChatMemory, saveStoryEntry: window.tiandaoSaveStoryEntry, preview: () => lastInjectionPreview, setScope: value => {storyMemoryScope=value}, setSearch: value => {storySearchQuery=value} }; if (registerEvents) registerMemoryEvents();', scope);
     vm.runInContext('Object.assign(api, { bindCleanupPanel, cleanup: () => cleanupPreview, selectLedgerCharacter, filterLedger: value => { todoViewFilter = value; } });', scope);
-    return { api: scope.api, nodes, readers, messages, current: () => current, switchTo: value => { installStorage(value); current = value; },
+    return { api: scope.api, nodes, readers, messages, setConfirm: callback => { confirmFn = callback; },
+        current: () => current, switchTo: value => { installStorage(value); current = value; },
         persist: value => persisted.set(contextKey(current), structuredClone(value || current.chatMetadata)),
         emit: (name, ...args) => eventSource.emit(name, ...args), nativeSaves: () => nativeSaves, swipeRefreshes: () => swipeRefreshes,
         persistedChat: () => persistedChats.get(contextKey(current)),
@@ -2206,13 +2207,13 @@ function storyGapFixture(h, count = 5) {
     return { ctx, memory, missing };
 }
 
-function cleanupFixture() {
-    const h = harness(), { ctx, memory } = hierarchyRetryFixture(h, 1);
+function cleanupFixture(count = 1) {
+    const h = harness(), { ctx, memory } = hierarchyRetryFixture(h, count);
     const note = { from: '阿岚', to: '沈舟', fromKey: '阿岚', toKey: '沈舟', kind: 'debt', topic: '铜印', status: 'active', visibility: 'public', knownBy: [], evidence: '阿岚向沈舟借了铜印。' };
     ctx.chat[1].mes = note.evidence;
     memory.archivePool[0].relationNotes = [note, { ...note }];
     const ui = {};
-    for (const key of ['open', 'panel', 'summary', 'review', 'results', 'apply', 'close']) {
+    for (const key of ['open', 'panel', 'summary', 'review', 'results', 'apply', 'close', 'from', 'to', 'prev', 'next', 'all']) {
         const node = { setAttribute() {}, addEventListener(type, callback) { this[type] = callback; },
             querySelectorAll() { return [{ dataset: { cleanupScope: 'relations' } }]; } };
         h.nodes.set('tiandao_cleanup_' + key, node);
@@ -2221,6 +2222,60 @@ function cleanupFixture() {
     h.api.bindCleanupPanel();
     return { h, ui, ctx, memory };
 }
+
+test('cleanup pages default to ten archives and only request the confirmed custom rounds', async t => {
+    const { h, ui } = cleanupFixture(24);
+    const calls = [];
+    t.mock.method(globalThis, 'fetch', async (_url, options) => {
+        calls.push(JSON.parse(options.body).messages.at(-1).content);
+        return mergeJsonResponse('{}');
+    });
+    const range = () => [Number(ui.from.value), Number(ui.to.value), h.api.cleanup().plan.batches.length];
+    ui.open.click();
+    assert.deepEqual(range(), [15, 24, 10]);
+    assert.equal(ui.next.disabled, true);
+    assert.equal(h.api.cleanup().selected.size, 0);
+    ui.prev.click();
+    assert.deepEqual(range(), [5, 14, 10]);
+    ui.prev.click();
+    assert.deepEqual(range(), [1, 4, 4]);
+    assert.equal(ui.prev.disabled, true);
+    assert.equal(h.api.cleanup().selected.size, 1);
+    ui.next.click();
+    assert.deepEqual(range(), [5, 14, 10]);
+    ui.all.click();
+    assert.deepEqual(range(), [1, 24, 24]);
+    ui.from.value = 25;
+    ui.panel.input({ target: ui.from });
+    assert.equal(ui.apply.disabled, true);
+    await ui.review.click();
+    ui.panel.change({ target: ui.from });
+    assert.match(ui.summary.textContent, /起止轮次/);
+    assert.equal(ui.review.disabled, true);
+    ui.from.value = 7;
+    ui.to.value = 8;
+    ui.panel.focusout({ target: ui.to });
+    assert.deepEqual(range(), [7, 8, 2]);
+    assert.equal(calls.length, 0);
+    await ui.review.click();
+    assert.equal(calls.length, 2, h.messages.join('\n'));
+    assert.match(calls[0], /剧情7/);
+    assert.match(calls[1], /剧情8/);
+    assert.doesNotMatch(calls.join(''), /剧情6|剧情9|阿岚向沈舟/);
+    const reviewed = h.api.cleanup();
+    h.setConfirm(() => false);
+    ui.to.value = 10;
+    ui.panel.change({ target: ui.to });
+    assert.deepEqual(range(), [7, 8, 2]);
+    ui.prev.click();
+    assert.equal(h.api.cleanup(), reviewed);
+    assert.equal(calls.length, 2);
+    h.setConfirm(() => true);
+    ui.next.click();
+    assert.deepEqual(range(), [9, 18, 10]);
+    assert.equal(h.api.cleanup().plan.calls, undefined);
+    assert.equal(calls.length, 2);
+});
 
 test('cleanup preview stays local and a failed save retries the chosen draft with one recovery point', async t => {
     const { h, ui, ctx, memory } = cleanupFixture();

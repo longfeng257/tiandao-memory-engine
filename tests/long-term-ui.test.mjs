@@ -7,6 +7,8 @@ import * as facts from '../long-term-memory.js';
 import * as places from '../place-memory.js';
 import * as relationships from '../relationship-memory.js';
 import * as world from '../world-story.js';
+import { renderNarrativeView } from '../narrative-view.js';
+import { normalizeNarrativeNotes } from '../narrative-memory.js';
 import { paginateArchive } from '../archive-view-ui.js';
 import * as vectors from '../fact-vectors.js';
 import * as history from '../history-builder.js';
@@ -35,6 +37,7 @@ function harness(count = 2) {
         autoHideOldMessages: false, vectorRawMemory: false, useEmbeddingApi: false, embeddingModel: 'mock' };
     const nodes = new Map();
     const scope = vm.createContext({ ...engine, ...facts, ...places, ...relationships, ...world, ...vectors, ...history, ...recovery, ...persistence, paginateArchive,
+        renderNarrativeView, normalizeNarrativeNotes,
         createSummaryTaskGate, createPromptTextReader, AbortController, structuredClone, setTimeout, clearTimeout, console,
         document: { getElementById: id => nodes.get(id) }, window: {}, SillyTavern: { getContext: () => current },
         confirm: text => { confirmations.push(text); return true; },
@@ -74,7 +77,7 @@ function harness(count = 2) {
             runFactVectorSync, scheduleFactVectorSync, extractHistoryFacts, retryPendingSummarySave, getPendingSummarySave,
             resummarizeRoundInPlace, requestSummaryTaskStop, renderLongTermFacts, bindLongTermFactsUI,
             changeLongTermFact, registerMemoryEvents, memoryOperationBusy, bindSettingsUI, renderPlaceArchive,
-            renderRelationshipArchive, renderWorldStory, changeWorldDecision, processSingleAiTurn, buildLedgerHtml,
+            renderNarrativeArchive, renderRelationshipArchive, renderWorldStory, changeWorldDecision, processSingleAiTurn, buildLedgerHtml,
             pendingSaveCount: () => pendingSummarySaves.size + pendingStateSaves.size,
             confirm() { const ctx = getSTContext(); confirmedMemories.set(ctx.chatMetadata, clonePlainData(ctx.chatMetadata.tiandao_memory)); },
             invalidate() { invalidateActiveSummaryWork(); },
@@ -110,6 +113,43 @@ function factListDOM(h) {
         },
     };
 }
+
+test('脉络面板绑定分类和搜索，切换聊天后清空搜索，开关不请求网络', async t => {
+    const h = harness(3), listeners = new Map();
+    const network = t.mock.method(globalThis, 'fetch', () => assert.fail('local only'));
+    h.scope.saveSettings = () => {};
+    h.settings.longTermMemory = false;
+    const node = id => h.nodes.get('tiandao_' + id);
+    for (const id of ['narrative_panel', 'narrative_search', 'narrative_list', 'narrative_memory', 'scene_memory', 'scoped_ledger']) {
+        h.nodes.set('tiandao_' + id, { hidden: false, value: '', innerHTML: '',
+            addEventListener(type, listener) { listeners.set(id + ':' + type, listener); } });
+    }
+    h.api.bindSettingsUI();
+    assert.equal(node('scene_memory').checked, true);
+    assert.equal(node('scoped_ledger').checked, false);
+    assert.equal(node('narrative_memory').checked, false);
+    const memory = h.current().chatMetadata.tiandao_memory;
+    memory.archivePool.push({ id: 'dock', level: 0, roundRange: '1', startMessageId: 0, endMessageId: 1, text: '旧事',
+        narrativeNotes: [{ kind: 'faction', name: '漕帮', topic: '驻地', state: '在南港', status: 'active', people: [],
+            places: ['南港'], tags: [], evidence: '漕帮驻扎在南港。', visibility: 'public' }] });
+    h.api.getChatMemory();
+    h.api.renderNarrativeArchive();
+    const category = { id: 'td-narrative-category', value: 'faction', focus() {} };
+    h.nodes.set(category.id, category);
+    listeners.get('narrative_list:change')({ target: category });
+    assert.match(node('narrative_list').innerHTML, /漕帮/);
+    node('narrative_search').value = '白鹭渡';
+    listeners.get('narrative_search:input')();
+    assert.match(node('narrative_list').innerHTML, /没有匹配/);
+    h.switchTo({ ...fixture(), chatId: 'elsewhere' });
+    h.api.renderNarrativeArchive();
+    assert.equal(node('narrative_search').value, '');
+    assert.doesNotMatch(node('narrative_list').innerHTML, /漕帮/);
+    node('narrative_memory').checked = true;
+    listeners.get('narrative_memory:change')();
+    assert.equal(h.settings.narrativeMemory, true);
+    assert.equal(network.mock.callCount(), 0);
+});
 
 test('the opt-in place panel, preview and generation see only saved notes from the active chat', async t => {
     const h = harness(3), ctx = h.current(), listeners = new Map();
@@ -243,6 +283,24 @@ test('unconfirmed identity aliases cannot activate relationship recall', async (
     memory.stateLedger.characters.沈舟.aliases.push('未保存的新身份');
     assert.doesNotMatch((await h.api.refreshPromptInjection('未保存的新身份')).text, /【人物关系/);
     assert.match((await h.api.refreshPromptInjection('沈舟')).text, /【人物关系/);
+});
+
+test('真实归档入口保留超过 200 人的账本，按需加载与备份不丢离场人物', async t => {
+    const h = harness(1), memory = h.current().chatMetadata.tiandao_memory;
+    Object.assign(h.settings, { scopedLedger: true, apiUrl: 'https://fixture.invalid/v1', apiKey: 'fixture', model: 'test' });
+    for (let i = 0; i < 220; i++) memory.stateLedger.characters['旧友' + i] = {
+        present: false, importance: 'supporting', lastSeenRound: 1, location: '南港', inventory: ['凭证' + i] };
+    t.mock.method(globalThis, 'fetch', async () => new Response(JSON.stringify({ choices: [{ message: { content: JSON.stringify({
+        l0_summary: '旅人抵达城门。', keywords: [], stateLedger: { time: '第一天', characters: {} },
+    }) } }] })));
+    assert.equal(await h.api.processSingleAiTurn(1), true);
+    const { createMemoryBackup, parseMemoryBackup } = await import('../memory-backup.js');
+    const restored = parseMemoryBackup(JSON.stringify(createMemoryBackup(memory, 'cast', 123)), 'cast').memory;
+    assert.equal(Object.keys(restored.stateLedger.characters).length, 220);
+    assert.deepEqual(restored.stateLedger.characters.旧友219.inventory, ['凭证219']);
+    const plan = await h.api.refreshPromptInjection('旧友219');
+    assert.match(plan.text, /凭证219/);
+    assert.doesNotMatch(plan.text, /凭证218/);
 });
 
 test('latest-turn summary produces offstage progress through the normal handler and displays it on the character card', async t => {

@@ -97,10 +97,10 @@ export const CURRENT_CHARACTER_STATE_RULES = [
     '当前身体状态、行动和衣着分开保存：bodyStatus 只写仍有效的伤痕、疼痛、疲劳等身体事实；statusAndAction 只写此刻可观察、仍在持续的动作；wear 只写当前实际穿戴及衣物自身状态，不夹带皮肤勒痕、伤势或行动。',
     '这三个字段都表示当前完整结果，不是历史流水。变化时整体替换为本段结束时仍有效的内容，同一状态或同件衣物只写一次，不把旧描述追加在后面。省略字段表示保留；明确结束的行动或消退的身体状态要从新值中去掉，全部结束时返回空字符串 "" 清空。不要因暂时没提及或仅经过若干轮，就猜测伤势已经恢复。',
     '例如 wear="赤裸"、bodyStatus="手腕处有勒痕"；明确勒痕完全消退后返回 bodyStatus=""。wear="" 仅表示清除已有衣着记录，明确赤裸时写 "赤裸"；没有依据不能把未记录当作赤裸或身体健康。',
-    '同一件衣物沿用稳定名称，穿戴清单中每件写一项，按顿号分隔；衣物颜色、编号等实物差异必须保留。穿脱、转交和重穿要在 wear 与卸下记录中反映本段结束时的最终结果，不能同时把同件物品写为已穿和已脱。',
+    '穿戴和卸下记录均用“衣服名：介绍”，每件一项，wear 按顿号分隔，例如“白衬衫：袖口卷起、黑裤：裤脚沾泥”。同一件衣物沿用稳定名称，颜色、编号、所有者等实物差异保留在名称中。卸下记录如“黑外套：搭在椅背”，介绍写最新位置、持有人或状态，不用括号追加介绍或已脱下标签。穿脱、转交和重穿要在 wear 与卸下记录中反映本段结束时的最终结果，不能同时把同件物品写为已穿和已脱。',
 ].join('\n');
 
-export const GROWTH_TRANSITION_RULE = '沿用同一维度和 key，state 只写改变后的结果，before 只填有依据的旧状态，trigger 写转折事件，time 写原文明示的剧情时间，evidence 写可核对的原文事实。缺失项留空，不虚构历史。可以动摇、退步或反复。单纯亲疏变化归人物关系，只有影响本人长期判断与行为的变化才记入成长。';
+export const GROWTH_TRANSITION_RULE = '沿用同一维度和 key，state 只写改变后的结果，before 只填有依据的旧状态，trigger 写转折事件，time 写原文明示的剧情时间，evidence 必须逐字摘取本段正文的连续原文短句，不用概述或旧证据。每项必填布尔 turningPoint，仅原文明示长期决定、明确转折或确立人生阶段/存在事实时为 true；单次表现填 false，只记暂态迹象。后续独立原文再次支持时沿用相同 state 和 key 并提供新引文，由插件判定稳定，不生成 phase、signal、support 或 history。可以动摇、退步或反复。单纯亲疏变化归人物关系，只有影响本人长期判断与行为的变化才记入成长。';
 export const TODO_RULES = '每件约定只写一次，ownerId 为主责人的账本键，participantIds 只列共同参与者，awareIds 只列额外知情者。counterparty 为约定对象，due 为明确期限，source 为简短依据。不默认玩家参与或知情，不用发言署名推测归属。未明确的字段用空字符串或空数组。私下约定不要写入公共摘要。';
 
 export function buildStateUpdateInstruction(baseRound = 0, mainResponse = false) {
@@ -108,12 +108,12 @@ export function buildStateUpdateInstruction(baseRound = 0, mainResponse = false)
         time: '仅明确变化时填写', characters: { '沿用账本人物名': {
             canonicalName: '仅正文明确揭示或确认姓名时更新，键名沿用旧档', importance: 'supporting', importanceReason: '仅写值得跨轮追踪的具体剧情依据', named: true,
             present: '正文明确重返当前镜头时为 true，明确离开时为 false；仅提到场外动向时保留原值',
-            growth: [{ key: '沿用该方面的稳定名称', dimension: 'cognition', target: '', before: '变化前状态', state: '简洁的当前判断方式，不追加成长经过', trigger: '促成变化的事件', time: '明示的剧情时间', evidence: '一句简短、可核对的事实或短对话' }],
+            growth: [{ key: '沿用该方面的稳定名称', dimension: 'cognition', target: '', before: '变化前状态', state: '简洁的当前判断方式，不追加成长经过', trigger: '促成变化的事件', time: '明示的剧情时间', evidence: '本段连续原文短句', turningPoint: false, behavior: '可选，外显行为原话', situation: '可选，触发情境', publicReason: '可选，已公开的原因原文' }],
             growthRemove: [{ key: '需移除的旧项稳定名称', dimension: 'cognition', target: '' }],
-            location: '仅变化时填写', locationEvidence: '本段支持新地点的原文短句', addressing: '稳定的自称/说话者对对象称呼关系', addressingEvidence: '本段支持称呼变化的原文对话', bodyStatus: '当前仍有效的身体状态，全部消退时用空字符串清空', statusAndAction: '当前仍在持续的可观察行动，结束时清空', wear: '变化时填写身上实际穿着的完整衣着',
+            location: '仅变化时填写', locationEvidence: '本段支持新地点的原文短句', addressing: '稳定的自称/说话者对对象称呼关系', addressingEvidence: '本段支持称呼变化的原文对话', bodyStatus: '当前仍有效的身体状态，全部消退时用空字符串清空', statusAndAction: '当前仍在持续的可观察行动，结束时清空', wear: '变化时填写身上实际穿着的完整衣着，格式为衣服名：介绍',
             inventoryAdd: ['新增当前随身物品，格式为稳定名称：当前介绍'], inventoryRemove: ['明确消耗、放下或转交的随身物品名'],
             placedItemsAdd: ['新增或更新的放置物品，格式为稳定名称：具体位置与当前状态'], placedItemsRemove: ['明确取回、消耗或转交的放置物品名'],
-            removedItemsLockAdd: ['本段脱下的衣物或摘下的饰品及最新去向'], removedItemsLockRemove: ['明确重穿、重戴或转交的物品名'],
+            removedItemsLockAdd: ['衣服名：介绍，写明脱下或摘下后的最新去向'], removedItemsLockRemove: ['明确重穿、重戴或转交的物品名'],
         } }, todosAdd: [{ text: '需要跨轮跟进的约定', ownerId: '主责人物键', participantIds: [], awareIds: [], counterparty: '', due: '', source: '剧情依据' }],
         todosComplete: ['已完成约定的原文或 id'], todosCancel: ['已取消的 id'], todosExpire: ['已失效的 id'],
     } });

@@ -25,7 +25,6 @@ import {
     collectPendingAiTurns,
     collectMissingAiTurns,
     cleanupPlaceholderCharacters,
-    pruneStaleCharacters,
     parseRoundRange,
     isAiReplyMessage,
     isActiveChatContext,
@@ -48,17 +47,17 @@ import {
     getRuntimeDiagnostics,
     sanitizeSummaryFlourish,
     resolveStateUpdateMode, getStateLedgerCursor, getStateLedgerAtMessage, ensureLiveStateStorage,
-    recordStateLedger, applyStateChanges, extractStateChanges, normalizeCharacterAppearance, formatGrowthTimeline, characterDisplayName, todoViewerId, isTodoActive, isTodoKnown, isTodoInvolved,
+    recordStateLedger, applyStateChanges, extractStateChanges, normalizeCharacterAppearance, formatWearText, formatRemovedItem, formatGrowthTimeline, characterDisplayName, todoViewerId, isTodoActive, isTodoKnown, isTodoInvolved,
     embedArchivedRawVectors, rawVectorMemoryActive, getRawVectorStats, getEmbeddingVectors, extractLongTermFacts,
 } from "./memory-engine.js";
 import { getActiveFacts, editFact, deleteFact, buildFactSource, acceptFactCandidate, removeFactCandidate } from "./long-term-memory.js";
 import { PLACE_KINDS, buildPlaceAtlas, normalizePlaceNotes, placeHistory } from './place-memory.js';
 import { RELATION_KINDS, buildRelationshipIndex, outgoingRelationships, normalizeRelationNotes } from './relationship-memory.js';
-import { WORLD_MODES, resolveWorldMode, normalizeWorldNotes, worldStoryRecords, currentWorldThreads } from './world-story.js';
+import { WORLD_MODES, resolveWorldMode, normalizeWorldNotes, worldStoryRecords, currentWorldThreads, worldEvolutionDetails } from './world-story.js';
 import { retrieveLongTermFacts, embedLongTermFactVectors, pruneFactVectors, getFactVectorStats } from "./fact-vectors.js";
 import { readMainResponseState, stripStateUpdateMessage } from "./state-protocol.js";
 import { loadHostPromptProcessor, createPromptTextReader, preparePromptHistory } from "./host-prompt.js";
-import { bindCoreHistory, buildChatHistoryReplacement, buildHistoryCoverage } from "./history-builder.js";
+import { bindCoreHistory, buildChatHistoryReplacement, buildHistoryCoverage, contextualRetrievalQuery } from "./history-builder.js";
 import { createSummaryTaskGate } from "./task-gate.js";
 import { createRecoveryPoint, appendRecoveryPoint, restoreRecoveryPoint, recoveryChatSignature } from "./recovery-store.js";
 import { createMemoryBackup, parseMemoryBackup, MAX_IMPORT_FILE_BYTES } from "./memory-backup.js";
@@ -67,8 +66,10 @@ import { reconcileNativeVisibility, rollbackNativeVisibility, visibilitySnapshot
 
 import { clearDryRunPrompts, publishDryRunPrompts } from "./prompt-bridge.js";
 import { buildWidgetMarkup } from "./widget-template.js";
+import { normalizeNarrativeNotes } from './narrative-memory.js';
+import { renderNarrativeView } from './narrative-view.js';
 import { paginateArchive } from "./archive-view-ui.js";
-import { scanMemoryCleanup, reviewMemoryCleanup, applyMemoryCleanup } from './memory-cleanup.js';
+import { cleanupPages, scanMemoryCleanup, reviewMemoryCleanup, applyMemoryCleanup } from './memory-cleanup.js';
 
 const EXTENSION_NAME = "tiandao-memory-engine";
 const PROMPT_KEY = "tiandao_memory_prompt";
@@ -1252,7 +1253,6 @@ const WIDGET_THEME_ICONS = {
     rose: '<svg viewBox="0 0 24 24"><path d="M3 6Q9 5 12 11Q15 5 21 6Q20 15 12 15Q4 15 3 6ZM8 7L12 2L16 7M12 15V22M12 21Q6 22 4 17Q10 16 12 21Q14 16 20 17Q18 22 12 21Z"/></svg>',
     moonveil: '<svg viewBox="0 0 24 24"><path d="M12 12C6 2 1 2 2 8Q2 12 7 13C1 19 8 24 12 14C16 24 23 19 17 13Q22 12 22 8C23 2 18 2 12 12ZM12 18V9M9 5Q12 6 12 10Q12 6 15 5"/></svg>',
     emerald: '<svg viewBox="0 0 24 24"><path d="M9 2H15L21 8V16L15 22H9L3 16V8ZM9 6H15L17 9V15L15 18H9L7 15V9ZM3 8L7 9M17 9L21 8M3 16L7 15M17 15L21 16M9 2V6M15 2V6M9 18V22M15 18V22"/></svg>',
-    celadon: '<svg viewBox="0 0 24 24"><rect x="5" y="5" width="14" height="14" rx="2"/><path d="M9 9h6v6H9z"/></svg>',
     threadbook: '<svg viewBox="0 0 24 24"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/></svg>',
     starglass: '<svg viewBox="0 0 24 24"><path d="m12 2 2.4 7.2L22 12l-7.6 2.8L12 22l-2.4-7.2L2 12l7.6-2.8Z"/><circle cx="12" cy="12" r="2.2"/></svg>',
     washipaper: '<svg viewBox="0 0 24 24"><path d="M11 20A7 7 0 0 1 9.8 6.1C15.5 5 17 4.48 19 2c1 2 2 4.18 2 8 0 5.5-4.78 10-10 10Z"/></svg>',
@@ -1261,7 +1261,6 @@ const WIDGET_THEME_ICONS = {
 };
 
 const WIDGET_THEME_ALIASES = {
-    porcelain: "celadon",
     journal: "threadbook",
     starlight: "starglass",
     matcha: "washipaper",
@@ -1286,14 +1285,6 @@ function applyWidgetAppearance() {
     if (themeSelect && themeSelect.value !== theme) themeSelect.value = theme;
     const current = document.getElementById("tiandao_theme_current");
     if (current) current.textContent = themeSelect?.selectedOptions?.[0]?.textContent || "";
-    const legacy = document.getElementById("tiandao_theme_legacy");
-    if (legacy && themeSelect) {
-        legacy.setAttribute("aria-pressed", String(theme === "celadon"));
-        legacy.onclick = () => {
-            themeSelect.value = "celadon";
-            themeSelect.dispatchEvent(new Event("change", { bubbles: true }));
-        };
-    }
     for (const card of document.querySelectorAll?.("#tiandao_theme_gallery [data-theme-pick]") || []) {
         const id = card.getAttribute("data-theme-pick");
         const sample = card.querySelector?.(".tiandao-theme-sample-orb");
@@ -1379,7 +1370,12 @@ async function refreshPromptInjection(customQuery = "", options = {}) {
     const roundIndex = getCachedRoundIndex(fullChat, settings.includeNativeHidden);
     const coverage = buildHistoryCoverage(planningMemory, fullChat, historySettings, { generationEnd, canUseTools, roundIndex });
     // Query exactly the host's outgoing source, including swipe removal and other extensions' filtering.
-    const queryText = customQuery || (needsRetrieval ? buildRecentContextQuery(coreChat, settings.targetContentTags, settings.customStripTags) : '');
+    const latestQuery = customQuery || buildLatestUserQuery(coreChat, settings);
+    const sceneSources = bound.slice(-8).filter(item => Number.isInteger(item.sourceIndex)
+        && item.sourceIndex >= coverage.rawStart && item.sourceIndex <= generationEnd).map(item => item.message);
+    const focusQuery = customQuery || (needsRetrieval ? contextualRetrievalQuery(latestQuery, sceneSources, settings) : '');
+    const queryText = focusQuery !== latestQuery || customQuery ? focusQuery
+        : needsRetrieval ? buildRecentContextQuery(coreChat, settings.targetContentTags, settings.customStripTags) : '';
     const retrievalDetails = [];
     let retrieved = [];
     const rawMode = Boolean(settings.vectorRawMemory);
@@ -1399,7 +1395,7 @@ async function refreshPromptInjection(customQuery = "", options = {}) {
             }
         }
         retrieved = await retrieveRelevantArchivedMemories(settings, memoryData, queryText,
-            { skipNormalize: true, allowNetwork: Boolean(options.coreChat) && options.allowNetwork !== false, details: retrievalDetails, focusQuery: buildLatestUserQuery(coreChat, settings),
+            { skipNormalize: true, allowNetwork: Boolean(options.coreChat) && options.allowNetwork !== false, details: retrievalDetails, focusQuery,
               chat: fullChat, roundIndex, readText, rawStart: coverage.rawStart, generationEnd, excludedIndexes });
     }
     const facts = settings.longTermMemory && queryText
@@ -1410,8 +1406,10 @@ async function refreshPromptInjection(customQuery = "", options = {}) {
     if (requestSequence !== injectionRequestSequence && !options.coreChat) return null;
     if (settingsSignature !== JSON.stringify(getSettings())) return null;
     const plan = buildChatHistoryReplacement(getPlanningMemory(ctx, memoryData), fullChat, coreChat, options.rawOnly ? { ...settings, autoHideOldMessages: false } : settings, retrieved, ctx.name1 || "", {
-        placeQuery: settings.placeMemory === true ? (customQuery || buildLatestUserQuery(coreChat, settings)) : '',
-        relationshipQuery: settings.relationshipMemory === true ? (customQuery || buildLatestUserQuery(coreChat, settings)) : '',
+        explicitQuery: Boolean(customQuery),
+        sceneQuery: latestQuery,
+        placeQuery: settings.placeMemory === true ? latestQuery : '',
+        relationshipQuery: settings.relationshipMemory === true ? latestQuery : '',
         relationshipLedger: settings.relationshipMemory ? getStateLedgerAtMessage(
             confirmedMemories.get(ctx.chatMetadata || window.chat_metadata) || memoryData,
             generationEnd - (['continue', 'impersonate'].includes(options.generationType) ? 1 : 0)).ledger : undefined,
@@ -1466,6 +1464,7 @@ function renderInjectionPreview() {
             + " · 原文 " + preview.rawMessages + " 条 ~" + preview.rawTokens + "tk"
             + " / 记忆 " + preview.memoryMessages + " 条 ~" + preview.memoryTokens + "tk"
             + " · 合计 ~" + preview.tokens + "tk（估算）"
+            + (preview.sceneSummary ? ' · ' + preview.sceneSummary : '')
             + (preview.retrieval?.length ? " · 召回：" + preview.retrieval.map(item => "第 " + item.roundRange + " 轮（" + item.reason + "）").join("；") : "")
         : "聊天记录区块预览，不含角色卡与其他预设，查看不调用 API。";
     const copy = document.getElementById("tiandao_injection_copy");
@@ -1495,7 +1494,7 @@ async function buildL0GroupSummaryInput(chat, turns, settings, ctx) {
 
     const userName = ctx.name1 || "User";
     const charName = validTurns.at(-1)?.msg?.name || ctx.name2 || "Character";
-    const blocks = [];
+    const blocks = [], evidenceTexts = [];
     for (const turn of validTurns) {
         const roundWindow = turn.window
             || getRoundMessageWindow(chat, turn.idx, settings.includeNativeHidden);
@@ -1504,16 +1503,25 @@ async function buildL0GroupSummaryInput(chat, turns, settings, ctx) {
         if (roundWindow.openingMessageIndex >= 0) {
             const openingMsg = chat[roundWindow.openingMessageIndex];
             const openingText = cleanMessageText(readPromptText(roundWindow.openingMessageIndex), settings.targetContentTags, settings.customStripTags);
-            if (openingText) lines.push(`【开场白·${openingMsg.name || charName}】：\n${openingText}`);
+            if (openingText) {
+                evidenceTexts.push(openingText);
+                lines.push(`【开场白·${openingMsg.name || charName}】：\n${openingText}`);
+            }
         }
         for (let index = roundWindow.userMessageIndex; index >= 0 && index < turn.idx; index++) {
             if (!chat[index]?.is_user) continue;
             const userText = cleanMessageText(readPromptText(index), settings.targetContentTags, settings.customStripTags);
-            if (userText) lines.push(`【${userName}】：\n${userText}`);
+            if (userText) {
+                evidenceTexts.push(userText);
+                lines.push(`【${userName}】：\n${userText}`);
+            }
         }
         const aiText = cleanMessageText(readPromptText(turn.idx), settings.targetContentTags, settings.customStripTags);
         const aiName = chat[turn.idx].name || charName;
-        if (aiText) lines.push(`【${aiName}】：\n${aiText}`);
+        if (aiText) {
+            evidenceTexts.push(aiText);
+            lines.push(`【${aiName}】：\n${aiText}`);
+        }
         if (lines.length > 0) {
             blocks.push(`【第 ${turn.round} 轮】\n${lines.join("\n\n")}`);
         }
@@ -1530,6 +1538,7 @@ async function buildL0GroupSummaryInput(chat, turns, settings, ctx) {
         endMessageId: last.idx,
         userName,
         charName,
+        evidenceTexts,
         dialogueText: blocks.join("\n\n"),
     };
 }
@@ -1645,6 +1654,10 @@ async function resummarizeRoundInPlace(
         if (retained.length) replacement.placeNotes = retained;
     }
     if (target?.startMessageId === groupStartMessageId && target.endMessageId === groupEndMessageId) {
+        if (!settings.narrativeMemory && target.narrativeNotes) {
+            const retained = normalizeNarrativeNotes(target.narrativeNotes, { sourceText: turn.dialogueText });
+            if (retained.length) replacement.narrativeNotes = retained;
+        }
         if (!settings.relationshipMemory && target.relationNotes) {
             const retained = normalizeRelationNotes(target.relationNotes, { sourceText: turn.dialogueText });
             if (retained.length) replacement.relationNotes = retained;
@@ -1932,7 +1945,7 @@ function getPlanningMemory(ctx, memory) {
             const confirmed = archive.get(planningMemoryEntryKey(item));
             if (!confirmed) return [];
             return [{ ...item, placeNotes: confirmed.placeNotes, relationNotes: confirmed.relationNotes,
-                worldNotes: confirmed.worldNotes, worldDecisions: confirmed.worldDecisions }];
+                narrativeNotes: confirmed.narrativeNotes, worldNotes: confirmed.worldNotes, worldDecisions: confirmed.worldDecisions }];
         }), levels,
         farHistory: sameFarHistory(saved.farHistory, memory.farHistory) ? memory.farHistory : {} };
 }
@@ -2315,7 +2328,10 @@ function enqueueLiveStateUpdates(chat, upToIndex, options = {}) {
                 if (!Number.isInteger(baseIndex) || baseIndex >= target.idx) throw Error("正文状态的基准轮次超出当前回复，未应用");
                 const base = getStateLedgerAtMessage(memory, baseIndex);
                 if (base.round !== payload.baseRound) throw Error("找不到正文状态对应的基准快照，未应用；不自动调用独立 API");
-                next = applyStateChanges(base.ledger, payload, target.round);
+                const sources = chat.slice(baseIndex + 1, target.idx + 1)
+                    .filter(message => message && !message.is_system && !message.extra?.tool_invocations)
+                    .map(message => cleanMessageText(stripStateUpdateMessage(message).mes, settings.targetContentTags, settings.customStripTags));
+                next = applyStateChanges(base.ledger, payload, target.round, sources);
             } else {
                 const input = await buildL0GroupSummaryInput(chat, pending, settings, ctx);
                 if (!input) return;
@@ -2467,6 +2483,7 @@ async function processSingleAiTurn(targetMessageId, isManual = false, options = 
             userName: summaryInput.userName,
             charName: summaryInput.charName,
             dialogueText: summaryInput.dialogueText,
+            evidenceTexts: summaryInput.evidenceTexts,
             onMergeProgress: progress => {
                 const target = progress.level === 4 ? '远史' : 'L' + progress.level;
                 updateSummaryTask(task, {
@@ -2499,10 +2516,7 @@ async function processSingleAiTurn(targetMessageId, isManual = false, options = 
             }
             return false;
         }
-        pruneStaleCharacters(memoryData, roundNumber, {
-            keepNames: [ctx.name1 || ""],
-            skipNormalize: true,
-        });
+        // Scene selection only changes generation. Keep offstage characters for future reunions.
         memoryData.lastSummaryError = null;
         memoryData.lastProcessedMessageId = msgIdx;
         memoryData.lastProcessedRound = roundNumber;
@@ -3861,11 +3875,13 @@ function initFloatingWidget() {
             ledgerPanel.setAttribute('aria-labelledby', tab.id);
         }
         document.getElementById('tiandao_widget_body').scrollTop = 0;
-        updateFloatingWidgetUI();
+        if (tab.id === 'tiandao_tab_archive_btn') renderFloatingWidgetUI();
+        else updateFloatingWidgetUI();
     });
     bindWidgetTabs(card.querySelector('.tiandao-bookmarks'), () => {
         document.getElementById('tiandao_widget_body').scrollTop = 0;
-        updateFloatingWidgetUI();
+        // The newly exposed panel must be usable even while the host throttles animation frames.
+        renderFloatingWidgetUI();
     });
     bindWidgetTabs(card.querySelector(".tiandao-subtabs"), tab => {
         closeModelMenu();
@@ -4335,6 +4351,7 @@ function renderFloatingWidgetUI({ forceLedger = false } = {}) {
         renderPlaceArchive(planningMemory);
         renderRelationshipArchive(planningMemory);
         renderWorldStory(planningMemory);
+        renderNarrativeArchive(planningMemory);
     }
     if (storyVisible) {
         renderStoryTimeline(memoryData);
@@ -4345,6 +4362,28 @@ function renderFloatingWidgetUI({ forceLedger = false } = {}) {
 /**
  * HTML 转义：账本内容来自模型输出或用户导入，统一转义防止注入
  */
+let narrativeScope = '';
+function renderNarrativeArchive(planningMemory = null, resetPage = false) {
+    if (document.getElementById('tiandao_narrative_panel')?.hidden !== false) return;
+    const list = document.getElementById('tiandao_narrative_list');
+    const search = document.getElementById('tiandao_narrative_search');
+    if (!list || !search) return;
+    const ctx = getSTContext();
+    const scope = getStateSaveKey(ctx);
+    let category = document.getElementById('td-narrative-category')?.value || 'focus';
+    let person = document.getElementById('td-narrative-person')?.value || '';
+    if (narrativeScope !== scope) {
+        narrativeScope = scope;
+        search.value = '';
+        category = 'focus';
+        person = '';
+    }
+    const memory = planningMemory || getPlanningMemory(ctx, getChatMemory());
+    const html = renderNarrativeView(memory, { person, query: search.value, category: resetPage ? category.split(':')[0] : category,
+        enabled: getSettings().narrativeMemory === true });
+    if (list.innerHTML !== html) list.innerHTML = html;
+}
+
 let placeViewScope = '', placePage = 0;
 function renderPlaceArchive(planningMemory = null) {
     const panel = document.getElementById('tiandao_places_panel');
@@ -4363,12 +4402,12 @@ function renderPlaceArchive(planningMemory = null) {
     const atlas = buildPlaceAtlas(archivePool);
     const places = atlas.places;
     const query = search.value.trim().toLowerCase();
-    const matches = places.filter(place => !query || [place.region, ...place.aliases].some(term => term.toLowerCase().includes(query))
+    const matches = places.filter(place => !query || [...place.path, ...place.aliases].some(term => term.toLowerCase().includes(query))
         || place.records.some(({ note }) => note.people.some(person => person.toLowerCase().includes(query))))
         .sort((a, b) => b.records.at(-1).endMessageId - a.records.at(-1).endMessageId);
     const place = matches.find(item => item.id === select.value) || matches[0];
     select.innerHTML = matches.map(item => '<option value="' + escapeHTML(item.id) + '">'
-        + escapeHTML([item.region, item.name].filter(Boolean).join(' / ')) + '</option>').join('');
+        + escapeHTML(item.path.join(' / ')) + '</option>').join('');
     select.hidden = !place;
     if (place) select.value = place.id;
     const records = place ? placeHistory(atlas, place) : [];
@@ -4383,6 +4422,7 @@ function renderPlaceArchive(planningMemory = null) {
                 + PLACE_KINDS[note.kind] + (origin !== place ? ' · ' + escapeHTML(origin.name) : '')
                 + (note.people.length ? ' · ' + escapeHTML(note.people.join('、')) : '') + '</div>'
                 + (note.thread ? '<strong>' + escapeHTML(note.thread) + '</strong>' : '')
+                + (note.state ? '<strong>' + escapeHTML(note.stateKey + ' · ' + note.state) + '</strong>' : '')
                 + '<div class="tiandao-fact-text">' + escapeHTML(note.evidence) + '</div></div>').join('');
     } else {
         list.textContent = places.length ? '没有匹配的地点' : getSettings().placeMemory
@@ -4477,19 +4517,24 @@ function renderWorldStory(planningMemory = null) {
     const query = search.value.trim().toLowerCase();
     const records = all.filter(({ note }) => (filter.value === 'all' || (filter.value === 'pending'
         ? note.decision === 'pending' : current.has(note.id) || note.decision === 'pending'))
-        && (!query || [note.actor, note.thread, note.activity, note.location].join(' ').toLowerCase().includes(query))).reverse();
+        && (!query || [note.actor, note.thread, note.activity, note.location, note.region, ...worldEvolutionDetails(note)].join(' ').toLowerCase().includes(query))).reverse();
     const page = paginateArchive(records, worldPage);
     worldPage = page.page;
     const pages = page.pages;
     const busy = memoryOperationBusy() || isHostGenerating();
     list.innerHTML = page.items.map(({ note, roundRange }) => {
         const status = { accepted: '已采用', pending: '待审阅', rejected: '已否决' }[note.decision];
+        const delivery = [note.occurredAt && '发生于' + note.occurredAt, note.knownAt && '获知于' + note.knownAt,
+            note.channel && '经' + note.channel, note.knownBy?.length && '收信人 ' + note.knownBy.join('、'),
+            note.knownIn?.length && '传至' + note.knownIn.join('、')].filter(Boolean).join(' · ');
         return '<div class="tiandao-card-panel" data-world-id="' + escapeHTML(note.id) + '">'
-            + '<strong>' + escapeHTML(note.actor + ' · ' + note.thread) + '</strong>'
+            + '<strong>' + escapeHTML((note.actorType === 'faction' ? '势力 · ' : '') + note.actor + ' · ' + note.thread) + '</strong>'
+            + (delivery ? '<div class="tiandao-field-caption">' + escapeHTML(delivery) + '</div>' : '')
             + '<div class="tiandao-field-caption">' + escapeHTML([status, note.kind === 'observed' ? '正文记录' : '幕后推演',
-                note.stage === 'resolved' ? '已完成' : '进行中', note.impact === 'major' ? '重大变化' : '日常事务', note.time, note.location].filter(Boolean).join(' · ')) + '</div>'
+                note.stage === 'resolved' ? '已完成' : '进行中', note.impact === 'major' ? '重大变化' : '日常事务', note.time, note.region, note.location].filter(Boolean).join(' · ')) + '</div>'
             + '<div class="tiandao-fact-text">' + escapeHTML(note.activity) + '</div>'
             + '<div class="tiandao-field-caption">' + escapeHTML(note.visibility === 'hidden' ? '幕后留档' : '可感知进展 · ' + note.observable) + '</div>'
+            + worldEvolutionDetails(note).map(line => '<div class="tiandao-fact-text">' + escapeHTML(line) + '</div>').join('')
             + '<details><summary>触发依据 · 第 ' + escapeHTML(roundRange) + ' 轮</summary>' + escapeHTML(note.evidence) + '</details>'
             + (note.kind === 'proposed' ? ['accepted', 'rejected'].filter(action => action !== note.decision).map(action =>
                 '<button type="button" class="tiandao-btn tiandao-btn-sm" data-world-action="' + action + '" ' + (busy ? 'disabled' : '') + '>'
@@ -4721,13 +4766,18 @@ function cleanupAvailable() {
 function syncCleanupButtons() {
     const preview = cleanupPreview;
     if (!preview) return;
-    const busy = preview.busy;
+    const { busy, pages, plan } = preview;
+    const changed = cleanupRangeChanged(preview);
     cleanupNode('open').disabled = busy;
     cleanupNode('close').disabled = busy;
-    cleanupNode('review').disabled = busy || !preview.plan.batches.length || preview.plan.calls !== undefined;
+    cleanupNode('review').disabled = busy || changed || !plan.batches.length || plan.calls !== undefined;
     for (const box of cleanupNode('panel').querySelectorAll('input')) box.disabled = busy;
+    for (const key of ['from', 'to']) cleanupNode(key).disabled = busy || !pages.all;
+    for (const key of ['prev', 'next', 'all']) {
+        cleanupNode(key).disabled = busy || !pages[key] || (key !== 'all' && !!plan.error);
+    }
     const count = preview.selected.size;
-    cleanupNode('apply').disabled = busy || !count;
+    cleanupNode('apply').disabled = busy || changed || !count;
     cleanupNode('apply').textContent = count ? `应用所选（${count}）` : '应用所选';
 }
 
@@ -4736,8 +4786,14 @@ function renderCleanupPreview() {
     const { rows, warnings, batches, range, round, calls } = plan;
     cleanupNode('panel').hidden = false;
     cleanupNode('open').setAttribute('aria-expanded', 'true');
+    if (plan.error) {
+        cleanupNode('summary').textContent = plan.error;
+        cleanupNode('results').textContent = '';
+        syncCleanupButtons();
+        return;
+    }
     const status = calls === undefined ? `原文核对预计 ${batches.length} 批` : `已核对 ${calls} 批`;
-    cleanupNode('summary').textContent = `${range} · 账本截至第 ${round} 轮 · ${status} · ${rows.length} 项建议`;
+    cleanupNode('summary').textContent = `${range} · 账本截至第 ${round} 轮 · ${status} · ${rows.length} 项建议${plan.history ? ' · 仅校正至今未变的账本项' : ''}`;
     const notes = warnings.length ? `<details class="tiandao-cleanup-warnings"><summary>${warnings.length} 项提示</summary>${warnings.map(note => `<p>${escapeHTML(note)}</p>`).join('')}</details>` : '';
     const suggestions = rows.map((row, i) => `<label class="tiandao-cleanup-row">
         <input type="checkbox" data-cleanup-row="${i}" ${selected.has(i) ? 'checked' : ''} />
@@ -4748,7 +4804,20 @@ function renderCleanupPreview() {
     syncCleanupButtons();
 }
 
-function openCleanupPreview() {
+function cleanupRangeChanged({ pages: { current } }) {
+    return !!current && (Number(cleanupNode('from').value) !== current.start || Number(cleanupNode('to').value) !== current.end);
+}
+
+function showCleanupRange(pages) {
+    for (const [key, field] of [['from', 'start'], ['to', 'end']]) {
+        const input = cleanupNode(key);
+        input.min = pages.all?.start ?? 1;
+        input.max = pages.all?.end ?? '';
+        input.value = pages.current?.[field] || '';
+    }
+}
+
+function openCleanupPreview(selection = null) {
     if (!cleanupAvailable()) return;
     const ctx = getSTContext(), chat = ctx.chat || [], memory = currentMemoryReference(ctx);
     if (!memory) return updateStatusBar('当前聊天暂无记忆');
@@ -4759,15 +4828,17 @@ function openCleanupPreview() {
     const valid = () => active() && getSettings().includeNativeHidden === hidden && recoveryChatSignature(chat) === signature
         && buildMemoryUpdateBaseline(memory) === baseline;
     const scopes = Array.from(cleanupNode('panel').querySelectorAll('[data-cleanup-scope]:checked'), box => box.dataset.cleanupScope);
-    const plan = scanMemoryCleanup(memory, getCachedRoundIndex(chat, hidden).aiTurns, scopes);
+    const pages = cleanupPages(memory, selection);
+    showCleanupRange(pages);
+    const plan = scanMemoryCleanup(memory, getCachedRoundIndex(chat, hidden).aiTurns, scopes, pages.current);
     const selected = new Set();
     plan.rows.forEach((row, i) => { if (row.safe) selected.add(i); });
-    cleanupPreview = { plan, selected, valid, signature, busy: false };
+    cleanupPreview = { plan, pages, selected, valid, signature, busy: false };
     renderCleanupPreview();
 }
 
 function currentCleanupPreview() {
-    if (!cleanupPreview || cleanupPreview.busy || !cleanupAvailable()) return null;
+    if (!cleanupPreview || cleanupPreview.busy || cleanupPreview.plan.error || cleanupRangeChanged(cleanupPreview) || !cleanupAvailable()) return null;
     if (cleanupPreview.valid()) return cleanupPreview;
     discardCleanupPreview();
     updateStatusBar('聊天或记忆已变化，请重新打开梳理预览', true);
@@ -4855,16 +4926,43 @@ function bindCleanupPanel() {
         if (cleanupPreview) discardCleanupPreview();
         else openCleanupPreview();
     });
+    function rescan(selection, scope) {
+        const preview = cleanupPreview;
+        if (!preview || preview.busy) return;
+        if (!cleanupAvailable() || (preview.plan.calls && !confirm('更改范围会清除本次原文核对建议，重新进行本地检查。继续吗？'))) {
+            if (scope) scope.checked = !scope.checked;
+            showCleanupRange(preview.pages);
+            syncCleanupButtons();
+            return;
+        }
+        openCleanupPreview(selection);
+    }
+    for (const key of ['prev', 'next', 'all']) cleanupNode(key).addEventListener('click', () => {
+        const selection = cleanupPreview?.pages[key];
+        if (selection) rescan(selection);
+    });
+    const isRange = box => box === cleanupNode('from') || box === cleanupNode('to');
+    panel.addEventListener('input', event => {
+        if (isRange(event.target)) syncCleanupButtons();
+    });
+    function commitRange(event) {
+        if (!isRange(event.target) || !cleanupPreview || !cleanupRangeChanged(cleanupPreview)) return;
+        rescan({ start: Number(cleanupNode('from').value), end: Number(cleanupNode('to').value) });
+    }
+    panel.addEventListener('focusout', commitRange);
+    panel.addEventListener('keydown', event => {
+        if (event.key === 'Enter' && isRange(event.target)) {
+            event.preventDefault();
+            commitRange(event);
+        }
+    });
     panel.addEventListener('change', event => {
         const box = event.target;
         if (!cleanupPreview || cleanupPreview.busy) return;
-        if (box.dataset.cleanupScope) {
-            if (cleanupPreview.plan.calls && !confirm('更改范围会清除本次原文核对建议，重新进行本地检查。继续吗？')) {
-                box.checked = !box.checked;
-                return;
-            }
-            discardCleanupPreview();
-            openCleanupPreview();
+        if (isRange(box)) {
+            commitRange(event);
+        } else if (box.dataset.cleanupScope) {
+            rescan(cleanupPreview.pages.current, box);
         } else if (box.dataset.cleanupRow !== undefined) {
             const index = Number(box.dataset.cleanupRow);
             if (box.checked) cleanupPreview.selected.add(index);
@@ -5164,11 +5262,12 @@ function ledgerChanges(memory, entries, knownTodos) {
             change('在场状态', prior.present === false ? '暂离场' : '在场', info.present === false ? '暂离场' : '在场');
             change('位置', prior.location, info.location || '未知位置');
             const before = normalizeCharacterAppearance(prior), after = normalizeCharacterAppearance(info);
-            change('衣着', before.wear, after.wear);
+            change('衣着', formatWearText(before.wear), formatWearText(after.wear));
             change('身体状态', before.bodyStatus, after.bodyStatus);
             change('行动', before.statusAndAction, after.statusAndAction);
             for (const [field, label] of [['inventory', '随身道具'], ['placedItems', '放置物品'], ['removedItemsLock', '卸装锁定']]) {
-                const oldItems = new Set(prior[field] || []), newItems = new Set(info[field] || []);
+                const items = list => new Set(field === 'removedItemsLock' ? (list || []).map(formatRemovedItem) : list || []);
+                const oldItems = items(prior[field]), newItems = items(info[field]);
                 for (const item of oldItems) if (!newItems.has(item)) change(label, item, '');
                 for (const item of newItems) if (!oldItems.has(item)) change(label, '', item);
             }
@@ -5267,10 +5366,7 @@ function buildLedgerHtml(memoryData, freshness = getLedgerFreshness(memoryData),
         const placedItems = Array.isArray(info.placedItems) ? info.placedItems : [];
         const removedItems = Array.isArray(info.removedItemsLock) ? info.removedItemsLock : [];
         const renderItemChips = (items, kind, removed = false) => items.map((text, index) => {
-            const rawText = String(text);
-            const label = removed && !/已摘|未佩戴|已脱/.test(rawText)
-                ? `${rawText}（已脱下/摘下）`
-                : rawText;
+            const label = removed ? formatRemovedItem(text) : String(text);
             const category = kind === "placed" ? "放置物品" : (removed ? "已脱下/摘下记录" : "随身道具");
             const deleteTitle = memoryBusy
                 ? "总结进行中，完成后再删除记录"
@@ -5283,7 +5379,7 @@ function buildLedgerHtml(memoryData, freshness = getLedgerFreshness(memoryData),
                     data-delete-item="${kind}"
                     data-item-index="${index}"
                     title="${deleteTitle}"
-                    aria-label="删除${category}：${escapeHTML(rawText)}"
+                    aria-label="删除${category}：${escapeHTML(label)}"
                     ${memoryBusy ? "disabled" : ""}>
                     <i class="fa-solid fa-trash-can" aria-hidden="true"></i>
                 </button>
@@ -5351,7 +5447,7 @@ function buildLedgerHtml(memoryData, freshness = getLedgerFreshness(memoryData),
         const growthHtml = buildLedgerGrowthTimeline(info, chars);
         const characterTodosHtml = buildLedgerCharacterTodos(normalizedTodos, chars, name, memoryBusy);
         const away = info.present === false;
-        const worldProgress = worldThreads.filter(record => record.note.actor === name);
+        const worldProgress = worldThreads.filter(record => record.note.actorType !== 'faction' && record.note.actor === name);
         const worldProgressHtml = worldProgress.map(({ note }) => '<div class="tiandao-char-prop"><b>'
             + (note.kind === 'observed' ? '剧情进展' : '已采用幕后进展') + '</b> · '
             + escapeHTML([note.time, note.location, note.activity].filter(Boolean).join(' · ')) + '</div>').join('');
@@ -5391,7 +5487,7 @@ function buildLedgerHtml(memoryData, freshness = getLedgerFreshness(memoryData),
                     </div>
                     <div class="sw-ledger-fields">
                         <div class="tiandao-char-prop"><b>所在位置</b>: ${escapeHTML(info.location || '未知位置')}${info.locationRound ? ` · R${escapeHTML(info.locationRound)}` : ''}</div>
-                        <div class="tiandao-char-prop"><b>当前穿着</b>: ${escapeHTML(appearance.wear || "未记录")}</div>
+                        <div class="tiandao-char-prop"><b>当前穿着</b>: ${escapeHTML(formatWearText(appearance.wear) || "未记录")}</div>
                         <div class="tiandao-char-prop"><b>身体状态</b>: ${escapeHTML(appearance.bodyStatus || "未记录")}</div>
                         <div class="tiandao-char-prop"><b>${actionLabel}</b>: ${escapeHTML(appearance.statusAndAction || "无持续行动")}</div>
                     </div>
@@ -5497,7 +5593,7 @@ async function deleteLedgerItem(characterName, itemKind, itemIndex, button = nul
     const fieldLabel = itemKind === "removed" ? "衣物追踪中的已脱下记录"
         : (itemKind === "placed" ? "放置物品" : "随身道具");
     const confirmed = confirm(
-        `确定从「${characterName}」的${fieldLabel}中删除「${itemText}」吗？\n\n`
+        `确定从「${characterName}」的${fieldLabel}中删除「${itemKind === "removed" ? formatRemovedItem(itemText) : itemText}」吗？\n\n`
         + "只会修改当前状态账本，不会改动历史剧情。",
     );
     if (!confirmed) return;
@@ -6571,6 +6667,21 @@ function bindSettingsUI() {
     bindLongTermFactsUI();
     bindPlaceArchiveUI();
     bindWorldArchiveUI();
+    document.getElementById('tiandao_narrative_search')?.addEventListener('input', () => renderNarrativeArchive(null, true));
+    document.getElementById('tiandao_narrative_list')?.addEventListener('change', event => {
+        const id = event.target.id;
+        if (!['td-narrative-category', 'td-narrative-person'].includes(id)) return;
+        renderNarrativeArchive(null, id === 'td-narrative-person');
+        document.getElementById(id)?.focus();
+    });
+    document.getElementById('tiandao_narrative_list')?.addEventListener('click', event => {
+        const node = event.target.closest?.('button[data-narrative-person]');
+        const select = document.getElementById('td-narrative-person');
+        if (!node || !select) return;
+        select.value = node.dataset.narrativePerson;
+        renderNarrativeArchive(null, true);
+        document.getElementById('td-narrative-person')?.focus();
+    });
 
     const bindCheck = (id, key, onChange) => {
         const el = document.getElementById(id);
@@ -6731,6 +6842,17 @@ function bindSettingsUI() {
     refreshApiProfileSelect();
 
     bindInput("tiandao_merge_chunk", "mergeChunkSize", true);
+    const refreshScene = () => {
+        refreshPromptInjection('', { allowNetwork: false }).catch(() => {});
+        updateFloatingWidgetUI();
+    };
+    bindCheck('tiandao_scene_memory', 'sceneMemory', refreshScene);
+    bindCheck('tiandao_scoped_ledger', 'scopedLedger', refreshScene);
+    bindCheck('tiandao_narrative_memory', 'narrativeMemory', enabled => {
+        invalidateActiveSummaryWork('剧情脉络开关已变更');
+        refreshScene();
+        updateStatusBar(enabled ? '从下次归档开始记录剧情脉络' : '已暂停记录与召回，已有脉络仍可查看');
+    });
     bindCheck('tiandao_place_memory', 'placeMemory', enabled => {
         invalidateActiveSummaryWork('地点档案开关已变更');
         refreshPromptInjection('', { allowNetwork: false }).catch(() => {});
@@ -7111,6 +7233,6 @@ function registerMemoryEvents(ctx = getSTContext()) {
 
         registerMemoryEvents(ctx);
         updateFloatingWidgetUI();
-        console.log("[溯微] v1.24.0（旧档梳理与人物记忆）加载完毕！");
+        console.log("[溯微] v1.25.0（场景召回与剧情脉络）加载完毕！");
     } catch (err) { console.error("[溯微] 初始化异常:", err); }
 })();

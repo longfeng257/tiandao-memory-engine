@@ -1,3 +1,5 @@
+import { advanceGrowth, growthSource, growthSituationMatches, independentGrowth, isPrivateGrowth, safeGrowthCue } from './growth-continuity.js';
+
 // Character continuity is stored with the branch ledger, never written into cards or presets.
 export const GROWTH_DIMENSIONS = Object.freeze({
     lifeStage: '人生阶段', nature: '存在与认知机制', cognition: '认知与判断',
@@ -17,10 +19,12 @@ export const CHARACTER_MEMORY_RULES = [
     '人物称呼：重要配角应有已在正文成立的姓名或独有固定称号，不长期使用“某个男人/路人/店员”等泛称。记忆提取不能凭空编造姓名；原文正式揭示姓名时更新 canonicalName、named=true，并保留旧身份称谓到 aliases，账本对象键名继续沿用。不同人物共用“队长/先生”等泛称不代表同一身份，有歧义时不得合并。身份别名与说话习惯分开：自称、敬称、主仆/亲属间称呼记在 addressing，不得把“本少爷”“少爷”“家主”等直接当成人物别名或本名。',
     '地点连续性：location 只在原文明示人物当前所在地点或明确搬迁/行程变化时更新；区分常住地、临时所在与计划目的地，不把“去香港/来自台湾”等信息互相替换。locationEvidence 写本段支持该地点的原文短句，未有新证据时沿用账本地点。',
     '称呼连续性：addressing 记录有剧情依据的稳定自称、惯用称呼及说话者—对象关系，例如“甲自称「本少爷」；手下乙称甲「少爷」”。仅因一次措辞或模型润色，不改写既有习惯；明确发生变化时写 addressingEvidence 中的原文对话。',
-    '角色成长：growth 只保存已经成立的简洁当前状态数组，每项使用稳定 key、dimension、target、state、evidence。dimension 只能为 lifeStage、nature、cognition、personality、values、relationship；target 仅用于关系对象，其他维度留空。沿用同一 key 更新该方面，state 和 evidence 写完整最新值，整体替换旧状态，不拼接历次变化、不逐轮追加或另起 key；lifeStage 和 nature 的 key 分别固定为 lifeStage、nature。',
+    '角色成长：growth 只返回本段有新依据的简洁当前状态或暂态迹象，每项使用稳定 key、dimension、target、state、evidence、turningPoint。dimension 只能为 lifeStage、nature、cognition、personality、values、relationship；target 仅用于关系对象，其他维度留空。沿用同一 key 更新该方面，稳定后整体替换旧状态，不拼接历次变化、不逐轮追加或另起 key；lifeStage 和 nature 的 key 分别固定为 lifeStage、nature。',
     '成长删除：growthRemove 是精确身份 selector 数组，每项只允许 key、dimension、可选 target；relationship 必须填写原成长项的关系对象 target。清除错误、重复或被替代的旧项时，逐项填写其原 key、dimension、target；不按相似文案猜测合并，不连带删除其他方面或关系对象。替换旧 key 时同时给出 growthRemove 和完整的新 growth 项，先删后写。未返回 growth 或 growth=[] 都保留未明确删除的旧项；全部清空也须逐项列出 selector。growthRemove 只是本次命令，不是成长状态，不写入长期档案。',
     'lifeStage 仅依据明确年龄、时间跳跃或发育/衰老事实；nature 记录剧情已明确的存在方式、感知和认知边界，不能仅凭“机械/人类/神明”套用刻板认知或擅自增加能力。不同存在不必遵循人类年龄阶段。',
     '认知、价值、性格与关系的持久变化必须有原文明确表态或后续多次行为支持。evidence 只写一句简短、可核对的事实或短对话，不复述成长过程或展开分析；不把单次愤怒、恐惧、悲伤、受伤、重大事件本身直接推成永久性格改变；可以先只记事件，待有依据再更新成长。允许恢复、反复和关系缓和，不强制成长或全盘改写旧性格。',
+    '成长允许局部例外、反复与恢复。relationship 每个对象按信任、亲近、依赖、戒备、亏欠、边界等分别沿用不同 key，不以好感替代全部关系；residue 仅写和解或转变后仍留下的具体顾虑或例外，属于私密记录。',
+    '所有维度可填 behavior 和 situation。behavior 逐字摘取旁人能观察到的动作或说话习惯，situation 写触发情境短词（如“行程”）。publicReason 仅摘取已公开、在场者可知的直接原因。三者各限120字，不含私下动机、秘密、内心判断或整句证据，不能安全分离时省略。',
     'growth 的 state 描述当前具体判断/选择方式和适用范围；关系变化只作用于对应 target。私密成长及 evidence 仅供该角色演绎，不能让其他角色自动知道，也不写入公共剧情摘要。sourceRound 由插件记录，不要生成轮次或照抄示例。没有依据时省略 growth。',
 ].join('\n');
 
@@ -34,31 +38,69 @@ export const CHARACTER_CONTINUITY_RULES = [
 ].join('\n');
 
 const transitionFields = ['before', 'trigger', 'time'];
-const growthFields = ['state', 'evidence', 'sourceRound', ...transitionFields];
-const currentFields = [...growthFields, 'key', 'dimension', 'target', 'history'];
+const observationFields = ['state', 'evidence', 'sourceRound', ...transitionFields, 'behavior', 'situation', 'publicReason', 'residue', 'turningPoint', 'phase'];
+const growthFields = [...observationFields, 'support'];
+const currentFields = [...growthFields, 'key', 'dimension', 'target', 'history', 'signal'];
 const validRound = round => Number.isSafeInteger(round) && round >= 0;
 
 function validGrowthPoint(point, fields) {
     return object(point) && Object.keys(point).every(key => fields.includes(key))
         && text(point.state) && text(point.evidence)
+        && (point.turningPoint === undefined || typeof point.turningPoint === 'boolean')
         && transitionFields.every(key => point[key] === undefined || typeof point[key] === 'string');
 }
 
-// Keep history flat. A point never carries identity fields or a copy of its own history.
-function growthPoint(entry) {
+// Commands may echo server-owned fields. Only stored reads restore them. The
+// corroborating observation is a leaf, never a nested copy of the whole aspect.
+function growthPoint(entry, { stored = true, strict = false, dimension = entry.dimension } = {}) {
     const point = { state: text(entry.state), evidence: text(entry.evidence, 700),
         sourceRound: validRound(entry.sourceRound) ? entry.sourceRound : 0 };
     for (const key of transitionFields) {
         const value = text(entry[key]);
         if (value && !(key === 'before' && value === point.state)) point[key] = value;
     }
+    if (typeof entry.turningPoint === 'boolean') point.turningPoint = entry.turningPoint;
+    for (const key of ['behavior', 'situation', 'publicReason', 'residue']) {
+        if (entry[key] === undefined) continue;
+        const value = entry[key];
+        const valid = typeof value === 'string' && value.length <= 120 && !/[<>\x00-\x1f]/.test(value)
+            && (key !== 'residue' || dimension === 'relationship');
+        if (!valid && stored && strict) throw Error('角色成长行为或情境格式无效');
+        if (!valid || !value.trim()) continue;
+        if (key === 'behavior' && [point.state, point.evidence].includes(value.trim())) continue;
+        point[key] = value.trim();
+    }
+    if (!stored) return point;
+    if (entry.phase !== undefined) {
+        if (entry.phase === 'stable' || entry.phase === 'tentative') point.phase = entry.phase;
+        else if (strict) throw Error('角色成长阶段无效');
+    }
+    if (entry.support !== undefined) {
+        const support = observation(entry.support, dimension, strict);
+        if (support && point.phase === 'stable' && point.turningPoint === false && independentGrowth(support, point)) point.support = support;
+        else if (strict) throw Error('角色成长缺少独立依据');
+    }
+    if (point.phase && (point.phase === 'stable' ? !point.turningPoint && !point.support : point.turningPoint !== false)) {
+        if (strict) throw Error('角色成长阶段与依据不符');
+        point.phase = 'tentative';
+        point.turningPoint = false;
+    }
     return point;
+}
+
+function observation(value, dimension, strict) {
+    if (!validGrowthPoint(value, observationFields) || !validRound(value.sourceRound)
+        || value.phase !== 'tentative' || value.turningPoint !== false) {
+        if (strict) throw Error('角色成长迹象缺少有效状态、剧情依据或 sourceRound');
+        return null;
+    }
+    return growthPoint(value, { strict, dimension });
 }
 
 function restoreHistory(entry, current, strict) {
     if (entry.history === undefined) return;
-    if (!Array.isArray(entry.history) || entry.dimension === 'relationship') {
-        if (strict) throw Error('角色成长历史必须为非关系项的变化数组');
+    if (!Array.isArray(entry.history) || (entry.dimension === 'relationship' && current.phase !== 'stable')) {
+        if (strict) throw Error('角色成长历史必须为有效的变化数组');
         return;
     }
     const history = [];
@@ -67,7 +109,7 @@ function restoreHistory(entry, current, strict) {
             if (strict) throw Error('角色成长历史缺少有效状态、剧情依据或 sourceRound');
             continue;
         }
-        const normalized = growthPoint(point);
+        const normalized = growthPoint(point, { strict, dimension: entry.dimension });
         const previous = history.at(-1);
         if (previous?.state === normalized.state) continue;
         if (previous) normalized.before = previous.state;
@@ -103,10 +145,15 @@ export function normalizeGrowth(value, { strict = false, maxEntries = strict ? 1
         const dimension = entry.dimension;
         const key = ['lifeStage', 'nature'].includes(dimension) ? dimension : text(entry.key, 100);
         const target = dimension === 'relationship' ? text(entry.target, 100) : '';
-        const normalized = { key, dimension, target, ...growthPoint(entry) };
+        const normalized = { key, dimension, target, ...growthPoint(entry, { stored, strict }) };
         if (stored) {
             if (strict && entry.sourceRound !== undefined && !validRound(entry.sourceRound)) throw Error('角色成长 sourceRound 无效');
             restoreHistory(entry, normalized, strict);
+            if (entry.signal !== undefined) {
+                const signal = observation(entry.signal, dimension, strict);
+                if (signal && normalized.phase !== 'tentative' && signal.state !== normalized.state) normalized.signal = signal;
+                else if (strict) throw Error('角色成长迹象与现有状态冲突');
+            }
         }
         result.set(growthIdentity(normalized), normalized);
     }
@@ -140,7 +187,7 @@ export function normalizeGrowthRemovals(value, { strict = false } = {}) {
     return [...result.values()];
 }
 
-export function mergeGrowth(previous, incoming, roundNumber = 0, removals = [], storyTime = '') {
+export function mergeGrowth(previous, incoming, roundNumber = 0, removals = [], storyTime = '', { sourceText } = {}) {
     // Validate the whole command before removing anything; legacy stored entries remain tolerant.
     const updates = normalizeGrowth(incoming, { strict: true });
     const selectors = normalizeGrowthRemovals(removals, { strict: true });
@@ -148,16 +195,29 @@ export function mergeGrowth(previous, incoming, roundNumber = 0, removals = [], 
     const prior = new Map(normalizeGrowth(previous).map(entry => [growthIdentity(entry), entry]));
     const result = new Map(prior);
     for (const selector of selectors) result.delete(growthIdentity(selector));
+    let source;
     for (const entry of updates) {
         const id = growthIdentity(entry);
         const old = prior.get(id);
-        // A repeated state is not another transition. Keep the original context even
-        // when the model rephrases the evidence. Relationships retain their old rules.
-        if (old?.state === entry.state && (entry.dimension !== 'relationship' || old.evidence === entry.evidence)) {
-            result.set(id, old);
+        entry.sourceRound = validRound(roundNumber) ? roundNumber : 0;
+        if (entry.turningPoint !== undefined) {
+            if (!entry.time && anchor && anchor !== '未知时间') entry.time = anchor;
+            source ??= growthSource(sourceText);
+            const next = advanceGrowth(old, entry, source, value => growthPoint(value, { dimension: entry.dimension }));
+            if (next) result.set(id, next);
             continue;
         }
-        entry.sourceRound = validRound(roundNumber) ? roundNumber : 0;
+        // Older clients supplied summaries, not quotes. They cannot corroborate,
+        // promote or overwrite an independently tracked observation.
+        if (old?.phase || old?.signal || entry.situation || entry.publicReason || entry.residue) {
+            if (old) result.set(id, old);
+            continue;
+        }
+        // A repeated state is not another transition.
+        if (old?.state === entry.state && (entry.dimension !== 'relationship' || old.evidence === entry.evidence)) {
+            result.set(id, entry.behavior ? { ...old, behavior: entry.behavior } : old);
+            continue;
+        }
         if (entry.dimension !== 'relationship') {
             if (!entry.time && anchor && anchor !== '未知时间') entry.time = anchor;
             if (old) {
@@ -218,12 +278,66 @@ export function shouldTrackCharacter(name, info = {}, { existing = false } = {})
     return true; // Existing named records remain compatible; the model classifies significance as it reads story.
 }
 
+function growthState(entry) {
+    return (entry.phase === 'tentative' ? '暂态迹象（尚未稳定）：' : '') + entry.state
+        + (entry.residue ? '；仍有保留：' + entry.residue : '');
+}
+
+function growthLabel(entry, characters) {
+    return GROWTH_DIMENSIONS[entry.dimension] + (entry.target ? ' · ' + characterDisplayName(entry.target, characters[entry.target]) : '');
+}
+
 export function formatCharacterGrowth(info = {}, characters = {}) {
     return normalizeGrowth(info.growth).map(entry => ({
-        key: entry.key,
-        label: GROWTH_DIMENSIONS[entry.dimension] + (entry.target ? ' · ' + characterDisplayName(entry.target, characters[entry.target]) : ''),
-        state: entry.state, evidence: entry.evidence, sourceRound: entry.sourceRound,
+        key: entry.key, label: growthLabel(entry, characters),
+        state: growthState(entry) + (entry.signal ? '；' + growthState(entry.signal) : ''),
+        evidence: entry.evidence, sourceRound: entry.sourceRound,
     }));
+}
+
+// Keep the prompt projection separate from the owner-facing timeline and extractor.
+// Old non-relationship states remain visible for compatibility. New NPC entries
+// expose only explicitly observable cues, never keys, history, residue or evidence.
+export function formatGrowthRecall(info = {}, characters = {}, {
+    name, primaryKey, sceneCharacters = [], contextText = '', includeGrowthIdentity = false,
+} = {}) {
+    const self = Boolean(primaryKey && primaryKey === name);
+    const scene = sceneCharacters instanceof Set ? sceneCharacters : new Set(sceneCharacters);
+    const lines = [];
+    for (const entry of normalizeGrowth(info.growth)) {
+        const { key, dimension, target } = entry;
+        const legacyVisible = !entry.phase && !target && !isPrivateGrowth(entry.state) && !isPrivateGrowth(key);
+        const inScene = scene.has(name) && (!target || scene.has(target));
+        const visible = self || legacyVisible;
+        let identity = '';
+        if (includeGrowthIdentity && visible) {
+            identity = '；更新标识: ' + JSON.stringify({ key, dimension, target }).replace(/</g, '\\u003c').replace(/>/g, '\\u003e');
+        }
+        for (const point of [entry, entry.signal].filter(Boolean)) {
+            // Read cues from the corroborating round without copying them to this
+            // round. Removing the first observation must also remove its cues.
+            const cueSource = point.support && !point.behavior && !point.publicReason && !point.situation ? point.support : point;
+            const matches = growthSituationMatches(cueSource.situation, contextText);
+            const showState = (self || legacyVisible && point === entry)
+                && (!point.phase || (matches && (!target || scene.has(target))));
+            const cues = [];
+            if (matches && (inScene || self && (!target || scene.has(target)))) {
+                if (safeGrowthCue(cueSource.behavior, cueSource)) cues.push((target ? '与' + characterDisplayName(target, characters[target]) + '互动时' : '')
+                    + '可见的习惯: ' + cueSource.behavior);
+                if (point.phase && safeGrowthCue(cueSource.publicReason, cueSource)) cues.push('公开原因: ' + cueSource.publicReason);
+            }
+            if (showState) {
+                const prefix = point.phase === 'tentative' ? '暂态迹象·' : '长期成长·';
+                lines.push(prefix + growthLabel(entry, characters) + ': ' + point.state
+                    + (point.residue ? '；仍有保留：' + point.residue : '')
+                    + (cues.length ? '；' + cues.join('；') : '') + identity);
+                identity = '';
+            } else if (cues.length) {
+                lines.push((point.phase === 'tentative' ? '偶发表现（尚未稳定）·' : '') + cues.join('；'));
+            }
+        }
+    }
+    return lines.map(line => '\n    - ' + line).join('');
 }
 
 export function formatGrowthTimeline(info = {}, characters = {}) {
@@ -233,8 +347,8 @@ export function formatGrowthTimeline(info = {}, characters = {}) {
         const label = GROWTH_DIMENSIONS[entry.dimension]
             + (entry.key === entry.dimension || entry.key === GROWTH_DIMENSIONS[entry.dimension] ? '' : ' · ' + entry.key);
         // Newest first within an aspect also resolves ties for legacy / unknown rounds.
-        for (const point of [entry, ...(entry.history || []).slice().reverse()]) {
-            rows.push({ label, before: point.before || '', state: point.state, trigger: point.trigger || '',
+        for (const point of [entry.signal, entry, ...(entry.history || []).slice().reverse()].filter(Boolean)) {
+            rows.push({ label, before: point.before || '', state: growthState(point), trigger: point.trigger || '',
                 time: point.time || '', evidence: point.evidence, sourceRound: point.sourceRound });
         }
     }
@@ -245,24 +359,48 @@ export function formatGrowthTimeline(info = {}, characters = {}) {
 // before links from surviving points, including when deleting the first or last one.
 function rebaseGrowthEntry(entry, mapRound, previous) {
     const { history = [], key, dimension, target } = entry;
-    if (dimension === 'relationship' || (!history.length && !previous)) {
+    if (!entry.phase && !entry.signal && (dimension === 'relationship' || (!history.length && !previous))) {
         const sourceRound = entry.sourceRound ? mapRound(entry.sourceRound) : 0;
         return sourceRound === null ? previous : { ...entry, sourceRound };
     }
     const points = [];
-    for (const [index, point] of [...history, entry].entries()) {
+    let signal;
+    // Losing either supporting round invalidates a two-observation promotion.
+    // Keep the surviving observation and restore the last proven baseline.
+    for (const [index, point] of [...history, entry, entry.signal].entries()) {
+        if (!point) continue;
         const sourceRound = point.sourceRound ? mapRound(point.sourceRound) : 0;
-        if (sourceRound === null || points.at(-1)?.state === point.state) continue;
-        const next = { ...growthPoint(point), sourceRound };
+        const supportRound = point.support && mapRound(point.support.sourceRound);
+        if (sourceRound === null && !supportRound) continue;
+        const next = sourceRound === null ? { ...point.support, sourceRound: supportRound }
+            : { ...growthPoint(point, { dimension }), sourceRound };
+        if (next.support && supportRound) next.support.sourceRound = supportRound;
+        if (next.support && !supportRound) {
+            delete next.support;
+            delete next.before;
+            next.phase = 'tentative';
+        }
+        if (next.phase === 'tentative') {
+            signal = next;
+            continue;
+        }
+        signal = undefined;
+        if (points.at(-1)?.state === next.state) continue;
         if (points.length) next.before = points.at(-1).state;
         else if (index) delete next.before;
         points.push(next);
     }
-    if (!points.length) return previous;
+    if (!points.length) {
+        if (!signal) return previous;
+        if (previous && previous.phase !== 'tentative' && previous.sourceRound < signal.sourceRound && previous.state !== signal.state) {
+            return { ...previous, signal };
+        }
+        return { key, dimension, target, ...signal };
+    }
     // Undoing a removal can restore an older prefix missing from *every* subsequent
     // snapshot, even after the same aspect has been re-established and changed again.
     const prefix = [];
-    if (previous && points[0].sourceRound) {
+    if (previous && previous.phase !== 'tentative' && points[0].sourceRound) {
         for (const point of [...(previous.history || []), growthPoint(previous)]) {
             if (point.sourceRound >= points[0].sourceRound) break;
             prefix.push(point);
@@ -274,7 +412,8 @@ function rebaseGrowthEntry(entry, mapRound, previous) {
     }
     const surviving = prefix.concat(points);
     const current = surviving.pop();
-    return { key, dimension, target, ...current, ...(surviving.length ? { history: surviving } : {}) };
+    return { key, dimension, target, ...current, ...(surviving.length ? { history: surviving } : {}),
+        ...(signal && signal.state !== current.state ? { signal } : {}) };
 }
 
 // Replay the original and surviving growth chains together so a deleted removal can revert.

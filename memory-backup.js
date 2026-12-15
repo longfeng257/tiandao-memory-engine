@@ -3,6 +3,7 @@ import { normalizeLongTermFacts, normalizeFactVectors } from "./long-term-memory
 import { normalizeCharacterMemory } from "./character-memory.js";
 import { normalizePlaceNotes } from './place-memory.js';
 import { validateTodo } from './todo-memory.js';
+import { normalizeNarrativeNotes } from './narrative-memory.js';
 import { normalizeRelationNotes } from './relationship-memory.js';
 import { normalizeWorldNotes, normalizeWorldDecisions } from './world-story.js';
 
@@ -127,7 +128,7 @@ function validateEntry(entry, level, path) {
             && isInt(entry.endMessageId, entry.startMessageId), path + '.placeNotes 来源');
         normalizePlaceNotes(entry.placeNotes, { strict: true });
     }
-    for (const [field, normalize] of [['relationNotes', normalizeRelationNotes], ['worldNotes', normalizeWorldNotes], ['worldDecisions', normalizeWorldDecisions]]) {
+    for (const [field, normalize] of [['narrativeNotes', normalizeNarrativeNotes], ['relationNotes', normalizeRelationNotes], ['worldNotes', normalizeWorldNotes], ['worldDecisions', normalizeWorldDecisions]]) {
         if (!owns(entry, field)) continue;
         requireValid((level ?? entry.level ?? 0) === 0 && isInt(entry.startMessageId)
             && isInt(entry.endMessageId, entry.startMessageId), path + '.' + field + ' 来源');

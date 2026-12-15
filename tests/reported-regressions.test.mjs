@@ -476,7 +476,9 @@ test('large item lists retain every distinct object while updating duplicates', 
     assert.equal(merged.characters.甲.removedItemsLock.length, 180);
     assert.ok(merged.characters.甲.removedItemsLock.includes(updated));
     const prompt = buildInjectedMemoryPrompt({ stateLedger: merged }, [], '', { ledgerOnly: true });
-    for (const item of [...inventory, ...locks.slice(1), updated]) assert.ok(prompt.includes(item), item);
+    for (const item of inventory) assert.ok(prompt.includes(item), item);
+    const expected = locks.slice(1).map((_, i) => `外套编号${i + 1}：已脱下`);
+    assert.ok(prompt.includes([...expected, '外套编号0：已脱下放于桌上'].join('; ')));
 });
 
 test('large item lists survive JSON reloads and all state delta replacement shapes', () => {

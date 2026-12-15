@@ -3619,7 +3619,8 @@ test("import normalization drops unknown fields and bounds snapshots and vectors
     assert.equal(data.rawVectors[0].sig, "12:abc");
     assert.equal(data.rawVectors[0].embedding[0], 0.12345678);
     assert.equal(data.rawVectors[1].embedding, undefined);
-    assert.equal(Object.keys(entry.postStateSnapshot.characters).length, 200);
+    assert.equal(Object.keys(entry.postStateSnapshot.characters).length, 250);
+    assert.equal(entry.postStateSnapshot.characters['角色249'].location.length, 500);
     assert.equal(entry.postStateSnapshot.unknownStateField, undefined);
     assert.equal(
         entry.postStateSnapshot.characters["角色0"].unknownCharacterField,

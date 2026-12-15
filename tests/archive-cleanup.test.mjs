@@ -35,6 +35,14 @@ function apply(data, rows) {
     return draft;
 }
 
+test('旧梳理协议不能去掉消息范围或将私密脉络补成公开地点', () => {
+    const data = memory(entry(1, { worldNotes: [{ ...observed, knownBy: ['阿绫'], channel: '书信' }],
+        narrativeNotes: [{ visibility: 'private', evidence: place.evidence }] }));
+    assert.deepEqual(archiveCleanupRequest(data, data.archivePool[0], all).context.worldNotes.notes, []);
+    const { rows } = review(data, { worldNotes: [{ ...observed, index: 0 }, { ...observed }], placeNotes: [place] });
+    assert.equal(rows.length, 0);
+});
+
 test('完全重复仅在当前 L0 去重，保留重新成立的关系、跨轮历史与未选字段', () => {
     const data = memory(entry(1, { relationNotes: [relation, relation, relation, ended, relation], placeNotes: [place, place],
         worldNotes: [observed, observed, proposed, proposed] }), entry(2, { relationNotes: [relation] }),

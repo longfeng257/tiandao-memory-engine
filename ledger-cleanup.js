@@ -1,6 +1,6 @@
 import {
     applyStateChanges, deepClone, getStateLedgerCursor, isTodoActive, ledgerItemIdentity,
-    normalizeCharacterItems, parseRoundRange, resolveStateLedgerAfterEntry,
+    formatRemovedItem, formatWearText, normalizeCharacterItems, parseRoundRange, resolveStateLedgerAfterEntry,
 } from './memory-engine.js';
 import { normalizeGrowth, normalizeGrowthRemovals } from './character-memory.js';
 import { validateTodo } from './todo-memory.js';
@@ -137,12 +137,14 @@ export function ledgerCleanupRequest(memory, scopes) {
         if (scopes.has('characters')) fields.push(...statusFields, 'locationEvidence', 'addressingEvidence');
         context.characters = Object.fromEntries(Object.entries(memory.stateLedger.characters).map(([name, info]) => {
             const current = pick(info, fields);
+            if (typeof current.wear === 'string') current.wear = formatWearText(current.wear);
+            if (Array.isArray(current.removedItemsLock)) current.removedItemsLock = current.removedItemsLock.map(formatRemovedItem);
             if (scopes.has('growth')) current.growth = (info.growth || []).filter(g => g.dimension !== 'relationship')
                 .map(g => pick(g, ['dimension', 'key', 'target', 'state', 'evidence', 'time', 'trigger']));
             return [name, current];
         }));
     }
-    if (scopes.has('characters')) rules.push(`changes.characters[人物键] 可写 ${statusFields.join('、')}，present 和 viewTargetVisible 为布尔，其余为当前完整文本，地点和称呼必须有原文依据。不得解除卸装锁。`);
+    if (scopes.has('characters')) rules.push(`changes.characters[人物键] 可写 ${statusFields.join('、')}，present 和 viewTargetVisible 为布尔，其余为当前完整文本，地点和称呼必须有原文依据。wear 每件用“衣服名：介绍”，按顿号分隔，保留名称中的颜色、编号、所有者，只写实际穿戴，不追加括号标签。不得解除卸装锁。`);
     if (scopes.has('items')) rules.push(`changes.characters[人物键] 仅用 ${commands.join('、')} 字符串数组操作物品，每组一件。沿用含颜色、编号、所有者的稳定名称，冒号后写现状。转交、放下、取回须同组写出来源 Remove 与目标 Add。同物异名须有明确同一实物证据，Remove 旧名并 Add 保留项。不得操作卸装锁。`);
     if (scopes.has('growth')) rules.push('changes.characters[人物键].growth 用 [{dimension,key,state}]，可附 trigger、time；growthRemove 用 [{dimension,key}] 精确删除。dimension 仅 lifeStage、nature、cognition、personality、values，前两者以维度名为 key。不要返回历史或关系。');
     if (scopes.has('todos')) {
@@ -183,7 +185,7 @@ function statusPart(ledger, name, key, value, round, evidence, visible) {
         return person && pick(person, key === 'wear' ? [...fields, 'inventory', 'removedItemsLock'] : fields);
     };
     const view = key === 'viewTarget' && visible !== undefined;
-    const show = person => view ? `${person[key]}（${person.viewTargetVisible ? '可见' : '不可见'}）` : person[key];
+    const show = person => key === 'wear' ? formatWearText(person.wear) : view ? `${person[key]}（${person.viewTargetVisible ? '可见' : '不可见'}）` : person[key];
     return { slots: [[name, fields[0]]], read, label: `${name} · ${labels[key]}`, before: show(info), after: show(next),
         write(state) { Object.assign(state.characters[name], pick(next, fields)); } };
 }
@@ -379,9 +381,11 @@ function suggestion(ledger, edit, round) {
 
 // Work backwards. Even a later confirmation of the current value supersedes an earlier edit.
 // A gap or a failed batch breaks the proof for all earlier rounds, never for later ones.
-export function reviewLedgerCleanup(memory, scopes, sources, rows, warnings) {
+export function reviewLedgerCleanup(memory, scopes, sources, rows, warnings, history = null) {
     if (!sources.length) return;
-    const cursor = getStateLedgerCursor(memory);
+    const cursor = history ? { endMessageId: history.end.endMessageId, round: parseRoundRange(history.end.roundRange).end }
+        : getStateLedgerCursor(memory);
+    const pending = [];
     const archive = (memory.archivePool || []).filter(e => e.level === 0);
     const ledger = memory.stateLedger;
     let expectedEnd = cursor.round || sources.at(-1).round;
@@ -416,7 +420,7 @@ export function reviewLedgerCleanup(memory, scopes, sources, rows, warnings) {
                     if (superseded) { warnings.push(`第 ${round} 轮建议与较新记录冲突，已保留后者。`); continue; }
                     const row = suggestion(ledger, plan, round);
                     if (!row) continue;
-                    if (!latest) {
+                    if (!latest || history) {
                         const unchanged = frames.every(frame => {
                             if (!frame.entry) return false;
                             if (!('state' in frame)) frame.state = resolveStateLedgerAfterEntry(memory, frame.entry);
@@ -424,7 +428,8 @@ export function reviewLedgerCleanup(memory, scopes, sources, rows, warnings) {
                         });
                         if (!unchanged) { warnings.push(`第 ${round} 轮「${row.title}」有后续变化或缺少历史依据，已保留当前账本。`); continue; }
                     }
-                    rows.push(row);
+                    if (history) pending.push({ row, parts: plan.parts, round });
+                    else rows.push(row);
                 } catch (error) {
                     invalid = true;
                     warnings.push(`第 ${round} 轮账本建议已跳过：${error.message}`);
@@ -435,5 +440,18 @@ export function reviewLedgerCleanup(memory, scopes, sources, rows, warnings) {
             warnings.push(`第 ${round} 轮账本结果无效：${error.message}`);
         }
         if (invalid && i) { warnings.push('后续核对不完整，已跳过更早的账本校正。'); break; }
+    }
+    // Replay later snapshots once locally, including changes that were later reversed.
+    if (pending.length) {
+        for (const state of history.states()) {
+            for (const proposal of pending) {
+                if (!proposal.changed) proposal.changed = !state?.characters || proposal.parts.some(p => !same(p.read(state), p.read(ledger)));
+            }
+            if (pending.every(p => p.changed)) break;
+        }
+        for (const { changed, row, round } of pending) {
+            if (changed) warnings.push(`第 ${round} 轮「${row.title}」在选段后有变化，已保留当前账本。`);
+            else rows.push(row);
+        }
     }
 }

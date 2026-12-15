@@ -51,17 +51,25 @@ test("story browsing controls are grouped separately from batch operations", () 
 
 test("settings point to the active archive tabs", () => {
     const markup = buildWidgetMarkup();
-    for (const name of ['地点', '关系', '事实']) assert.ok(markup.includes(`档案 → ${name}`));
+    for (const name of ['地点', '关系', '事实', '脉络']) assert.ok(markup.includes(`档案 → ${name}`));
+    for (const name of ['scene_memory', 'scoped_ledger', 'narrative_memory']) {
+        assert.ok(markup.includes(`id="tiandao_${name}" type="checkbox"`));
+    }
+    assert.match(markup, /id="tiandao_book_narrative" aria-controls="tiandao_narrative_panel"/);
+    assert.match(markup, /id="tiandao_narrative_search" type="search"/);
     assert.doesNotMatch(markup, /旧历史在剧情页提取|剧情页可从关系双方反查|原文依据可在剧情页查看/);
 });
 
-test("story cleanup opens separately with local scopes and an explicit API review", () => {
+test("archive cleanup sits above the archive books, separate from story rebuild", () => {
     const markup = buildWidgetMarkup();
-    const story = markup.slice(markup.indexOf('id="tiandao_tab_story_content"'), markup.indexOf('id="tiandao_story_page_timeline"'));
-    const operations = story.match(/<details class="tiandao-story-operations">[\s\S]*?<\/details>/)?.[0];
-    assert.match(operations, /轮次整理[\s\S]*?<button type="button" id="tiandao_cleanup_open"[^>]*aria-controls="tiandao_cleanup_panel"[^>]*>重新梳理 · 保留剧情<\/button>/);
-    const panel = operations.match(/<section id="tiandao_cleanup_panel"[^>]* hidden>([\s\S]*?)<\/section>/)?.[1];
-    assert.ok(panel, "cleanup preview starts hidden inside round operations");
+    const archiveStart = markup.indexOf('id="tiandao_tab_archive_content"');
+    const story = markup.slice(markup.indexOf('id="tiandao_tab_story_content"'), archiveStart);
+    assert.match(story, /轮次整理[\s\S]*?id="tiandao_story_rebuild_all_btn"/);
+    assert.doesNotMatch(story, /tiandao_cleanup_/);
+    const tools = markup.slice(archiveStart, markup.indexOf('<nav class="tiandao-bookmarks"', archiveStart));
+    assert.match(tools, /<button type="button" id="tiandao_cleanup_open"[^>]*aria-controls="tiandao_cleanup_panel"[^>]*>重新梳理 · 保留剧情<\/button>/);
+    const panel = tools.match(/<section id="tiandao_cleanup_panel"[^>]* hidden>([\s\S]*?)<\/section>/)?.[1];
+    assert.ok(panel, "cleanup preview starts hidden above the archive bookmarks");
     const scopes = [...panel.matchAll(/<input type="checkbox" data-cleanup-scope="([a-z]+)"([^>]*)>/g)];
     assert.deepEqual(scopes.map(match => match[1]).sort(), ["characters", "growth", "items", "places", "relations", "todos", "world"]);
     assert.deepEqual(scopes.filter(match => /\bchecked\b/.test(match[2])).map(match => match[1]).sort(), ["items", "relations"]);
@@ -71,8 +79,13 @@ test("story cleanup opens separately with local scopes and an explicit API revie
     assert.match(panel, /<p id="tiandao_cleanup_summary"[^>]*role="status"[^>]*><\/p>/);
     assert.match(panel, /<div id="tiandao_cleanup_results"><\/div>/);
     const buttons = [...panel.matchAll(/<button type="button" id="tiandao_cleanup_(\w+)"[^>]*>([^<]+)<\/button>/g)];
-    assert.deepEqual(buttons.map(match => match.slice(1)), [["review", "按原文核对"], ["apply", "应用所选"], ["close", "放弃预览"]]);
-    assert.equal(panel.match(/<button\b/g).length, 3, "local scanning needs no button");
+    for (const [key, label] of [['from', '起始'], ['to', '结束']]) {
+        assert.match(panel, new RegExp(`id="tiandao_cleanup_${key}"[^>]*type="number"[^>]*aria-label="梳理${label}轮次"`));
+    }
+    assert.match(panel, /默认最近 10 条归档/);
+    assert.deepEqual(buttons.map(match => match.slice(1)), [["prev", "上一段"], ["next", "下一段"], ["all", "全部"],
+        ["review", "按原文核对"], ["apply", "应用所选"], ["close", "放弃预览"]]);
+    assert.equal(panel.match(/<button\b/g).length, 6, "local scanning needs no button");
 });
 
 test("cleanup previews give long edits a flexible grid column and theme-aware feedback", () => {
@@ -239,22 +252,22 @@ test("appearance resolves old settings separately from gallery picks and falls b
     };
     const apply = new Function("document", "getSettings", "numOr", `${source}\nreturn applyWidgetAppearance;`)(document, () => settings, () => 100);
     const icons = new Set();
-    for (const id of ["rose", "moonveil", "emerald", "threadbook", "starglass", "washipaper", "pudding", "grimoire", "celadon"]) {
+    for (const id of ["rose", "moonveil", "emerald", "threadbook", "starglass", "washipaper", "pudding", "grimoire"]) {
         settings.widgetTheme = id;
         apply();
         assert.equal(document.documentElement.dataset.swTheme, id);
         assert.match(orb.innerHTML, /^<svg /);
         icons.add(orb.innerHTML);
     }
-    assert.equal(icons.size, 9);
-    for (const [raw, expected] of [["porcelain", "celadon"], ["journal", "threadbook"], ["matcha", "washipaper"], ["unknown", "rose"], [undefined, "rose"]]) {
+    assert.equal(icons.size, 8);
+    for (const [raw, expected] of [["celadon", "rose"], ["porcelain", "rose"], ["journal", "threadbook"], ["matcha", "washipaper"], ["unknown", "rose"], [undefined, "rose"]]) {
         settings.widgetTheme = raw;
         apply();
         assert.equal(document.documentElement.dataset.swTheme, expected);
         assert.equal(settings.widgetTheme, raw);
     }
-    assert.match(indexSource, /value="celadon">宋瓷冰裂/);
-    assert.match(styleSource, /:root\[data-sw-theme="celadon"\]/);
+    assert.doesNotMatch(indexSource, /tiandao_theme_legacy|宋瓷|value="celadon"/);
+    assert.doesNotMatch(styleSource, /tiandao_theme_legacy|data-sw-theme="(?:celadon|porcelain)"/);
 });
 
 test("expanded widget hides the pill and uses the card as its drag surface", () => {
@@ -738,7 +751,7 @@ test("chat mutations abort in-flight summaries instead of wasting the request", 
 test("long-chat hot paths reuse normalized memory and cap raw scanning", () => {
     assert.match(indexSource, /cleanupPlaceholderCharacters\(memoryData, ctx\.name1 \|\| "", true\)/);
     assert.match(indexSource, /retrieveRelevantArchivedMemories\([\s\S]{0,250}\{ skipNormalize: true,/);
-    assert.match(indexSource, /pruneStaleCharacters\([\s\S]{0,180}skipNormalize: true/);
+    assert.doesNotMatch(indexSource, /pruneStaleCharacters\(/, 'generating an archive must not prune the stored cast');
     assert.match(engineSource, /messageTextHashCache/);
     assert.match(indexSource, /currentMemoryReference\(\) === memoryData/);
     assert.match(indexSource, /renderStoryTimeline\(memoryData\)/);

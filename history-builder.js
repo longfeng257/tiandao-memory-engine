@@ -1,11 +1,57 @@
+import { buildSceneContext } from './scene-memory.js';
+import { recallNarrative } from './narrative-memory.js';
 import { getActiveFacts } from './long-term-memory.js';
-import { PLACE_KINDS, buildPlaceAtlas, recallPlaces } from './place-memory.js';
+import { formatPlaceHit, buildPlaceAtlas, recallPlaces } from './place-memory.js';
 import { RELATION_KINDS, buildRelationshipIndex, recallRelationships } from './relationship-memory.js';
 import { resolveWorldMode, worldStoryRecords, worldProgressForPrompt, worldDirectorPrompt } from './world-story.js';
-import { buildStateUpdateInstruction, stripStateUpdateMessage } from "./state-protocol.js";
-import { sanitizeSummaryFlourish, buildInjectedMemoryPrompt, buildRoundMessageIndex, computeHiddenMessageCutoff, estimatePromptTokens, numOr, parseRoundRange, getL0CoverageRanges, hasSummaryFacts, isRoundRangeCovered, resolveStateLedgerAfterEntry, getStateLedgerAtMessage, resolveStateUpdateMode } from "./memory-engine.js";
+import { buildStateUpdateInstruction, stripStateUpdateMessage, stripStateUpdateBlocks } from "./state-protocol.js";
+import { cleanMessageText } from './host-prompt.js';
+import { ledgerItemIdentity, sanitizeSummaryFlourish, buildInjectedMemoryPrompt, buildRoundMessageIndex, computeHiddenMessageCutoff, estimatePromptTokens, numOr, parseRoundRange, getL0CoverageRanges, hasSummaryFacts, isRoundRangeCovered, resolveStateLedgerAfterEntry, getStateLedgerAtMessage, resolveStateUpdateMode } from "./memory-engine.js";
 
 const hasHistoricalFacts = hasSummaryFacts;
+
+// Only expand underspecified replies. A short but explicit question (e.g. 铜钥匙呢) stays in control.
+export function contextualRetrievalQuery(user, messages, settings) {
+    if (!settings.sceneMemory || !user) return user;
+    const cue = user.replace(/[\s\p{P}*]/gu, '');
+    if (cue.length > 24 || !/^(?:继续(?:吧|写|剧情|说|下去)?|然后呢?|接下来呢?|后来呢?|嗯+|好(?:吧|的)?|那(?:件事|个|里)呢|[他她它](?:们)?(?:后来|现在|接着)?(?:呢|怎么样了?|去哪(?:里)?了?|说了什么|怎么说|是谁)|我?(?:伸手|默默|点点头)?(?:接过|接住|拿起|打开|推开|收下|看向|跟着|望向|翻开|拆开)(?:[了来它他她那扇石门封信看一眼下]*)|continue|goon|whatnext|thenwhat)$/iu.test(cue)) return user;
+    for (let i = messages.length - 1; i >= Math.max(0, messages.length - 8); i--) {
+        const message = messages[i];
+        if (!message || message.is_user || message.is_system || message.extra?.suwei_history || message.extra?.tool_invocations) continue;
+        const text = cleanMessageText(stripStateUpdateBlocks(message.mes), settings.targetContentTags, settings.customStripTags);
+        if (text) return user + '\n' + text.slice(-240);
+    }
+    return user;
+}
+
+function sceneInventory(ledger, participants) {
+    const items = new Set(), ambiguousItems = new Set();
+    for (const key of participants) {
+        for (const value of ledger?.characters?.[key]?.inventory || []) {
+            const name = ledgerItemIdentity(value);
+            if (items.has(name)) ambiguousItems.add(name);
+            if (name) items.add(name);
+        }
+    }
+    return { items: [...items], ambiguousItems: [...ambiguousItems] };
+}
+
+// Only share an exact public quote within its source turn. Keep status, direction and scope on each record.
+function evidenceIndex(history, entries) {
+    const seen = new Set();
+    const key = (range, text) => JSON.stringify([String(range), text.trim()]);
+    for (const item of entries) {
+        const text = item.isRaw ? item.text : sanitizeSummaryFlourish(item.text, Infinity);
+        if (text && history.includes(text)) seen.add(key(item.roundRange, text));
+    }
+    return (range, text) => {
+        if (!text?.trim() || !range) return false;
+        const id = key(range, text);
+        if (seen.has(id)) return true;
+        seen.add(id);
+        return false;
+    };
+}
 
 function addNestedIndex(index, keys, item) {
     let branch = index;
@@ -228,16 +274,44 @@ export function buildChatHistoryReplacement(memory, fullChat, coreChat, settings
         const text = buildInjectedMemoryPrompt({ levels, farHistory }, [...pastDetails, ...rawDetails], primaryName, { omitLedger: true });
         events.push({ position: -1, sequence: -1, message: narrator(text, 'history', pastRound) });
     }
+    const duplicate = evidenceIndex(events.find(event => event.message.extra?.suwei_kind === 'history')?.message.mes || '',
+        [...selected.filter(entry => entry.rank === 0).map(entry => entry.item), ...pastDetails, ...rawDetails]);
     const preservesAssistantTail = ["continue", "impersonate"].includes(options.generationType);
     const narrativeEnd = generationEnd - (preservesAssistantTail ? 1 : 0);
     const ledgerSource = getStateLedgerAtMessage(memory, narrativeEnd);
-    const relationshipCharacters = options.relationshipLedger?.characters || ledgerSource.ledger?.characters || {};
-    const relationshipHits = settings.relationshipMemory === true && options.relationshipQuery?.trim()
-        ? recallRelationships(buildRelationshipIndex(memory.archivePool, relationshipCharacters, { generationEnd: narrativeEnd }), options.relationshipQuery) : [];
+    const ledger = ledgerSource.ledger;
+    const sceneEnabled = settings.sceneMemory === true && !options.explicitQuery;
+    const query = options.sceneQuery ?? (options.relationshipQuery || options.placeQuery || '');
+    const sceneMessages = raw.filter(item => Number.isInteger(item.sourceIndex) && item.sourceIndex <= narrativeEnd)
+        .slice(-8).map(({ message, sourceIndex }) => ({ ...message, sourceIndex }));
+    const scene = buildSceneContext({ memory, ledger, primaryName, messages: sceneMessages, generationEnd: narrativeEnd,
+        query: query || sceneMessages.findLast(message => message.is_user)?.mes || '', settings: { ...settings, sceneMemory: sceneEnabled } });
+    const sceneQuery = sceneEnabled ? scene.query : '';
+    const participants = scene.people.filter(key => ledger?.characters?.[key]?.present !== false
+        || scene.reunions.some(hit => hit.key === key));
+    const relationshipQuery = [options.relationshipQuery, sceneQuery].filter(Boolean).join('\n');
+    const placeQuery = [options.placeQuery, sceneQuery].filter(Boolean).join('\n');
+    const narrativeHits = settings.narrativeMemory === true ? recallNarrative(memory.archivePool, {
+        generationEnd: narrativeEnd, primaryName, scene: sceneEnabled
+            ? { ...scene, storyTime: ledger?.time, loaded: participants, presentPeople: participants,
+                ...sceneInventory(ledger, participants) }
+            : { query: query || scene.query, storyTime: ledger?.time },
+    }) : [];
+    for (const hit of narrativeHits) {
+        events.push({ position: hit.endMessageId + 0.32, sequence: events.length,
+            message: narrator(`【剧情脉络 · 第 ${hit.roundRange} 轮】\n${hit.text}`, 'narrative', hit.roundRange) });
+    }
+    for (const hit of scene.reunions) {
+        events.push({ position: hit.endMessageId + 0.33, sequence: events.length,
+            message: narrator('【重逢 · 分别时的记录，以后续变化为准】\n' + hit.text, 'reunion', hit.roundRange) });
+    }
+    const relationshipCharacters = options.relationshipLedger?.characters || ledger?.characters || {};
+    const relationshipHits = settings.relationshipMemory === true && relationshipQuery.trim()
+        ? recallRelationships(buildRelationshipIndex(memory.archivePool, relationshipCharacters, { generationEnd: narrativeEnd }), relationshipQuery) : [];
     for (const { note, roundRange, endMessageId } of relationshipHits) {
         const text = '【人物关系 · 第 ' + roundRange + ' 轮】\n' + note.from + ' → ' + note.to + ' · '
             + RELATION_KINDS[note.kind] + ' · ' + note.topic + ' · ' + (note.status === 'ended' ? '已结束' : '当时成立')
-            + '\n' + note.evidence + '\n仅表示主体对对象的单向关系，不推断反向关系，也不默认对象或玩家知情。后续正文的关系变化优先。';
+            + (duplicate(roundRange, note.evidence) ? '' : '\n' + note.evidence) + '\n仅表示主体对对象的单向关系，不推断反向关系，也不默认对象或玩家知情。后续正文的关系变化优先。';
         events.push({ position: endMessageId + 0.35, sequence: events.length, message: narrator(text, 'relationship', roundRange) });
     }
     const worldMode = resolveWorldMode(settings);
@@ -247,17 +321,24 @@ export function buildChatHistoryReplacement(memory, fullChat, coreChat, settings
         const roundOfIndex = index => roundIndex.roundByIndex.get(index)
             ?? roundIndex.aiTurns.findLast(turn => turn.idx <= index)?.round ?? 0;
         const records = worldStoryRecords(memory.archivePool, narrativeEnd);
-        for (const record of worldProgressForPrompt(records, { round: roundOfIndex(narrativeEnd), roundOfIndex })) {
+        for (const record of worldProgressForPrompt(records, { round: roundOfIndex(narrativeEnd), roundOfIndex,
+            scene: sceneEnabled ? { ...scene, present: participants } : undefined, storyTime: ledger?.time, primaryName })) {
             const { note, roundRange } = record;
             const text = '【世界进展 · 第 ' + roundRange + ' 轮 · ' + (note.kind === 'observed' ? '正文记录' : '已采用推演') + '】\n'
-                + [note.time, note.location].filter(Boolean).join(' · ') + '\n' + note.observable
+                + [note.occurredAt || note.time, note.region, note.location, note.channel && '经' + note.channel, note.knownAt && '获知于' + note.knownAt,
+                    note.knownBy?.length && '明确收件人：' + note.knownBy.join('、'), note.knownIn?.length && '传至地区：' + note.knownIn.join('、')].filter(Boolean).join(' · ')
+                + (note.knownBy?.length || note.knownIn?.length ? '\n仅限所列收件人或传达地区，不推定同场其他人知情。' : '')
+                + (note.knownBy?.length || note.knownIn?.length || note.kind !== 'observed' || !duplicate(roundRange, note.observable)
+                    ? '\n' + note.observable : '\n同轮已述：' + note.thread)
                 + '\n依照所述感知渠道呈现，人物知情范围以正文为准。后续明确变化优先。';
             events.push({ position: Math.max(record.endMessageId, record.decisionEndMessageId) + 0.4,
                 sequence: events.length, message: narrator(text, 'world', roundRange) });
         }
     }
-    const placeHits = settings.placeMemory === true && options.placeQuery?.trim()
-        ? recallPlaces(buildPlaceAtlas(memory.archivePool, generationEnd - (preservesAssistantTail ? 1 : 0)), options.placeQuery) : [];
+    const placeAtlas = settings.placeMemory === true && placeQuery.trim() ? scene.placeContext?.atlas ?? buildPlaceAtlas(memory.archivePool, narrativeEnd) : null;
+    // Prefer the player's actual wording, including aliases, to inferred nearby locations.
+    const directPlaces = placeAtlas && options.placeQuery ? recallPlaces(placeAtlas, options.placeQuery, scene.placeContext) : [];
+    const placeHits = directPlaces.length || !placeAtlas ? directPlaces : recallPlaces(placeAtlas, placeQuery, scene.placeContext);
     const placeGroups = new Map();
     for (const hit of placeHits) {
         if (!placeGroups.has(hit.endMessageId)) placeGroups.set(hit.endMessageId, []);
@@ -265,8 +346,7 @@ export function buildChatHistoryReplacement(memory, fullChat, coreChat, settings
     }
     for (const [source, hits] of placeGroups) {
         const roundRange = hits[0].roundRange;
-        const lines = hits.map(({ note }) => '• ' + [note.region, note.name].filter(Boolean).join(' / ') + ' · '
-            + PLACE_KINDS[note.kind] + (note.people.length ? '（' + note.people.join('、') + '）' : '') + '：' + note.evidence);
+        const lines = hits.map(hit => formatPlaceHit(hit, { omitEvidence: duplicate(hit.roundRange, hit.note.evidence) }));
         const text = '【地点档案 · 第 ' + roundRange + ' 轮】以下仅为当时记录。人物此刻是否在场、约定有无后续变化，以较新剧情为准。\n' + lines.join('\n');
         // Historical atlas material precedes newer dialogue, including the final user request.
         events.push({ position: source + 0.3, sequence: events.length, message: narrator(text, 'place', roundRange) });
@@ -277,13 +357,16 @@ export function buildChatHistoryReplacement(memory, fullChat, coreChat, settings
         const text = buildInjectedMemoryPrompt({ levels: { 0: [item] }, archivePool: [], farHistory: {} }, [], primaryName, { omitLedger: true });
         events.push({ position: item.endMessageId + 0.25, sequence: events.length, message: narrator(text, 'detail', item.roundRange) });
     }
-    const ledger = ledgerSource.ledger;
     const ledgerEnd = ledgerSource.endMessageId;
     const ledgerRound = ledgerSource.round;
     const expectsStateUpdate = resolveStateUpdateMode(settings) === "main_response" && !["quiet", "impersonate"].includes(options.generationType);
     const hasLedger = ledger && (Object.keys(ledger.characters || {}).length || ledger.todosAndPromises?.some(item => !item.completed) || (ledger.time && !/^未知/.test(ledger.time)));
     if (hasLedger) {
-        const text = buildInjectedMemoryPrompt({ stateLedger: ledger }, [], primaryName, { ledgerOnly: true, snapshotRound: ledgerRound, includeGrowthIdentity: expectsStateUpdate, worldSimulation: worldActive });
+        const text = buildInjectedMemoryPrompt({ stateLedger: ledger }, [], primaryName, { ledgerOnly: true, snapshotRound: ledgerRound, includeGrowthIdentity: expectsStateUpdate, worldSimulation: worldActive,
+            loadedCharacters: settings.scopedLedger ? scene.loaded : undefined,
+            sceneCharacters: sceneEnabled ? participants : undefined,
+            contextText: sceneEnabled ? sceneMessages.slice(-3).map(message => cleanMessageText(message.mes,
+                settings.targetContentTags, settings.customStripTags).slice(-400)).join('\n') : '' });
         // A snapshot is inserted after its source round and before newer raw dialogue.
         const position = ledgerEnd >= 0 ? ledgerEnd + 0.5 : -0.5;
         events.push({ position, sequence: events.length, message: narrator(text, 'ledger', ledgerRound) });
@@ -305,7 +388,11 @@ export function buildChatHistoryReplacement(memory, fullChat, coreChat, settings
             text: event.message.mes, kind: event.message.extra.suwei_kind,
             depth: raw.filter(item => (item.sourceIndex ?? item.order + 0.01) > event.position).length,
         })),
+        sceneSummary: settings.scopedLedger ? '人物加载 ' + scene.loaded.length + '/' + Object.keys(ledger?.characters || {}).length
+            + ' 人（' + scene.loaded.map(key => key + ' · ' + scene.reasons[key]).join('、') + '）' : '',
         retrieval: [
+            ...scene.reunions.map(hit => ({ roundRange: hit.roundRange, reason: '重逢 · ' + hit.key, retainedRaw: hit.endMessageId >= rawStart })),
+            ...narrativeHits.map(hit => ({ roundRange: hit.roundRange, reason: '剧情脉络', retainedRaw: hit.endMessageId >= rawStart })),
             ...facts.map(fact => ({ id: fact.id, roundRange: fact.source?.roundRange || fact.sources?.at(-1)?.roundRange || '?', reason: '长期事实 · ' + (fact.subjects || []).join('、'), retainedRaw: false })),
             ...relationshipHits.map(hit => ({ roundRange: hit.roundRange, reason: '人物关系 · ' + hit.names.join('、'), retainedRaw: hit.endMessageId >= rawStart })),
             ...[...placeGroups.values()].map(hits => ({ roundRange: hits[0].roundRange,

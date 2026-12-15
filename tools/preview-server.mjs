@@ -8,7 +8,12 @@ allowed.add("relationship-memory.js");
 allowed.add("world-story.js");
 allowed.add("widget-template.js");
 allowed.add("archive-view-ui.js");
+for (const module of ["todo-memory", "archive-cleanup", "ledger-cleanup", "memory-cleanup", "scene-memory", "narrative-memory", "narrative-view",
+    "archive-insights", "growth-continuity", "place-identity"]) {
+    allowed.add(module + ".js");
+}
 allowed.add("ui-redesign-preview.html");
+
 const server = http.createServer(async (request, response) => {
     let path;
     try { path = decodeURIComponent(new URL(request.url, "http://localhost").pathname).slice(1) || "tests/fixtures/widget-preview.html"; }

@@ -1,13 +1,17 @@
+import { indexPlaceIdentities, placeMentions, resolvePlace } from './place-identity.js';
+
 // Each note belongs to its source L0. The atlas is a view of the surviving sources.
 export const PLACE_KINDS = Object.freeze({
     event: '当地旧事', promise: '当时立约', resolved: '约定结果', seen: '当时在场',
     left: '确认离开', home: '当时确认的住处', destination: '当时的行程计划',
+    state: '持续状态', change: '地点变迁',
 });
 
 export const PLACE_EXTRACTION_RULE = [
     '地点档案开启。在同一根 JSON 的 placeNotes 数组提取本段公开、对重访有用的地点事实，无则返回 []。只引用剧情正文，省略私密视角、推断和传闻。',
-    '每项为 {"name":"地点原名","region":"明示的所属区域或空串","aliases":[],"kind":"event","people":[],"thread":"","evidence":"本段逐字原文短句","visibility":"public"}。地点、别名、区域和人名沿用正文用词。只在明确为同一地点时填别名，同名异地要写所属区域。',
-    'kind 可选 event（当地关键事件）、promise（在此立约）、resolved（明确完成或取消）、seen（亲自在此）、left（明确离开此地）、home（确认常住地）、destination（仅计划前往）。people 填直接涉及的人物，每人的目击、住处和行程分开提取。按事情发生的先后排序。',
+    '每项为 {"name":"地点原名","region":"所属区域","parent":"直接上级地点","aliases":[],"kind":"event","people":[],"thread":"","stateKey":"","state":"","evidence":"本段逐字原文短句","visibility":"public"}。地点、别名、区域和人名沿用正文用词。只在明确为同一地点时填别名。同名异地用 region、parent 区分，例如南城 / 春风客栈 / 西厢；上级关系须正文明确，未知留空。',
+    'kind 可选 event（当地关键事件）、promise（在此立约）、resolved（明确完成或取消）、seen（亲自在此）、left（明确离开此地）、home（确认常住地）、destination（仅计划前往）、state（持续状态）、change（已发生的变迁）。people 填直接涉及的人物，每人的目击、住处和行程分开提取。按事情发生的先后排序。',
+    '仅 state/change 填 stateKey（同地同事项复用稳定名称，如通航、掌柜）、state（从 evidence 逐字摘取变化后的状态，如恢复通航）。每项只记一种状态，不能把计划、猜测、短暂动作或已失效的旧状当作现状。',
     'promise/resolved 的 thread 填含当事人与事项的稳定约定名，同一约定复用原名。结果在异地发生时用实际发生地。每项证据限 180 字，每段最多 24 项。',
 ].join('\n');
 
@@ -31,26 +35,51 @@ export function normalizePlaceNotes(value, { sourceText, strict = false } = {}) 
     for (const raw of value) {
         if (!raw || raw.visibility !== 'public' || typeof raw.kind !== 'string' || !Object.hasOwn(PLACE_KINDS, raw.kind)
             || !textField(raw.name, 60) || !raw.name.trim() || !textField(raw.evidence, 180) || !raw.evidence.trim()
-            || !textField(raw.region ?? '', 60) || !stringList(raw.aliases ?? [], 6)
+            || !textField(raw.parent ?? '', 60) || !textField(raw.region ?? '', 60) || !stringList(raw.aliases ?? [], 6)
+            || !textField(raw.stateKey ?? '', 60) || !textField(raw.state ?? '', 120)
             || !stringList(raw.people ?? [], 8) || !textField(raw.thread ?? '', 80)) { invalid(); continue; }
         const name = raw.name.trim(), evidence = raw.evidence.trim(), region = (raw.region ?? '').trim();
         const people = unique((raw.people || []).map(item => item.trim()));
         const aliases = unique((raw.aliases || []).map(item => item.trim())).filter(alias => alias !== name);
+        const parent = (raw.parent ?? '').trim();
+        const isState = raw.kind === 'state' || raw.kind === 'change';
+        const stateKey = (raw.stateKey ?? '').trim(), state = (raw.state ?? '').trim();
+        if ((parent && [name, ...aliases].some(alias => keyOf(alias) === keyOf(parent)))
+            || (isState && (!stateKey || !state || !evidence.includes(state)))) { invalid(); continue; }
         const isPromise = raw.kind === 'promise' || raw.kind === 'resolved';
         const thread = isPromise ? (raw.thread || '').trim() : '';
         if ((isPromise && !thread) || (personKinds.includes(raw.kind) && !people.length)) { invalid(); continue; }
         if (sourceText !== undefined && (!sourceText.includes(evidence) || !sourceText.includes(name)
-            || [...people, ...aliases, region].some(term => term && !sourceText.includes(term)))) continue;
+            || [...people, ...aliases, region, parent].some(term => term && !sourceText.includes(term)))) { invalid(); continue; }
         const note = { name, region, aliases, kind: raw.kind, people, thread, evidence, visibility: 'public' };
+        if (parent) note.parent = parent;
+        if (isState) Object.assign(note, { stateKey, state });
         const signature = JSON.stringify(note);
         if (!seen.has(signature)) { notes.push(note); seen.add(signature); }
     }
     return notes;
 }
 
-function register(map, key, value) {
-    if (!map.has(key)) map.set(key, new Set());
-    map.get(key).add(value);
+function publicSource(entry, end) {
+    return entry?.level === 0 && (entry.visibility === undefined || entry.visibility === 'public')
+        && Array.isArray(entry.placeNotes) && entry.placeNotes.length
+        && Number.isSafeInteger(entry.startMessageId) && entry.startMessageId >= 0
+        && Number.isSafeInteger(entry.endMessageId) && entry.endMessageId >= entry.startMessageId && entry.endMessageId <= end
+        && (entry.stateMessageId === undefined || (Number.isSafeInteger(entry.stateMessageId) && entry.stateMessageId <= end));
+}
+
+// Keep source references for already-normalized L0 notes, including caller-side deduplication.
+function validNotes(entry) {
+    if (entry.placeNotes.length > 24) return [];
+    const notes = [];
+    for (const raw of entry.placeNotes) {
+        const [clean] = normalizePlaceNotes([raw]);
+        if (!clean) continue;
+        const same = Object.keys(clean).every(key => clean[key] === raw[key]
+            || (Array.isArray(clean[key]) && clean[key].length === raw[key]?.length && clean[key].every((v, i) => raw[key][i] === v)));
+        notes.push(same && Object.keys(raw).length === Object.keys(clean).length ? raw : clean);
+    }
+    return notes;
 }
 
 function recordPromise(promises, record) {
@@ -71,45 +100,38 @@ export function placeArchiveHints(archive, dialogue, startMessageId) {
     const hints = new Set();
     for (let i = archive.length - 1; i >= 0 && hints.size < 12; i--) {
         const entry = archive[i];
-        if (!Number.isInteger(entry.endMessageId) || entry.endMessageId >= startMessageId) continue;
-        for (const note of entry.placeNotes || []) {
-            if (![note.name, ...note.aliases, ...note.people].some(term => dialogue.includes(term))) continue;
-            hints.add(JSON.stringify({ name: note.name, region: note.region, aliases: note.aliases, thread: note.thread }));
+        if (!publicSource(entry, startMessageId - 1)) continue;
+        for (const note of validNotes(entry)) {
+            if (![note.name, note.parent, note.region, ...note.aliases, ...note.people].some(term => term && dialogue.includes(term))) continue;
+            hints.add(JSON.stringify({ name: note.name, region: note.region, parent: note.parent,
+                aliases: note.aliases, thread: note.thread, stateKey: note.stateKey }));
             if (hints.size >= 12) break;
         }
     }
     return hints.size ? '\n【先前公开地点与约定名，仅供辨认，证据须取自本段正文】\n' + [...hints].join('\n') : '';
 }
 
+export function matchScenePlace(context, location, region = '') {
+    if (!context?.atlas) return null;
+    const target = resolvePlace(context.atlas, location, region);
+    if (target === null) return null;
+    return !!target && context.confirmed.has(target.id);
+}
+
+export function formatPlaceHit({ note, place, isCurrent }, { omitEvidence = false } = {}) {
+    const path = place?.path || [note.region, note.parent, note.name].filter(Boolean);
+    const people = note.people?.length ? `（${note.people.join('、')}）` : '';
+    const state = note.stateKey ? ` · ${isCurrent ? '最新记录' : '历史状态，已被更新'} · ${note.stateKey}：${note.state}` : '';
+    return `• ${path.join(' / ')} · ${PLACE_KINDS[note.kind]}${people}${state}`
+        + (omitEvidence ? '' : (state ? '；依据：' : '：') + note.evidence);
+}
+
 export function buildPlaceAtlas(archive = [], generationEnd = Infinity) {
-    const sources = archive.filter(entry => entry?.level === 0 && entry.placeNotes?.length
-        && Number.isInteger(entry.startMessageId) && entry.startMessageId >= 0
-        && Number.isInteger(entry.endMessageId) && entry.endMessageId >= entry.startMessageId && entry.endMessageId <= generationEnd)
-        .sort((a, b) => a.endMessageId - b.endMessageId);
-    const regions = new Map(), aliasOwners = new Map();
-    for (const entry of sources) for (const note of entry.placeNotes) {
-        const name = keyOf(note.name);
-        for (const alias of note.aliases) register(aliasOwners, keyOf(alias), name);
-        if (note.region) register(regions, name, keyOf(note.region));
-    }
-    const places = new Map(), whereabouts = new Map(), promises = new Map();
+    const sources = archive.filter(entry => publicSource(entry, generationEnd)).sort((a, b) => a.endMessageId - b.endMessageId);
+    const rows = sources.flatMap(entry => validNotes(entry).map(note => ({ entry, note })));
+    const index = indexPlaceIdentities(rows), whereabouts = new Map(), promises = new Map();
     let order = 0;
-    for (const entry of sources) for (const note of entry.placeNotes) {
-        const ownName = keyOf(note.name), region = keyOf(note.region);
-        const owners = aliasOwners.get(ownName);
-        let canonical = ownName;
-        if (owners?.size === 1) {
-            const owner = [...owners][0];
-            if (!aliasOwners.has(owner) && (!region || !regions.has(owner) || regions.get(owner).has(region))) canonical = owner;
-        }
-        const knownRegions = regions.get(canonical);
-        const area = region || (knownRegions?.size === 1 ? [...knownRegions][0] : '');
-        const id = JSON.stringify([canonical, area]);
-        if (!places.has(id)) places.set(id, { id, name: note.name, region: '', aliases: new Set(), records: [] });
-        const place = places.get(id);
-        if (canonical === ownName) place.name = note.name;
-        if (note.region) place.region = note.region;
-        for (const alias of [note.name, ...note.aliases]) place.aliases.add(alias);
+    for (const { entry, note, place } of rows) {
         const record = { note, place, roundRange: entry.roundRange, endMessageId: entry.endMessageId, startMessageId: entry.startMessageId,
             order: order++ };
         place.records.push(record);
@@ -118,33 +140,37 @@ export function buildPlaceAtlas(archive = [], generationEnd = Infinity) {
             if (!whereabouts.has(key)) whereabouts.set(key, new Map());
             whereabouts.get(key).set(note.kind === 'left' ? 'seen' : note.kind, record);
         }
+        if (note.stateKey) {
+            const key = keyOf(note.stateKey), previous = place.states.get(key);
+            if (previous) previous.isCurrent = false;
+            record.isCurrent = true;
+            place.states.set(key, record);
+        }
         if (note.thread) recordPromise(promises, record);
     }
-    return { places: [...places.values()], whereabouts, promises };
+    return { ...index, whereabouts, promises };
 }
 
-function matchPlaces(places, query) {
-    const terms = new Map(), text = keyOf(query);
-    for (const place of places) for (const term of place.aliases) {
-        const key = keyOf(term);
-        if (text.includes(key)) register(terms, key, place);
-    }
-    // An explicit return may use just a venue type, e.g. 回渡口. Never choose between two plausible places.
+function matchPlaces(atlas, query, context) {
+    const text = keyOf(query), mentions = placeMentions(atlas, text);
     const revisit = text.match(/(?:回到|重回|返回|回|重返|再去)(?:上次的|之前的|原来的|那座|那个|那家|那间)?\s*(渡口|码头|客栈|驿站|车站|酒馆|神殿|图书馆)/);
-    if (revisit) {
+    if (revisit && !mentions.some(hit => hit.word === revisit[1])) {
         const type = revisit[1];
-        for (const place of places) if ([...place.aliases].some(term => revisitTypes.get(type).test(term))) register(terms, type, place);
+        mentions.push({ word: type, choices: new Set(atlas.places.filter(place =>
+            [...place.aliases].some(term => revisitTypes.get(type).test(term)))) });
     }
     const matches = [], used = new Set();
-    for (const key of [...terms.keys()].sort((a, b) => b.length - a.length)) {
-        if ([...terms.keys()].some(longer => longer.length > key.length && longer.includes(key)
-            && !text.split(longer).some(part => part.includes(key)))) continue;
-        let choices = [...terms.get(key)];
-        if (choices.length > 1) choices = choices.filter(place => place.region && text.includes(keyOf(place.region)));
-        if (choices.length !== 1 || used.has(choices[0].id)) continue;
-        used.add(choices[0].id);
-        matches.push({ place: choices[0], reason: revisit?.[1] === key
-            ? '重访「' + key + '」匹配到「' + choices[0].name + '」' : '提到地点「' + key + '」' });
+    for (const { word, choices } of mentions) {
+        let candidates = [...choices];
+        if (candidates.length > 1 && context) {
+            const current = candidates.filter(place => context.confirmed.has(place.id));
+            candidates = current.length ? current : candidates.filter(place => place.ancestors.some(scope => context.confirmed.has(scope.id)));
+        }
+        if (candidates.length !== 1 || used.has(candidates[0].id)) continue;
+        const place = candidates[0];
+        used.add(place.id);
+        matches.push({ place, reason: revisit?.[1] === word
+            ? `重访「${word}」匹配到「${place.name}」` : `提到地点「${word}」` });
         if (matches.length === 2) break;
     }
     return matches;
@@ -161,12 +187,18 @@ export function placeHistory(atlas, place) {
     return [...history].sort((a, b) => b.endMessageId - a.endMessageId || b.order - a.order);
 }
 
-export function recallPlaces(atlas, query) {
+export function recallPlaces(atlas, query, context = null) {
     const hits = new Map();
-    for (const { place, reason } of matchPlaces(atlas.places, query)) {
+    for (const { place, reason } of matchPlaces(atlas, query, context)) {
         const newest = [...place.records].reverse();
         const local = new Set();
         const add = record => { if (record && local.size < 8) local.add(record); };
+        const states = [...place.states.values()].sort((a, b) => b.order - a.order);
+        for (const record of states.slice(0, 4)) add(record);
+        for (const ancestor of place.ancestors) {
+            const latest = [...ancestor.states.values()].sort((a, b) => b.order - a.order)[0];
+            if (latest && local.size < 6) add(latest);
+        }
         const threads = unique(newest.filter(({ note }) => note.thread).map(({ note }) => keyOf(note.thread)));
         for (const thread of threads.slice(0, 2)) {
             add(newest.find(({ note }) => note.kind === 'promise' && keyOf(note.thread) === thread));
