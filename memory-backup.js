@@ -1,3 +1,4 @@
+import { normalizeFarHistory } from './far-history.js';
 import { normalizeMemoryData } from "./memory-engine.js";
 import { normalizeLongTermFacts, normalizeFactVectors } from "./long-term-memory.js";
 import { normalizeCharacterMemory } from "./character-memory.js";
@@ -190,6 +191,8 @@ function validateMemory(memory) {
         else {
             optional(history, "text", isText, key);
             optional(history, "updatedAt", isInt, key);
+            try { normalizeFarHistory(history); }
+            catch (error) { throw new Error(`farHistory 格式无效：${error.message}`); }
         }
     }
     if (owns(memory, "lastSummaryError")) validateError(memory.lastSummaryError, "roundNumber", "lastSummaryError");

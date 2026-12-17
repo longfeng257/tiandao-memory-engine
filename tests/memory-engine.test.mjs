@@ -104,6 +104,7 @@ function stubChatCompletion(summaryText, mergeFails = false) {
                     characters: {
                         小明: {
                             location: "客厅",
+                            locationEvidence: "小明来到客厅",
                             statusAndAction: "站着",
                             wear: "衬衫",
                             removedItemsLock: [],
@@ -1885,7 +1886,7 @@ test("state snapshots use keyframes plus deltas without losing rollback accuracy
         userName: "我",
         charName: "小明",
         shouldCommit: () => true,
-        dialogueText: "第二轮对话",
+        dialogueText: "第二轮对话，小明来到客厅。",
     });
 
     const second = data.archivePool.find(item => item.roundRange === "2");
@@ -3492,7 +3493,7 @@ test("first archived L0 always stores a replayable state keyframe", async () => 
         userName: "我",
         charName: "小明",
         shouldCommit: () => true,
-        dialogueText: "第一轮到第三轮的对话",
+        dialogueText: "第一轮到第三轮的对话，小明来到客厅。",
     });
 
     const entry = data.archivePool[0];

@@ -1,8 +1,9 @@
 import { characterDisplayName, isGenericCharacterAlias } from './character-memory.js';
 import { cleanMessageText } from './host-prompt.js';
-import { buildPlaceAtlas, normalizePlaceNotes } from './place-memory.js';
+import { normalizePlaceNotes } from './place-memory.js';
 import { placeMentions, resolvePlace } from './place-identity.js';
-import { buildRelationshipIndex, RELATION_KINDS } from './relationship-memory.js';
+import { RELATION_KINDS } from './relationship-memory.js';
+import { cachedBuildPlaceAtlas, cachedBuildRelationshipIndex } from './archive-index-cache.js';
 
 const list = value => Array.isArray(value) ? value : [];
 const fold = value => typeof value === 'string' ? value.trim().normalize('NFKC').toLowerCase() : '';
@@ -187,7 +188,7 @@ function reunionNotes({ archive, names, characters, encounters, partners, relati
 
 // Discover only words already in the bounded body. Keep archive entries by reference and defer
 // relationship replay and place evidence validation until an actual hit needs them.
-function archiveHints(archive, text, settings, names, locations, terms, characters) {
+function archiveHints(archive, text, settings, names, locations, terms, characters, end, cacheOwner) {
     const seen = new Map(), placeCache = new Map();
     let topicHit = false, index;
     const noteName = name => {
@@ -222,7 +223,7 @@ function archiveHints(archive, text, settings, names, locations, terms, characte
     for (const hit of matches(seen, text)) if (!names.has(hit.word)) terms.add(hit.key);
     const relationships = () => {
         if (settings.relationshipMemory !== true) return null;
-        return index ||= buildRelationshipIndex(archive, characters);
+        return index ||= cachedBuildRelationshipIndex(archive, characters, { generationEnd: end }, cacheOwner);
     };
     const placesAt = entry => {
         if (settings.placeMemory !== true || !entry.placeNotes?.length) return [];
@@ -254,14 +255,14 @@ function transition(text, hit) {
     return /^(?:离开|走出|告别|撤出)/.test(verb[0]) ? 'leave' : 'arrive';
 }
 
-function sceneLocations(result, places, locations, archive, rows, settings) {
+function sceneLocations(result, places, locations, archive, rows, settings, end, cacheOwner) {
     const confirmed = new Set(), current = new Set(), ambiguous = new Set();
     let atlas;
     if (settings.placeMemory === true && archive.some(entry => entry.placeNotes?.length)) {
         const context = { confirmed };
         // Keep the cyclic atlas out of serialized scene diagnostics. Don't read old
         // evidence just to add unrelated keywords to the scene query.
-        Object.defineProperty(context, 'atlas', { get: () => atlas ??= buildPlaceAtlas(archive) });
+        Object.defineProperty(context, 'atlas', { get: () => atlas ??= cachedBuildPlaceAtlas(archive, end, cacheOwner) });
         result.placeContext = context;
         const search = fold([...places, ...rows.map(row => row.text)].join('\n'));
         if (archive.some(entry => list(entry.placeNotes).some(note => note?.visibility === 'public'
@@ -347,7 +348,7 @@ export function buildSceneContext({ memory, ledger, primaryName, messages, query
             && (entry.stateMessageId === undefined || (Number.isSafeInteger(entry.stateMessageId) && entry.stateMessageId <= end)));
         const rows = recentBody(messages, result.query, end, settings), encounters = new Map();
         const text = fold(rows.map(row => row.text).join('\n'));
-        const { relationships, placesAt, topicHit } = archiveHints(archive, text, settings, names, locations, terms, characters);
+        const { relationships, placesAt, topicHit } = archiveHints(archive, text, settings, names, locations, terms, characters, end, memory?.archivePool);
         lastSpeakerTerms(rows, names, terms);
         for (const row of rows) {
             const body = fold(row.text);
@@ -358,7 +359,7 @@ export function buildSceneContext({ memory, ledger, primaryName, messages, query
                 else if (action) encounters.set(hit.key, row);
             }
         }
-        sceneLocations(result, places, locations, archive, rows, settings);
+        sceneLocations(result, places, locations, archive, rows, settings, end, memory?.archivePool);
         for (const { key, word } of matches(items, text)) {
             add(key, '正文提及关联物品');
             terms.add(word);

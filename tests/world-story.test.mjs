@@ -17,7 +17,8 @@ const settings = { ...DEFAULT_SETTINGS, autoHideOldMessages: false, apiUrl: 'htt
 
 test('all modes classify daily and major proposals independently from observed facts and model decisions', () => {
     for (const [mode, daily, major] of [['routine', 'accepted', 'pending'], ['autonomous', 'accepted', 'accepted'], ['review', 'pending', 'pending']]) {
-        const result = normalizeWorldNotes([note(), note({ impact: 'major' }), note({ kind: 'observed' })], {
+        const result = normalizeWorldNotes([note(), note({ impact: 'major' }), note({ kind: 'observed',
+            observable: '三天过去了', evidence: '三天过去了。' })], {
             fromModel: true, mode, characters: actors, sourceText: '三天过去了。',
         });
         assert.deepEqual(result.map(item => item.decision), [daily, major, 'accepted']);
@@ -64,7 +65,8 @@ test('new hidden progress replaces old visible progress for the same thread, pen
 
 test('world prompt injects adopted observable effects only and respects disabled, cutoff, continuation and impersonation', () => {
     const memory = createEmptyMemoryData(), story = chat(4);
-    memory.archivePool = [entry(1, [note(), note({ id: 'hidden', thread: '秘密', visibility: 'hidden', observable: '', activity: '只在幕后知道的阴谋', decision: 'accepted' })]),
+    memory.stateLedger = { time: '第4天', characters: { 沈舟: { canonicalName: '沈舟', present: true, location: '北城' } }, todosAndPromises: [] };
+    memory.archivePool = [entry(1, [note({ time: '第2天' }), note({ id: 'hidden', thread: '秘密', visibility: 'hidden', observable: '', activity: '只在幕后知道的阴谋', decision: 'accepted', time: '第2天' })]),
         entry(2, [], { worldDecisions: [{ id: 'progress', decision: 'accepted', atMessageId: 4 }] })];
     const build = (end = 6, mode = 'review', type = 'normal') => buildChatHistoryReplacement(memory, story, story.slice(0, end + 1),
         { ...settings, worldMode: mode }, [], '', { generationEnd: end, generationType: type });
@@ -183,8 +185,9 @@ test('hints keep open and contested threads detailed, reduce settled ones to nam
 
 test('main prompt prioritizes recent open threads while keeping old outcomes eligible within its cap', () => {
     const memory = createEmptyMemoryData(), story = chat(60);
-    const open = i => note({ id: 'open' + i, thread: '进行' + i, stage: 'active', observable: '进行中的迹象' + i, decision: 'accepted' });
-    const closed = i => note({ id: 'done' + i, thread: '完结' + i, stage: 'resolved', observable: '完结的迹象' + i });
+    memory.stateLedger.time = '第60天';
+    const open = i => note({ id: 'open' + i, thread: '进行' + i, time: '第55天', stage: 'active', observable: '进行中的迹象' + i, decision: 'accepted' });
+    const closed = i => note({ id: 'done' + i, thread: '完结' + i, time: i === 56 ? '第56天' : '第2天', stage: 'resolved', observable: '完结的迹象' + i });
     memory.archivePool = [
         entry(1, [open(1), closed(1)]),
         entry(2, [closed(2), note({ id: 'hidden', thread: '秘密', visibility: 'hidden', observable: '', decision: 'accepted' })],
@@ -206,18 +209,19 @@ test('main prompt prioritizes recent open threads while keeping old outcomes eli
 });
 
 test('closed world outcomes do not expire solely because many chat rounds passed', () => {
-    const old = { ...note({ decision: 'accepted', stage: 'resolved' }), id: 'old' };
+    const old = { ...note({ decision: 'accepted', stage: 'resolved', time: '第2天' }), id: 'old' };
     const records = [{ note: old, endMessageId: 1, decisionEndMessageId: 1, roundRange: '1' }];
-    const selected = worldProgressForPrompt(records, { round: 500, roundOfIndex: () => 500 });
+    const selected = worldProgressForPrompt(records, { round: 500, roundOfIndex: () => 500, storyTime: '第3天' });
     assert.deepEqual(selected.map(record => record.note.id), ['old']);
 });
-test('offstage wording invites offstage development only while world progression is on', () => {
-    const ledger = { time: '第一天', characters: actors, todosAndPromises: [] };
-    const plain = buildInjectedMemoryPrompt({ stateLedger: ledger }, [], '', { ledgerOnly: true });
-    assert.match(plain, /【沈舟】\*\*（暂离场）/);
-    assert.match(plain, /当前行动: 离开客栈/);
-    assert.doesNotMatch(plain, /场外活动可继续发展|最后记录的行动/);
-    const world = buildInjectedMemoryPrompt({ stateLedger: ledger }, [], '', { ledgerOnly: true, worldSimulation: true });
-    assert.match(world, /【沈舟】\*\*（归档时离场，场外活动可继续发展）/);
-    assert.match(world, /最后记录的行动: 离开客栈/);
+test('duplicate world note IDs preserve source records and cannot misapply approval decisions', () => {
+    const duplicated = [
+        entry(1, [note({ id: 'reused' })]),
+        entry(2, [note({ id: 'reused', thread: '另一条支线', activity: '到达北城' })],
+            { worldDecisions: [{ id: 'reused', decision: 'accepted', atMessageId: 5 }] }),
+    ];
+    const records = worldStoryRecords(duplicated);
+    assert.equal(records.length, 2);
+    assert.deepEqual(records.map(record => record.note.decision), ['pending', 'pending']);
+    assert.deepEqual(records.map(record => record.roundRange), ['1', '2']);
 });

@@ -1,4 +1,5 @@
 import { cleanMessageText, isStoryMessage } from "./host-prompt.js";
+import { publicEvidenceText } from "./evidence-view.js";
 import {
     diagnostics,
     createAbortError,
@@ -10,6 +11,8 @@ import {
 const EMBEDDING_REQUEST_TIMEOUT_MS = 15_000;
 const MAX_RAW_VECTORS = 500; // 原文向量上限：超出后按均匀采样保留，控制聊天元数据体积
 const RAW_VECTOR_BATCH_SIZE = 24; // 单次 /embeddings 请求携带的原文块数
+const RAW_VECTOR_CHUNK_SIZE = 900; // 留出余量，避免向量服务截断文本块
+const LEGACY_RAW_VECTOR_INPUT_SIZE = 1000;
 const RAW_VECTOR_TIMEOUT_PER_ITEM_MS = 2500; // 批量嵌入对每条原文放宽的超时预算（慢渠道/本地推理友好）
 const DEFAULT_EMBEDDING_MODEL = "BAAI/bge-m3";
 const QUERY_CACHE_TTL_MS = 10 * 60_000;
@@ -31,7 +34,7 @@ function asString(value, fallback, maxLength = 500) {
         : fallback;
 }
 
-function hashText(text) {
+function legacyHashText(text) {
     const str = String(text || "");
     let hash = 2166136261;
     for (let i = 0; i < str.length; i++) {
@@ -39,6 +42,28 @@ function hashText(text) {
         hash = Math.imul(hash, 16777619);
     }
     return (hash >>> 0).toString(36);
+}
+
+// Use two independent 32-bit streams so source signatures are substantially less collision-prone
+// than the legacy single FNV-1a hash, while remaining synchronous and deterministic in browsers.
+function strongHashText(text) {
+    const str = String(text || "");
+    let first = 2166136261;
+    let second = 0x9e3779b9;
+    for (let i = 0; i < str.length; i++) {
+        const code = str.charCodeAt(i);
+        first = Math.imul(first ^ code, 16777619);
+        second = Math.imul(second ^ code ^ i, 0x85ebca6b);
+        second ^= second >>> 13;
+    }
+    first ^= first >>> 16;
+    second ^= second >>> 16;
+    return (first >>> 0).toString(16).padStart(8, "0")
+        + (second >>> 0).toString(16).padStart(8, "0");
+}
+
+function rawSourceSignature(text) {
+    return `raw-v2:${text.length}:${strongHashText(text)}`;
 }
 
 function normalizeEmbeddingVector(value) {
@@ -204,17 +229,46 @@ function rawFilterKey(settings) {
         String(settings.customStripTags || ""), Boolean(settings.includeNativeHidden)]);
 }
 
-// 宿主正则可能随配置或消息深度改变结果，每次都读取当前过滤后的输入。
-// 仅在输入与正文过滤配置均未变时复用清理结果、签名及分词。
+function splitRawMessage(text) {
+    const segments = [];
+    let startOffset = 0;
+    while (startOffset < text.length) {
+        let endOffset = Math.min(startOffset + RAW_VECTOR_CHUNK_SIZE, text.length);
+        if (endOffset < text.length) {
+            const minimumBreak = startOffset + Math.floor(RAW_VECTOR_CHUNK_SIZE * 0.6);
+            for (let index = endOffset - 1; index >= minimumBreak; index--) {
+                if ("。！？!?\n\r".includes(text[index]) || /\s/.test(text[index])) {
+                    endOffset = index + 1;
+                    break;
+                }
+            }
+        }
+        const segmentText = text.slice(startOffset, endOffset);
+        segments.push({ startOffset, endOffset, text: segmentText,
+            tokens: extractBigramsAndTokens(segmentText) });
+        startOffset = endOffset;
+    }
+    return segments;
+}
+
+// Host-provided readers and filters can change without mutating msg.mes; cache only exact input/config matches.
 function rawChunkData(msg, settings, index, readText) {
     if (!msg || typeof msg !== "object") return null;
     const source = readText ? readText(index) : msg.mes;
     const filters = rawFilterKey(settings);
     const cached = rawChunkDataCache.get(msg);
     if (cached && cached.source === source && cached.filters === filters) return cached;
-    const text = cleanMessageText(source, settings.targetContentTags, settings.customStripTags);
-    const data = { source, filters, text, sig: `${text.length}:${hashText(text)}`,
-        tokens: extractBigramsAndTokens(text) };
+    const legacyText = cleanMessageText(source, settings.targetContentTags, settings.customStripTags);
+    const text = publicEvidenceText(source, settings);
+    const data = {
+        source,
+        filters,
+        text,
+        sig: rawSourceSignature(text),
+        legacySig: `${legacyText.length}:${legacyHashText(legacyText)}`,
+        legacyCompatible: legacyText === text,
+        segments: splitRawMessage(text),
+    };
     rawChunkDataCache.set(msg, data);
     return data;
 }
@@ -227,12 +281,86 @@ function validEmbeddingVector(value) {
     return true;
 }
 
-function rawVectorStatus(entry, chunk, scope, model) {
+function rawEntryOffsets(entry) {
+    if (Number.isInteger(entry?.startOffset) && Number.isInteger(entry?.endOffset)
+        && entry.startOffset >= 0 && entry.endOffset > entry.startOffset) {
+        return { startOffset: entry.startOffset, endOffset: entry.endOffset };
+    }
+    return null;
+}
+
+function rawVectorEntryKey(entry) {
+    const offsets = rawEntryOffsets(entry);
+    return offsets
+        ? `${entry.index}:${offsets.startOffset}:${offsets.endOffset}`
+        : `${entry.index}:legacy`;
+}
+
+function compareRawVectorEntries(a, b) {
+    return a.index - b.index
+        || (rawEntryOffsets(a)?.startOffset ?? -1) - (rawEntryOffsets(b)?.startOffset ?? -1)
+        || (rawEntryOffsets(a)?.endOffset ?? -1) - (rawEntryOffsets(b)?.endOffset ?? -1);
+}
+
+function rawVectorEntryStatus(entry, source, scope, model) {
     if (!entry) return 'pending';
-    if (entry.sig !== chunk.sig || entry.scope !== scope) return 'stale';
+    if (entry.scope !== scope) return 'stale';
+    const offsets = rawEntryOffsets(entry);
+    if (offsets) {
+        const segment = source.segments.find(item => item.startOffset === offsets.startOffset
+            && item.endOffset === offsets.endOffset);
+        if (!segment || entry.sig !== source.sig) return 'stale';
+    } else if (!source.legacyCompatible || entry.sig !== source.legacySig) {
+        // Legacy single-message vectors are usable only if their original source is still public.
+        return 'stale';
+    }
     if (entry.embedding == null) return 'sampled';
     return entry.model === model && validEmbeddingVector(entry.embedding)
         && entry.dim === entry.embedding.length ? 'usable' : 'stale';
+}
+
+function rawVectorEntryRange(entry, source) {
+    const offsets = rawEntryOffsets(entry);
+    if (offsets) {
+        const segment = source.segments.find(item => item.startOffset === offsets.startOffset
+            && item.endOffset === offsets.endOffset);
+        return segment ? { ...offsets, text: segment.text, tokens: segment.tokens } : null;
+    }
+    if (!source.legacyCompatible || entry.sig !== source.legacySig) return null;
+    const endOffset = Math.min(LEGACY_RAW_VECTOR_INPUT_SIZE, source.text.length);
+    const text = source.text.slice(0, endOffset);
+    return { startOffset: 0, endOffset, text, tokens: extractBigramsAndTokens(text) };
+}
+
+function rawVectorStatus(entries, source, scope, model) {
+    const list = Array.isArray(entries) ? entries : entries ? [entries] : [];
+    const segmented = source.segments.map(segment => {
+        const entry = list.find(candidate => {
+            const offsets = rawEntryOffsets(candidate);
+            return offsets?.startOffset === segment.startOffset && offsets.endOffset === segment.endOffset;
+        });
+        return rawVectorEntryStatus(entry, source, scope, model);
+    });
+    if (segmented.length && segmented.every(status => status === 'usable' || status === 'sampled')) {
+        return segmented.includes('sampled') ? 'sampled' : 'usable';
+    }
+    if (source.text.length <= LEGACY_RAW_VECTOR_INPUT_SIZE) {
+        const legacy = list.find(entry => !rawEntryOffsets(entry));
+        const status = rawVectorEntryStatus(legacy, source, scope, model);
+        if (status === 'usable' || status === 'sampled') return status;
+    }
+    if (list.some(entry => rawVectorEntryStatus(entry, source, scope, model) === 'stale')) return 'stale';
+    return 'pending';
+}
+
+function rawVectorEntriesByIndex(entries) {
+    const groups = new Map();
+    for (const entry of Array.isArray(entries) ? entries : []) {
+        if (!Number.isInteger(entry?.index)) continue;
+        if (!groups.has(entry.index)) groups.set(entry.index, []);
+        groups.get(entry.index).push(entry);
+    }
+    return groups;
 }
 
 function indexBound(value, fallback) {
@@ -245,23 +373,52 @@ function archivedRawUpper(memoryData, chat, maxMessageIndex = Infinity) {
         indexBound(maxMessageIndex, Infinity));
 }
 
+// Only verified sampling placeholders authorize summary fallback; stale/hidden sources do not.
+export function sampledRawIndexes(settings, memoryData, options = {}) {
+    const chat = options.chat;
+    if (!Array.isArray(chat)) return [];
+    const upper = archivedRawUpper(memoryData, chat, options.generationEnd);
+    const scope = rawVectorScope(settings), model = resolveEmbeddingModelName(settings);
+    const byIndex = rawVectorEntriesByIndex(memoryData?.rawVectors);
+    return [...byIndex].flatMap(([index, entries]) => {
+        if (index < 0 || index > upper || index >= indexBound(options.rawStart, Infinity)
+            || options.excludedIndexes?.has(index) || !isStoryMessage(chat[index], settings.includeNativeHidden)) return [];
+        const source = rawChunkData(chat[index], settings, index, options.readText);
+        return source?.text && rawVectorStatus(entries, source, scope, model) === 'sampled' ? [index] : [];
+    });
+}
+
+// A sampled message cannot authorize the stale or hidden remainder of a summary.
+export function rawSummarySourceIsCurrent(settings, memoryData, item, options = {}) {
+    const { chat } = options;
+    if (!Array.isArray(chat) || item.endMessageId > archivedRawUpper(memoryData, chat, options.generationEnd)) return false;
+    const entriesByIndex = rawVectorEntriesByIndex(memoryData?.rawVectors);
+    const scope = rawVectorScope(settings), model = resolveEmbeddingModelName(settings);
+    for (let index = item.startMessageId; index <= item.endMessageId; index++) {
+        if (options.excludedIndexes?.has(index) || !isStoryMessage(chat[index], settings.includeNativeHidden)) return false;
+        const source = rawChunkData(chat[index], settings, index, options.readText);
+        if (!source?.text || !['sampled', 'usable'].includes(
+            rawVectorStatus(entriesByIndex.get(index), source, scope, model))) return false;
+    }
+    return true;
+}
+
 /** 当前原文索引的只读统计；不修复索引，也不请求向量服务。 */
 export function getRawVectorStats(settings, memoryData, chat, { readText } = {}) {
     const list = Array.isArray(memoryData?.rawVectors) ? memoryData.rawVectors : [];
     const stats = { stored: list.filter(entry => validEmbeddingVector(entry?.embedding)).length,
         usable: 0, pending: 0, stale: 0, sampled: 0, total: 0 };
     if (!Array.isArray(chat)) return stats;
-    const byIndex = new Map(list.filter(entry => Number.isInteger(entry?.index))
-        .map(entry => [entry.index, entry]));
+    const byIndex = rawVectorEntriesByIndex(list);
     const scope = rawVectorScope(settings), model = resolveEmbeddingModelName(settings);
     const upper = archivedRawUpper(memoryData, chat);
     for (let index = 0; index <= upper; index++) {
         const msg = chat[index];
         if (!isStoryMessage(msg, settings.includeNativeHidden)) continue;
-        const chunk = rawChunkData(msg, settings, index, readText);
-        if (!chunk?.text) continue;
+        const source = rawChunkData(msg, settings, index, readText);
+        if (!source?.text) continue;
         stats.total++;
-        stats[rawVectorStatus(byIndex.get(index), chunk, scope, model)]++;
+        stats[rawVectorStatus(byIndex.get(index), source, scope, model)]++;
     }
     return stats;
 }
@@ -270,6 +427,13 @@ function normalizeRawVectorEntry(entry) {
     const index = Number(entry.index);
     if (!Number.isInteger(index) || index < 0 || index > 10_000_000) return null;
     const normalized = { index, sig: asString(entry.sig, "", 200) };
+    const hasOffsets = Object.hasOwn(entry, 'startOffset') || Object.hasOwn(entry, 'endOffset');
+    if (hasOffsets) {
+        if (!Number.isSafeInteger(entry.startOffset) || !Number.isSafeInteger(entry.endOffset)
+            || entry.startOffset < 0 || entry.endOffset <= entry.startOffset) return null;
+        normalized.startOffset = entry.startOffset;
+        normalized.endOffset = entry.endOffset;
+    }
     if (/^raw-v1:[0-9a-f]{16}$/.test(entry.scope)) normalized.scope = entry.scope;
     const embedding = normalizeEmbeddingVector(entry.embedding);
     if (embedding) {
@@ -287,9 +451,11 @@ export function sanitizeRawVectors(value) {
     let unchanged = true;
     for (const entry of value) {
         let normalized = null;
+        const hasOffsets = entry && (Object.hasOwn(entry, 'startOffset') || Object.hasOwn(entry, 'endOffset'));
+        const validOffsets = !hasOffsets || rawEntryOffsets(entry);
         if (validatedRawVectorEntries.has(entry)
             && Number.isInteger(entry.index) && entry.index >= 0 && entry.index <= 10_000_000
-            && typeof entry.sig === "string") {
+            && typeof entry.sig === "string" && validOffsets) {
             normalized = entry;
         } else {
             normalized = entry && typeof entry === "object" && !Array.isArray(entry)
@@ -299,14 +465,15 @@ export function sanitizeRawVectors(value) {
                 if (normalized !== entry) unchanged = false;
             }
         }
-        if (!normalized || seen.has(normalized.index)) { unchanged = false; continue; }
-        seen.add(normalized.index);
-        if (list.length && list[list.length - 1].index > normalized.index) unchanged = false;
+        const key = normalized && rawVectorEntryKey(normalized);
+        if (!normalized || seen.has(key)) { unchanged = false; continue; }
+        seen.add(key);
+        if (list.length && compareRawVectorEntries(list[list.length - 1], normalized) > 0) unchanged = false;
         list.push(normalized);
     }
-    // 全部条目原样保留且有序时返回原数组，保持引用稳定（同步任务持有 byIndex 映射）。
+    // Keep the original array and entries when already normalized and in stable message/offset order.
     if (unchanged) return value;
-    list.sort((a, b) => a.index - b.index);
+    list.sort(compareRawVectorEntries);
     return list;
 }
 
@@ -450,25 +617,40 @@ async function embedArchivedRawVectorsNow(settings, memoryData, chat, {
     const upper = archivedRawUpper(memoryData, chat, maxMessageIndex);
     if (upper < lower) return 0;
     if (!Array.isArray(memoryData.rawVectors)) memoryData.rawVectors = [];
-    const byIndex = new Map(memoryData.rawVectors.filter(entry => entry && typeof entry === 'object')
-        .map(entry => [entry.index, entry]));
+    const byIndex = rawVectorEntriesByIndex(memoryData.rawVectors);
     const jobs = [];
-    for (let index = lower; index <= upper && jobs.length < maxMessages; index++) {
+    let scheduledMessages = 0;
+    for (let index = lower; index <= upper; index++) {
         const msg = chat[index];
         if (!isStoryMessage(msg, settings.includeNativeHidden)) continue;
-        const chunk = rawChunkData(msg, settings, index, readText);
-        // 空文本（纯状态块、空楼层）不建向量，避免单条空 input 卡住整批。
-        if (!chunk?.text) continue;
-        const status = rawVectorStatus(byIndex.get(index), chunk, scope, currentModel);
-        // Scoped sampling placeholders skip repeat work; legacy/unscoped indexes rebuild once.
-        if (status === 'usable' || status === 'sampled') continue;
-        jobs.push({ index, sig: chunk.sig, text: chunk.text, message: msg });
+        const source = rawChunkData(msg, settings, index, readText);
+        // Empty public text (including private-only messages) must never enter the embedding service.
+        if (!source?.text) continue;
+        const existing = byIndex.get(index) || [];
+        const missing = source.segments.filter(segment => {
+            const entry = existing.find(candidate => {
+                const offsets = rawEntryOffsets(candidate);
+                return offsets?.startOffset === segment.startOffset && offsets.endOffset === segment.endOffset;
+            });
+            const status = rawVectorEntryStatus(entry, source, scope, currentModel);
+            return status !== 'usable' && status !== 'sampled';
+        });
+        if (!missing.length) continue;
+        if (scheduledMessages >= maxMessages) break;
+        scheduledMessages++;
+        for (const segment of missing) {
+            jobs.push({ index, sig: source.sig, startOffset: segment.startOffset,
+                endOffset: segment.endOffset, text: segment.text, message: msg });
+        }
     }
     const jobIsCurrent = job => {
         const msg = chat[job.index];
+        const source = rawChunkData(msg, settings, job.index, readText);
+        const segment = source?.segments.find(item => item.startOffset === job.startOffset
+            && item.endOffset === job.endOffset);
         return job.index >= lower && job.index <= archivedRawUpper(memoryData, chat, maxMessageIndex)
             && msg === job.message && isStoryMessage(msg, settings.includeNativeHidden)
-            && rawChunkData(msg, settings, job.index, readText)?.sig === job.sig;
+            && source?.sig === job.sig && segment?.text === job.text;
     };
     let embedded = 0;
     for (let offset = 0; offset < jobs.length; offset += RAW_VECTOR_BATCH_SIZE) {
@@ -488,6 +670,8 @@ async function embedArchivedRawVectorsNow(settings, memoryData, chat, {
             if (!jobIsCurrent(job)) continue;
             const entry = {
                 index: job.index,
+                startOffset: job.startOffset,
+                endOffset: job.endOffset,
                 sig: job.sig,
                 model: currentModel,
                 scope,
@@ -500,9 +684,17 @@ async function embedArchivedRawVectorsNow(settings, memoryData, chat, {
         if (!updates.length) continue;
         if (!configIsCurrent() || memoryData.rawVectors !== vectorStore) break;
         // Only replace this successfully verified batch, preserving other completed indexes.
-        const updated = new Set(updates.map(entry => entry.index));
-        memoryData.rawVectors = vectorStore.filter(entry => !updated.has(entry.index)).concat(updates);
-        memoryData.rawVectors.sort((a, b) => a.index - b.index);
+        const updatedIndexes = new Set(updates.map(entry => entry.index));
+        const updatedKeys = new Set(updates.map(rawVectorEntryKey));
+        const retained = vectorStore.filter(entry => {
+            if (!updatedIndexes.has(entry.index)) return true;
+            if (!rawEntryOffsets(entry)) return false; // Replace legacy single-message records with chunked records.
+            const source = rawChunkData(chat[entry.index], settings, entry.index, readText);
+            const status = rawVectorEntryStatus(entry, source, scope, currentModel);
+            return status === 'usable' || status === 'sampled';
+        }).filter(entry => !updatedKeys.has(rawVectorEntryKey(entry)));
+        memoryData.rawVectors = retained.concat(updates);
+        memoryData.rawVectors.sort(compareRawVectorEntries);
         sampleRawVectorEmbeddings(memoryData);
         embedded += updates.length;
         if (typeof onBatch === 'function') {
@@ -633,6 +825,35 @@ function buildRawExcerpt(text, queryBigrams, limit = 320) {
     return head + excerpt + tail;
 }
 
+function mergeAdjacentRawHits(hits) {
+    const byMessage = new Map();
+    for (const hit of hits) {
+        if (!byMessage.has(hit.index)) byMessage.set(hit.index, []);
+        byMessage.get(hit.index).push(hit);
+    }
+    const merged = [];
+    for (const messageHits of byMessage.values()) {
+        messageHits.sort((a, b) => a.startOffset - b.startOffset || a.endOffset - b.endOffset);
+        let current = null;
+        for (const hit of messageHits) {
+            if (current && hit.startOffset <= current.endOffset) {
+                current.endOffset = Math.max(current.endOffset, hit.endOffset);
+                current.score = Math.max(current.score, hit.score);
+                current.reasons.push(...hit.reasons);
+                current.text = current.sourceText.slice(current.startOffset, current.endOffset);
+            } else {
+                current = { ...hit, reasons: [...hit.reasons] };
+                merged.push(current);
+            }
+        }
+    }
+    for (const hit of merged) {
+        hit.reason = [...new Set(hit.reasons)].filter(Boolean).join('；') || '话题词语相关';
+        delete hit.reasons;
+    }
+    return merged;
+}
+
 export async function retrieveRawExcerpts(settings, memoryData, queryText, options = {}) {
     const chat = options.chat;
     if (!Array.isArray(chat)) return [];
@@ -679,15 +900,17 @@ export async function retrieveRawExcerpts(settings, memoryData, queryText, optio
                 || entry.index >= rawStart || options.excludedIndexes?.has(entry.index)) continue;
             const msg = chat[entry.index];
             if (!isStoryMessage(msg, settings.includeNativeHidden)) continue;
-            const chunk = rawChunkData(msg, settings, entry.index, options.readText);
-            if (!chunk?.text || rawVectorStatus(entry, chunk, scope, embeddingModel) !== 'usable') continue;
+            const source = rawChunkData(msg, settings, entry.index, options.readText);
+            if (!source?.text || rawVectorEntryStatus(entry, source, scope, embeddingModel) !== 'usable') continue;
+            const range = rawVectorEntryRange(entry, source);
+            if (!range?.text) continue;
             const entryRound = roundForMessageIndex(options.roundIndex, entry.index);
-            const textLower = chunk.text.toLowerCase();
-            // For a current-state/usage question, a newer source-backed ledger value supersedes older raw wording.
+            const messageTextLower = source.text.toLowerCase();
+            // For current-state questions, a newer source-backed ledger value supersedes older raw wording.
             if (intent.current && entryRound > 0 && stateMatchChecks.some(check =>
-                check.factRound > entryRound && check.aliases.some(alias => textLower.includes(alias))
+                check.factRound > entryRound && check.aliases.some(alias => messageTextLower.includes(alias))
             )) continue;
-            candidates.push({ entry, message: msg, chunk, textLower });
+            candidates.push({ entry, message: msg, source, range, textLower: range.text.toLowerCase() });
         }
         return candidates;
     };
@@ -701,17 +924,17 @@ export async function retrieveRawExcerpts(settings, memoryData, queryText, optio
     const upper = archivedRawUpper(memoryData, chat, options.generationEnd);
     const scored = [];
     // 请求期间内容、可见性、过滤结果、排除集合或索引可能变化，返回前全部复核。
-    for (const { entry, message, chunk, textLower } of collectCandidates()) {
+    for (const { entry, message, source, range, textLower } of collectCandidates()) {
         const previous = original.get(entry);
-        if (!previous || message !== previous.message || chunk.sig !== previous.chunk.sig) continue;
-        // 查询失败时只在当前有效原文索引内进行词法召回。
+        if (!previous || message !== previous.message || source.sig !== previous.source.sig) continue;
+        // Query failure falls back to lexical matching only inside current source-backed segments.
         if (queryEmbedding && entry.dim !== queryEmbedding.length) continue;
-        const text = chunk.text;
+        const text = range.text;
         let score = 0;
         const reasons = [];
         const aliasPair = namePairs.find(([, lower]) => textLower.includes(lower));
         if (aliasPair) { score += 0.25; reasons.push('人物别名：' + aliasPair[0]); }
-        const tokens = chunk.tokens;
+        const tokens = range.tokens;
         let overlap = 0;
         for (const token of queryBigrams) if (tokens.has(token)) overlap++;
         const lexical = queryBigrams.size && tokens.size ? overlap / Math.sqrt(queryBigrams.size * tokens.size) : 0;
@@ -722,30 +945,45 @@ export async function retrieveRawExcerpts(settings, memoryData, queryText, optio
         if (intent.current && upper > 0) score += (entry.index / upper) * 0.2;
         if (similarity >= 0.2) reasons.push('向量语义相关');
         if (score < 0.12) continue;
-        scored.push({ entry, text, score, reason: reasons.join('；') || '话题词语相关' });
+        scored.push({ index: entry.index, entry, sourceText: source.text,
+            startOffset: range.startOffset, endOffset: range.endOffset, text, score, reasons });
     }
-    scored.sort((a, b) => b.score - a.score || (intent.current ? b.entry.index - a.entry.index : a.entry.index - b.entry.index));
+    const merged = mergeAdjacentRawHits(scored);
+    merged.sort((a, b) => b.score - a.score
+        || (intent.current ? b.index - a.index : a.index - b.index)
+        || a.startOffset - b.startOffset);
     const topKValue = settings.retrievalTopK;
     const topK = Math.min(20, Math.max(1, topKValue == null
         || (typeof topKValue === 'string' && !topKValue.trim()) ? 3 : numOr(topKValue, 3)));
-    const selected = [];
+    const chosen = [];
     const seenTexts = new Set();
-    for (const result of scored) {
-        if (selected.length >= topK) break;
-        const round = roundForMessageIndex(options.roundIndex, result.entry.index);
+    for (const result of merged) {
+        if (chosen.length >= topK) break;
         const excerpt = buildRawExcerpt(result.text, queryBigrams);
         const dedupeKey = excerpt.replace(/\s+/g, '').toLowerCase();
         if (seenTexts.has(dedupeKey)) continue;
         seenTexts.add(dedupeKey);
+        chosen.push({ result, excerpt });
+    }
+    const selectedCounts = new Map();
+    for (const { result } of chosen) selectedCounts.set(result.index, (selectedCounts.get(result.index) || 0) + 1);
+    const selected = [];
+    for (const { result, excerpt } of chosen) {
+        const round = roundForMessageIndex(options.roundIndex, result.index);
+        const id = selectedCounts.get(result.index) > 1
+            ? `raw-${result.index}-${result.startOffset}-${result.endOffset}` : `raw-${result.index}`;
         const item = {
-            id: `raw-${result.entry.index}`,
+            id,
             roundRange: String(Math.max(1, round)),
             text: excerpt,
             isRaw: true,
-            messageId: result.entry.index,
+            messageId: result.index,
         };
         selected.push(item);
-        if (Array.isArray(options.details)) options.details.push({ id: item.id, roundRange: item.roundRange, score: result.score, reason: result.reason });
+        if (Array.isArray(options.details)) {
+            options.details.push({ id: item.id, roundRange: item.roundRange,
+                score: result.score, reason: result.reason });
+        }
     }
     return selected;
 }

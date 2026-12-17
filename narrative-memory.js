@@ -1,5 +1,6 @@
 import { isGenericCharacterAlias } from './character-memory.js';
 import { compareTime } from './world-story.js';
+import { publicEvidenceText } from './evidence-view.js';
 
 // The L0 is the only persistent source. Hints and recall have independent, per-request budgets.
 const MAX_NOTES = 12;
@@ -34,10 +35,40 @@ const person = value => label(value) && !isGenericCharacterAlias(value)
     && !/^(?:我|你|他|她|它|他们|她们|自己|对方|玩家|旁白|user|char|character)$/u.test(fold(value));
 const validList = (list, check) => Array.isArray(list) && list.length <= 6 && [...list].every(check);
 const unique = list => [...new Set(list.map(value => value.trim()))];
+const privateClaim = /私密|私下|秘密|隐瞒|内心|心中|心里|心想|暗想|暗自|独白|未公开|不知情|不让.{0,12}知道|瞒着|真实动机|暗中|偷偷|不敢告诉|未说出口/i;
+
+export function stateHasEvidence(state, evidence) {
+    const source = fold(evidence).replace(/[\p{P}\p{S}\s]/gu, '');
+    const tokens = state.normalize('NFKC').toLowerCase().match(/[\p{Script=Han}]{2,}|[a-z0-9]{2,}/gu) || [];
+    const words = tokens.flatMap(token => /[\p{Script=Han}]/u.test(token)
+        ? Array.from({ length: token.length - 1 }, (_, index) => token.slice(index, index + 2)) : [token]);
+    const ignored = new Set(['当前', '仍然', '已经', '明确', '发生', '状态', '事实', '事情', '相关', '对此', '之后', '目前', '仍在']);
+    const claims = words.filter(word => !ignored.has(word));
+    const matches = claims.filter(word => source.includes(fold(word))).length;
+    return matches > 0 && matches / Math.max(1, claims.length) >= 0.25;
+}
 
 const plain = value => value && [Object.prototype, null].includes(Object.getPrototypeOf(value));
-const identity = ({ kind, name, topic }) => JSON.stringify([kind, fold(name), fold(topic)]);
-const publicBody = value => value.replace(/<(private|think|thinking|reasoning)\b[^>]*>[\s\S]*?(?:<\/\1\s*>|$)/gi, '\n');
+const identity = note => JSON.stringify(note.kind === 'experience' && note.ownerEntityId
+    ? [note.kind, note.ownerEntityId, fold(note.topic)] : [note.kind, fold(note.name), fold(note.topic)]);
+
+function resolveOwnerKey(characters, name) {
+    if (typeof name !== 'string' || !name.trim() || !characters || typeof characters !== 'object') return null;
+    const key = fold(name), entries = Object.entries(characters).filter(([, info]) => info && typeof info === 'object');
+    const named = entries.filter(([id, info]) => fold(id) === key
+        || (typeof info.canonicalName === 'string' && fold(info.canonicalName) === key));
+    if (named.length === 1) return named[0][0];
+    if (named.length > 1) return null;
+    const aliases = entries.filter(([, info]) => Array.isArray(info.aliases)
+        && info.aliases.some(alias => typeof alias === 'string' && fold(alias) === key));
+    return aliases.length === 1 ? aliases[0][0] : null;
+}
+
+function experienceOwnerKey(note, characters) {
+    return note.ownerEntityId && Object.hasOwn(characters || {}, note.ownerEntityId)
+        ? note.ownerEntityId : resolveOwnerKey(characters, note.name);
+}
+const publicBody = value => publicEvidenceText(value);
 const closed = note => note.status === 'resolved' || note.status === 'ended';
 const explicitTime = value => text(value, 80) && compareTime(value, value) === 0;
 
@@ -66,7 +97,7 @@ function conditions(value, note) {
     return result;
 }
 
-function normalizeNote(raw, sourceText) {
+function normalizeNote(raw, sourceText, { characters, fromModel = false } = {}) {
     if (!plain(raw)
         || ![...fields].every(key => Object.hasOwn(raw, key))) return null;
     const { kind, status, visibility } = raw;
@@ -81,7 +112,11 @@ function normalizeNote(raw, sourceText) {
     for (const key of Object.keys(raw)) {
         if (fields.has(key)) continue;
         const value = raw[key];
-        if (kind === 'experience' && key === 'perspective' && typeof value === 'string' && Object.hasOwn(perspectives, value)) {
+        if (kind === 'experience' && key === 'ownerEntityId') {
+            if (fromModel) continue;
+            if (label(value)) note.ownerEntityId = value.trim();
+            else return null;
+        } else if (kind === 'experience' && key === 'perspective' && typeof value === 'string' && Object.hasOwn(perspectives, value)) {
             note.perspective = value;
         } else if (((kind === 'chapter' && key === 'impact') || (kind === 'experience' && key === 'scope')) && text(value, 120)) {
             note[key] = value.trim();
@@ -96,6 +131,10 @@ function normalizeNote(raw, sourceText) {
             if (!note.trigger) return null;
         } else return null;
     }
+    if (kind === 'experience' && !note.ownerEntityId && characters) {
+        const ownerEntityId = resolveOwnerKey(characters, note.name);
+        if (ownerEntityId) note.ownerEntityId = ownerEntityId;
+    }
     if (note.knownAt && note.occurredAt && !reached(note.knownAt, note.occurredAt)) return null;
     if (sourceText !== undefined) {
         // Titles and topics can be editorial. People, locations and search tags must be grounded in this L0.
@@ -105,18 +144,20 @@ function normalizeNote(raw, sourceText) {
         if (note.scope) anchors.push(note.scope);
         if (typeof sourceText !== 'string' || !sourceText.includes(evidence)
             || !anchors.every(term => sourceText.includes(term))) return null;
+        if (note.visibility === 'public' && ([note.state, note.impact, note.scope].some(value => value && privateClaim.test(value))
+            || !stateHasEvidence(note.state, evidence))) return null;
     }
     return note;
 }
 
 // Optional model data can fail per item without retrying the paid summary. Imports may request all-or-nothing validation.
-export function normalizeNarrativeNotes(value, { sourceText, strict = false } = {}) {
+export function normalizeNarrativeNotes(value, { sourceText, strict = false, characters, fromModel = false } = {}) {
     const invalid = () => { if (strict) throw Error('叙事档案 narrativeNotes 格式或原文依据无效'); };
     if (!Array.isArray(value) || value.length > MAX_NOTES) { invalid(); return []; }
     const notes = [], seen = new Set();
     const publicText = typeof sourceText === 'string' ? publicBody(sourceText) : sourceText;
     for (const raw of value) {
-        const note = normalizeNote(raw, raw?.visibility === 'public' ? publicText : sourceText);
+        const note = normalizeNote(raw, raw?.visibility === 'public' ? publicText : sourceText, { characters, fromModel });
         if (!note) { invalid(); continue; }
         const key = JSON.stringify(note);
         if (!seen.has(key)) { notes.push(note); seen.add(key); }
@@ -125,7 +166,7 @@ export function normalizeNarrativeNotes(value, { sourceText, strict = false } = 
 }
 
 // Player-facing history includes private sources. Never send this view directly to a model.
-export function narrativeGroups(archive, generationEnd = Infinity) {
+export function narrativeGroups(archive, generationEnd = Infinity, characters = {}) {
     if (!Array.isArray(archive) || (generationEnd !== Infinity && !Number.isSafeInteger(generationEnd))) return [];
     const sources = archive.filter(entry => entry?.level === 0 && entry.narrativeNotes?.length
         && Number.isSafeInteger(entry.startMessageId) && entry.startMessageId >= 0
@@ -135,12 +176,15 @@ export function narrativeGroups(archive, generationEnd = Infinity) {
         .sort((a, b) => a.endMessageId - b.endMessageId);
     const groups = new Map();
     for (const { narrativeNotes, roundRange, endMessageId, visibility } of sources) {
-        for (const note of normalizeNarrativeNotes(narrativeNotes)) {
+        for (const note of normalizeNarrativeNotes(narrativeNotes, { characters })) {
             if (visibility !== undefined && visibility !== 'public') note.visibility = 'private';
             const { kind, name, topic } = note;
             const id = identity(note);
-            if (!groups.has(id)) groups.set(id, { kind, name, topic, records: [] });
-            groups.get(id).records.push({ note, roundRange, endMessageId });
+            if (!groups.has(id)) groups.set(id, { kind, name, topic, ownerEntityId: note.ownerEntityId, records: [] });
+            const group = groups.get(id);
+            group.records.push({ note, roundRange, endMessageId });
+            group.name = name;
+            if (note.ownerEntityId) group.ownerEntityId = note.ownerEntityId;
         }
     }
     return [...groups.values()];
@@ -152,8 +196,9 @@ function reached(now, then) {
     return delta !== null && delta >= 0;
 }
 
-function accessible(note, storyTime) {
-    if (note.visibility !== 'public' || (note.knownAt && !reached(storyTime, note.knownAt))
+function accessible(note, storyTime, ownerAuthorized = false) {
+    const privateExperience = note.kind === 'experience' && note.visibility === 'private' && ownerAuthorized;
+    if ((note.visibility !== 'public' && !privateExperience) || (note.knownAt && !reached(storyTime, note.knownAt))
         || (note.occurredAt && !reached(storyTime, note.occurredAt))) return false;
     const body = [note.evidence, note.state, note.scope, note.impact].join(' ');
     if (/私密|私下|暗自|心想|心中暗|保密|秘密|未公开|不知情|尚未获知|未(?:曾|能)?(?:收到|送达|传到|抵达|读到|告知)|没(?:有)?(?:收到|送达)|在途中|被截获/.test(body)) return false;
@@ -232,6 +277,7 @@ function relevantGroups(groups, scene, primaryName, forHints) {
     const people = asSet(scene.people), places = asSet(scene.places), owners = asSet(scene.loaded);
     const present = scene.presentPeople === undefined ? new Set([...people].filter(name => owners.has(name))) : asSet(scene.presentPeople);
     const current = asSet(scene.currentPlaces ?? scene.places), items = asSet(scene.items);
+    const authorizedOwners = asSet(scene.authorizedOwners);
     const ambiguous = asSet(scene.ambiguousPeople);
     for (const name of ambiguous) { present.delete(name); owners.delete(name); people.delete(name); }
     for (const name of asSet(scene.ambiguousPlaces)) { current.delete(name); places.delete(name); }
@@ -260,12 +306,14 @@ function relevantGroups(groups, scene, primaryName, forHints) {
         // Multiple clues called 铜印 are alternatives. Different faction matters or experiences can coexist.
         const key = kind === 'clue' || kind === 'chapter' ? JSON.stringify([kind, fold(note.name)]) : null;
         if (key) names.set(key, (names.get(key) || 0) + 1);
-        const eligible = accessible(note, scene.storyTime);
+        const ownerId = kind === 'experience' ? experienceOwnerKey(note, scene.characters) : null;
+        const ownerAuthorized = Boolean(ownerId && authorizedOwners.has(fold(ownerId)));
+        const eligible = accessible(note, scene.storyTime, ownerAuthorized);
         const cause = note.cause && lookup(note.cause, latest, false);
         const ready = note.trigger && !forHints && matchesScene(note.trigger, latest);
         const named = mentioned(note.name) || (kind === 'experience' && people.has(fold(note.name)));
-        if (kind === 'experience' && (forHints || !owners.has(fold(note.name))
-            || (!present.has(fold(note.name)) && primary !== fold(note.name)) || !mentions([], fold(note.evidence), identities).has(fold(note.name)))) continue;
+        if (kind === 'experience' && (forHints || !ownerAuthorized
+            || !mentions([], fold(note.evidence), identities).has(fold(note.name)))) continue;
         const topic = mentioned(note.topic) && fold(note.topic) !== fold(note.name);
         // Retain original discovery links across transfers. Old faction bases and former members are not current links.
         const linked = kind === 'clue' || kind === 'chapter'
@@ -325,9 +373,12 @@ function describe(note) {
     return `【线索/物证 · ${closed(note) ? '已解决，勿重复推进' : '未解决，不推断真相'}】${title}：${note.state}`;
 }
 
-export function recallNarrative(archive, { generationEnd = Infinity, scene = {}, primaryName = '' } = {}) {
-    const groups = narrativeGroups(archive, generationEnd);
-    const hits = relevantGroups(groups, scene || {}, primaryName, false);
+export function recallNarrative(archive, { generationEnd = Infinity, scene = {}, primaryName = '', groups: suppliedGroups,
+    includeSourceNote = false, roleplayNames = [], characters = {} } = {}) {
+    const groups = suppliedGroups ?? narrativeGroups(archive, generationEnd, characters);
+    const authorizedOwners = [...new Set((Array.isArray(roleplayNames) ? roleplayNames : [])
+        .map(name => resolveOwnerKey(characters, name)).filter(Boolean))];
+    const hits = relevantGroups(groups, { ...scene, characters, authorizedOwners }, primaryName, false);
     const seen = new Set(), result = [];
     let suggestions = 0;
     for (const { latest: { note, roundRange, endMessageId }, cause, shared } of hits) {
@@ -339,7 +390,7 @@ export function recallNarrative(archive, { generationEnd = Infinity, scene = {},
             text += `\n【共同回忆 · 仅限当事人，当时的公开经历】${shared}`;
             seen.add(shared);
         }
-        result.push({ text, roundRange, endMessageId });
+        result.push({ text, roundRange, endMessageId, ...(includeSourceNote ? { sourceNote: note } : {}) });
         if (result.length === MAX_HITS) break;
     }
     return result;

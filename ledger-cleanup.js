@@ -129,6 +129,7 @@ export function ledgerCleanupRequest(memory, scopes) {
     const context = {};
     const rules = [
         '返回 {"edits":[{"evidence":"本段原文的连续短摘录","changes":{}}]}，无修正返回 {"edits":[]}。每组只处理一件事，不能漏掉关联方。',
+        '按时间顺序核对同一事项，采用本段末次明确结果。只报有证据的遗漏、矛盾或重复；不改写同义描述，不把计划、猜测、回忆当成已经发生。evidence 必须逐字摘自本段原文，不拼接、不引用账本。',
         '参考是当前账本。只根据本段明确事实校正仍有效的当前记录，不重放早期过程，不因未提及而删除。人物仅用已有账本键，禁止修改身份、时间、轮次或未列字段。',
     ];
     if (['characters', 'items', 'growth', 'todos'].some(k => scopes.has(k))) {
@@ -145,7 +146,7 @@ export function ledgerCleanupRequest(memory, scopes) {
         }));
     }
     if (scopes.has('characters')) rules.push(`changes.characters[人物键] 可写 ${statusFields.join('、')}，present 和 viewTargetVisible 为布尔，其余为当前完整文本，地点和称呼必须有原文依据。wear 每件用“衣服名：介绍”，按顿号分隔，保留名称中的颜色、编号、所有者，只写实际穿戴，不追加括号标签。不得解除卸装锁。`);
-    if (scopes.has('items')) rules.push(`changes.characters[人物键] 仅用 ${commands.join('、')} 字符串数组操作物品，每组一件。沿用含颜色、编号、所有者的稳定名称，冒号后写现状。转交、放下、取回须同组写出来源 Remove 与目标 Add。同物异名须有明确同一实物证据，Remove 旧名并 Add 保留项。不得操作卸装锁。`);
+    if (scopes.has('items')) rules.push(`changes.characters[人物键] 仅用 ${commands.join('、')} 字符串数组操作物品，每组一件。沿用含颜色、编号、所有者的稳定名称，冒号后写现状。转交、放下、取回须同组写出来源 Remove 与目标 Add。同物异名须有明确同一实物证据，Remove 旧名并 Add 保留项。穿戴中或已脱下的衣物不得新增到随身或放置物品。不得操作卸装锁。`);
     if (scopes.has('growth')) rules.push('changes.characters[人物键].growth 用 [{dimension,key,state}]，可附 trigger、time；growthRemove 用 [{dimension,key}] 精确删除。dimension 仅 lifeStage、nature、cognition、personality、values，前两者以维度名为 key。不要返回历史或关系。');
     if (scopes.has('todos')) {
         context.todosAndPromises = (memory.stateLedger.todosAndPromises || []).map(t => typeof t === 'string' ? { text: t }

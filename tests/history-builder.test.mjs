@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createEmptyMemoryData, DEFAULT_SETTINGS, buildChatMessageFingerprint, retrieveRelevantArchivedMemories, buildInjectedMemoryPrompt } from '../memory-engine.js';
-import { bindCoreHistory, buildChatHistoryReplacement } from '../history-builder.js';
+import { bindCoreHistory, buildChatHistoryReplacement, buildHistoryCoverage } from '../history-builder.js';
 import { applyFactChanges, getActiveFacts, editFact, deleteFact } from '../long-term-memory.js';
 
 function fixture(count = 8) {
@@ -169,6 +169,55 @@ test('growth identities and state protocol share the same mode and generation ga
     }
 });
 
+test('growth context keeps eight public cleaned messages and up to 1000 characters per message', () => {
+    const f = fixture(5);
+    const growth = [{ key: '核验', dimension: 'cognition', state: '私下要求核实账目', evidence: '她说要查原件',
+        phase: 'tentative', sourceRound: 1, situation: '账簿', behavior: '逐页核对' }];
+    for (const entry of f.memory.archivePool) entry.postStateSnapshot = { characters: { 旅人: {}, 阿岚: { growth } }, todosAndPromises: [] };
+    f.memory.stateLedger = structuredClone(f.memory.archivePool.at(-1).postStateSnapshot);
+    for (const message of f.fullChat) message.mes = '雨停了。';
+    f.fullChat[2].mes = '<story>她拿出账簿。' + '说明'.repeat(300) + '</story>';
+    const options = { settings: { sceneMemory: true, autoHideOldMessages: false, targetContentTags: 'story' } };
+    const ledgerText = () => build(f, options).messages.find(message => message.extra?.suwei_kind === 'ledger').mes;
+    assert.match(ledgerText(), /逐页核对/);
+    for (const mes of ['<private><story>账簿</story></private>雨停了。', '<story><thinking>账簿</thinking>雨停了。</story>',
+        '<story><reasoning>账簿</reasoning>雨停了。</story>', '<story><suwei_state>账簿</suwei_state>雨停了。</story>',
+        '<story>账簿' + '说明'.repeat(600) + '</story>']) {
+        f.fullChat[2].mes = mes;
+        assert.doesNotMatch(ledgerText(), /逐页核对/, mes.slice(0, 50));
+    }
+    f.fullChat[2].mes = '账簿'; f.fullChat[2].visibility = 'private';
+    assert.doesNotMatch(ledgerText(), /逐页核对/);
+    delete f.fullChat[2].visibility;
+    f.fullChat[2].mes = '雨停了。'; f.fullChat[0].mes = '账簿';
+    assert.doesNotMatch(ledgerText(), /逐页核对/);
+});
+
+test('growth expiry uses the current narrative round independently of the old snapshot round', () => {
+    const f = fixture(35);
+    f.memory.archivePool[0].postStateSnapshot = { characters: { 旅人: { growth: [{ key: '核验', dimension: 'cognition',
+        state: '要求先查原件', evidence: '她说先查原件', phase: 'tentative', sourceRound: 1 }] } }, todosAndPromises: [] };
+    f.memory.archivePool = f.memory.archivePool.slice(0, 1);
+    f.memory.levels[0] = f.memory.archivePool;
+    f.memory.stateLedger = structuredClone(f.memory.archivePool[0].postStateSnapshot);
+    f.memory.lastProcessedRound = 1; f.memory.lastProcessedMessageId = 1;
+    const ledger = build(f, { settings: { autoHideOldMessages: false } }).messages.find(message => message.extra?.suwei_kind === 'ledger');
+    assert.equal(ledger.extra.suwei_source_round, 1);
+    assert.doesNotMatch(ledger.mes, /要求先查原件/);
+});
+
+test('history forwards exact roleplay owner names to growth recall', () => {
+    const f = fixture(1);
+    f.memory.archivePool[0].postStateSnapshot = { characters: { 旅人: {}, 人物键: { canonicalName: '阿岚', growth: [{
+        key: '信任', dimension: 'relationship', target: '旅人', state: '私下愿意托付', evidence: '仅本人知道的判断',
+    }] } }, todosAndPromises: [] };
+    f.memory.stateLedger = structuredClone(f.memory.archivePool[0].postStateSnapshot);
+    const ledger = options => build(f, { options }).messages.find(message => message.extra?.suwei_kind === 'ledger').mes;
+    assert.doesNotMatch(ledger({}), /私下愿意托付/);
+    assert.match(ledger({ roleplayNames: ['人物键'] }), /私下愿意托付/);
+    assert.match(ledger({ roleplayNames: ['阿岚'] }), /私下愿意托付/);
+});
+
 test('history replaces old raw dialogue in order, without changing source messages', () => {
     const f = fixture();
     f.fullChat.push({ is_user: true, name: '旅人', mes: '2026.1.09 当前问题' });
@@ -286,6 +335,36 @@ test('long selected summaries are not cut to a fixed prompt budget', () => {
     assert.ok(plan.tokens > 5000);
     assert.match(plan.text, /【末尾事实】/);
     assert.match(plan.text, /2026\.1\.08 角色原文/);
+});
+
+test('adaptive budget may omit an oversized history summary only by restoring its source turns', () => {
+    const f = fixture();
+    f.memory.levels[1][0].text = '古早阶段事实'.repeat(900);
+    const plan = build(f, { options: { contextSize: 1024 } });
+    assert.equal(plan.budget.source, 'host contextSize');
+    assert.ok(plan.omitted.some(item => item.kind === 'history'));
+    assert.equal(plan.rawStart, 0);
+    assert.equal(plan.coveredRounds, 0);
+    for (const message of f.fullChat) assert.ok(plan.messages.some(item => item.mes === message.mes), message.mes);
+    assert.match(plan.fallback, /预算省略历史摘要/);
+});
+
+test('budget restoration reinserts plugin-hidden source messages missing from the host core copy', () => {
+    const f = fixture();
+    f.memory.levels[1][0].text = '古早阶段事实'.repeat(900);
+    const coverage = buildHistoryCoverage(f.memory, f.fullChat, f.settings);
+    const hidden = [...coverage.hiddenIndexes];
+    assert.ok(hidden.length > 0);
+    const core = f.core().filter(message => message.index >= coverage.rawStart);
+    const bound = bindCoreHistory(core, f.fullChat);
+    const rawFallback = hidden.map(sourceIndex => ({ sourceIndex, message: { ...f.fullChat[sourceIndex],
+        extra: { ...f.fullChat[sourceIndex].extra, tiandao_hidden: true } } }));
+    const plan = build(f, { core, options: { contextSize: 1024, generationEnd: f.fullChat.length - 1, bound, rawFallback } });
+    assert.equal(plan.rawStart, 0);
+    for (const sourceIndex of hidden) {
+        assert.ok(plan.restoredRawIndexes.includes(sourceIndex));
+        assert.ok(plan.messages.some(message => message.mes === f.fullChat[sourceIndex].mes));
+    }
 });
 
 test('disabling historical replacement keeps all raw dialogue and source-positioned ledger', () => {
@@ -574,6 +653,74 @@ for (const restriction of ['private', 'delete']) {
         assert.ok(!plan.injections.some(item => item.kind === 'facts'));
     });
 }
+
+test('far-history segments are selected independently and only selected segment text is rendered', () => {
+    const f = fixture(); f.memory.levels = {};
+    f.memory.farHistory = { text: '过期兼容文本', earliestRound: 1, latestRound: 999, segments: [
+        { earliestRound: 1, latestRound: 2, text: '第一段：旅人取得旧钥匙。' },
+        { earliestRound: 3, latestRound: 5, text: '第二段：旅人来到新城。' },
+        { earliestRound: 6, latestRound: 8, text: '跨入原文的第三段。' },
+    ] };
+    const before = structuredClone(f.memory), plan = build(f);
+    assert.match(plan.text, /第一段：旅人取得旧钥匙。/);
+    assert.match(plan.text, /第二段：旅人来到新城。/);
+    assert.doesNotMatch(plan.text, /过期兼容文本|跨入原文的第三段/);
+    assert.match(plan.text, /2026\.1\.06 剧情摘要/);
+    assert.equal(plan.rawStart, 12);
+    assert.deepEqual(f.memory, before);
+});
+
+test('a source gap invalidates only its whole far segment and preserves raw dialogue at the first uncovered round', () => {
+    const f = fixture(); f.memory.levels = {};
+    f.memory.farHistory = { segments: [
+        { earliestRound: 1, latestRound: 2, text: '有效前段：旅人拿到钥匙。' },
+        { earliestRound: 3, latestRound: 5, text: '缺档段绝不可见。' },
+        { earliestRound: 6, latestRound: 6, text: '后段不能跨越缺档。' },
+    ] };
+    f.memory.archivePool = f.memory.archivePool.filter(item => item.roundRange !== '4');
+    const plan = build(f);
+    assert.match(plan.text, /有效前段/);
+    assert.doesNotMatch(plan.text, /缺档段绝不可见|后段不能跨越/);
+    assert.equal(plan.rawStart, 6);
+    assert.match(plan.text, /2026\.1\.04 玩家原文/);
+});
+
+test('noncontiguous far segments keep chronological fallback summaries between them', () => {
+    const f = fixture(); f.memory.levels = {};
+    f.memory.farHistory = { segments: [
+        { earliestRound: 1, latestRound: 2, text: '前段确认事实。' },
+        { earliestRound: 5, latestRound: 6, text: '后段确认事实。' },
+    ] };
+    const plan = build(f);
+    const positions = ['前段确认事实。', '2026.1.03 剧情摘要', '2026.1.04 剧情摘要', '后段确认事实。']
+        .map(text => plan.text.indexOf(text));
+    assert.ok(positions.every(position => position >= 0));
+    assert.deepEqual(positions, positions.slice().sort((a, b) => a - b));
+    assert.equal(plan.rawStart, 12);
+});
+
+test('far segment endpoint mismatch and rollback do not render rejected or future segments', () => {
+    for (const defect of ['endpoint', 'rollback']) {
+        const f = fixture(); f.memory.levels = {};
+        f.memory.farHistory = { segments: [
+            { earliestRound: 1, latestRound: 2, text: '有效首段：旅人取得船票。' },
+            { earliestRound: 3, latestRound: 5, text: '不可用后段：旅人登船。' },
+        ] };
+        if (defect === 'endpoint') f.memory.archivePool[3].startMessageId = 5;
+        const plan = build(f, defect === 'rollback' ? { core: f.core(8) } : {});
+        assert.match(plan.text, /有效首段/);
+        assert.doesNotMatch(plan.text, /不可用后段/);
+    }
+});
+
+test('malformed far segments fail closed without rendering stale compatibility text', () => {
+    const f = fixture(); f.memory.levels = {};
+    f.memory.farHistory = { text: '不可信兼容缓存', earliestRound: 1, latestRound: 6,
+        segments: [{ earliestRound: 1, latestRound: 2, text: '片段事实' }, { earliestRound: 2, latestRound: 6, text: '重叠片段' }] };
+    const plan = build(f);
+    assert.doesNotMatch(plan.text, /不可信兼容缓存|片段事实|重叠片段/);
+    assert.match(plan.text, /2026\.1\.01 剧情摘要/);
+});
 
 test('a grouped L0 validated against full turns is still never cropped into the raw window', () => {
     const f = fixture();

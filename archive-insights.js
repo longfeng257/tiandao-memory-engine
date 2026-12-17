@@ -1,11 +1,14 @@
 // Player-facing projections only. Rebuild from the supplied chat on each render.
 import { characterDisplayName, GROWTH_DIMENSIONS, normalizeGrowth } from './character-memory.js';
 import { applyStateDelta, getStateLedgerCursor, ledgerItemIdentity, parseRoundRange } from './memory-engine.js';
-import { narrativeGroups } from './narrative-memory.js';
+import { narrativeGroups, stateHasEvidence } from './narrative-memory.js';
 import { buildPlaceAtlas, PLACE_KINDS } from './place-memory.js';
 import { buildRelationshipIndex, RELATION_KINDS } from './relationship-memory.js';
 import { isTodoActive, normalizeTodoList } from './todo-memory.js';
 import { compareTime, currentWorldThreads, worldEvolutionDetails, worldStoryRecords } from './world-story.js';
+import { compareStoryTime, parseStoryTime } from './story-clock.js';
+import { buildArchiveEventIndex } from './archive-events.js';
+import { buildSourceProvenance } from './source-provenance.js';
 
 export const insightCategories = { focus: '剧情焦点', timeline: '个人时间线', graph: '关系图', chronicle: '世界大事年表', check: '剧情矛盾核对' };
 const kinds = { chapter: '篇章', faction: '势力', clue: '线索', experience: '经历' };
@@ -181,7 +184,7 @@ function timeline(memory, person, index, atlas, groups, world) {
         if (id) events.push({ id, n: parseRoundRange(r.roundRange).end, ...card(badge, title, row) });
     };
     for (const group of groups) if (group.kind === 'experience') for (const r of group.records) {
-        add(owner(group.name), r, '个人经历', group.topic, noteRow(r));
+        add(group.ownerEntityId || owner(group.name), r, '个人经历', group.topic, noteRow(r));
     }
     for (const r of world) if (r.note.actorType !== 'faction') {
         add(owner(r.note.actor), r, '个人支线', r.note.thread, worldRow(r));
@@ -248,13 +251,21 @@ function chronicle(groups, world, atlas) {
     return entries;
 }
 
-function checks(memory, index, atlas, world) {
+function checks(memory, index, atlas, world, groups) {
     const cards = [], chars = memory.stateLedger?.characters || {}, cursor = getStateLedgerCursor(memory);
     const ledger = join('当前账本', round(cursor.round));
+    const archive = Array.isArray(memory.archivePool) ? memory.archivePool : [];
+    const generationEnd = cursor.endMessageId >= 0 ? cursor.endMessageId : Infinity;
+    const sourceRanges = archive.filter(entry => entry?.level === 0 && entry.endMessageId <= generationEnd)
+        .map(entry => parseRoundRange(entry.roundRange)).filter(range => range.start > 0);
+    const hasGrowthSource = sourceRound => sourceRanges.some(range => sourceRound >= range.start && sourceRound <= range.end);
+
     for (const [alias, owners] of index.owners) if (owners.size > 1) {
         const ids = [...owners].filter(id => Object.hasOwn(chars, id));
         if (ids.length > 1) cards.push(card('同名称谓', alias, ...ids.map(id => [ledger, join(id, nameOf(chars, id), list(chars[id].aliases))])));
     }
+
+    const itemOwners = new Map();
     for (const [id, info] of Object.entries(chars)) {
         const name = nameOf(chars, id), carried = new Map((info.inventory || []).map(item => [ledgerItemIdentity(item), item]));
         for (const [label, items] of [['已放置', info.placedItems], ['已卸下', info.removedItemsLock]]) {
@@ -263,6 +274,25 @@ function checks(memory, index, atlas, world) {
                 if (match) cards.push(card('物品去向', name, [join(ledger, '随身'), match], [join(ledger, label), item]));
             }
         }
+        for (const [label, items] of [['随身', info.inventory], ['放置', info.placedItems]]) {
+            for (const item of items || []) {
+                const identity = ledgerItemIdentity(item);
+                if (!identity) continue;
+                if (!itemOwners.has(identity)) itemOwners.set(identity, []);
+                itemOwners.get(identity).push({ id, name, label, item });
+            }
+        }
+        const growth = normalizeGrowth(info.growth);
+        const inspectGrowth = (point, aspect) => {
+            if (point?.sourceRound > 0 && !hasGrowthSource(point.sourceRound)) {
+                cards.push(card('成长依据轮次待核', name, [join(aspect, round(point.sourceRound), point.state), point.evidence]));
+            }
+            for (const previous of point?.history || []) inspectGrowth(previous, aspect);
+            if (point?.support) inspectGrowth(point.support, aspect + ' · 独立依据');
+            if (point?.signal) inspectGrowth(point.signal, aspect + ' · 新迹象');
+        };
+        for (const point of growth) inspectGrowth(point, join(GROWTH_DIMENSIONS[point.dimension], point.key));
+
         if (!info.location || !info.locationEvidence) continue;
         const exits = [...index.people.get(id).names].filter(alias => index.owners.get(fold(alias))?.size === 1)
             .map(alias => atlas.whereabouts.get(fold(alias))?.get('seen')).filter(Boolean).sort((a, b) => b.order - a.order);
@@ -281,17 +311,93 @@ function checks(memory, index, atlas, world) {
                 [join(ledger, memory.stateLedger.time, info.location), info.locationEvidence], worldRow(r)));
         }
     }
+
+    for (const owners of itemOwners.values()) {
+        if (new Set(owners.map(owner => owner.id)).size < 2) continue;
+        cards.push(card('跨人物物品归属待核', owners[0].item,
+            ...owners.map(owner => [join(ledger, owner.name, owner.label), owner.item])));
+    }
+
+    const worldIds = new Map();
+    for (const record of worldStoryRecords(archive, generationEnd)) {
+        const id = record.note.id;
+        if (typeof id !== 'string' || !id) continue;
+        if (!worldIds.has(id)) worldIds.set(id, []);
+        worldIds.get(id).push(record);
+    }
+    for (const [id, records] of worldIds) if (records.length > 1) {
+        cards.push(card('支线记录ID重复', id, ...records.slice(0, 6).map(record => [round(record.roundRange),
+            join(record.note.actor, record.note.thread, record.note.activity)])));
+    }
+
+    const eventIndex = buildArchiveEventIndex(archive, { generationEnd });
+    for (const issue of eventIndex.issues.slice(0, 30)) {
+        const event = eventIndex.eventsById.get(issue.eventId);
+        const title = issue.code === 'dangling-cause' ? '前因引用待核' : '前置条件引用待核';
+        const main = [issue.detail];
+        if (event?.evidence) main.push(['原文依据', event.evidence]);
+        cards.push(card(title, join(event?.name, event?.topic, issue.roundRange), ...main));
+    }
+    if (eventIndex.issues.length > 30) cards.push(card('因果引用待核', `${eventIndex.issues.length - 30} 项未展开`));
+
+    for (const group of groups) for (const record of group.records) {
+        const note = record.note;
+        if (note.visibility === 'public' && !stateHasEvidence(note.state, note.evidence)) {
+            cards.push(card('公开结论待核', join(kinds[note.kind], note.name, note.topic, round(record.roundRange)),
+                note.state, field('原文依据', note.evidence)));
+        }
+    }
+    for (const record of world) {
+        const note = record.note, noteTime = note.occurredAt || note.time;
+        if (note.kind === 'observed' && note.visibility === 'observable' && note.observable
+            && !note.evidence.includes(note.observable)) {
+            cards.push(card('公开迹象待核', join(note.actor, note.thread, round(record.roundRange)),
+                note.observable, field('原文依据', note.evidence)));
+        }
+        if (noteTime && parseStoryTime(noteTime) && compareStoryTime(noteTime, memory.stateLedger?.time) === 'incomparable') {
+            cards.push(card('世界时间无法比较', join(note.actor, note.thread, round(record.roundRange)),
+                [field('记录时间', noteTime), field('账本时间', memory.stateLedger?.time)],
+                '核对是否使用同一历法与精度；插件不会据此推定事件顺序或消息送达。'));
+        }
+    }
+
+    for (let level = 1; level <= 3; level++) {
+        const stale = [], unverifiable = [];
+        for (const item of memory.levels?.[level] || []) {
+            if (!item.sourceSignature && !item.sourceIds?.length) {
+                unverifiable.push(item);
+                continue;
+            }
+            const current = buildSourceProvenance(archive, item.roundRange);
+            if (!current || current.sourceSignature !== item.sourceSignature
+                || (item.sourceIds && JSON.stringify(current.sourceIds) !== JSON.stringify(item.sourceIds))) stale.push(item);
+        }
+        if (stale.length) cards.push(card('高层摘要来源失效', `L${level} · ${stale.length} 条`,
+            ...stale.slice(0, 6).map(item => [join(round(item.roundRange), item.id), '来源缺失、断档或已修改'])));
+        if (unverifiable.length) cards.push(card('高层摘要来源未签名', `L${level} · ${unverifiable.length} 条旧摘要无法核验`,
+            ...unverifiable.slice(0, 6).map(item => [round(item.roundRange), '建议从可信 L0 重建该层摘要'])));
+    }
+
+    for (const todo of normalizeTodoList(memory.stateLedger?.todosAndPromises).filter(isTodoActive)) {
+        if (todo.sourceRound > 0 && cursor.round - todo.sourceRound >= 30) {
+            cards.push(card('长期未推进待办', join(round(todo.sourceRound), todo.ownerId && nameOf(chars, todo.ownerId)),
+                todo.text, field('期限', todo.due), field('最近依据', todo.source)));
+        }
+    }
     return cards;
 }
 
 export function archiveInsights(memory, kind, { person = '', scene } = {}) {
     const archive = memory.archivePool, chars = memory.stateLedger?.characters || {};
-    const index = kind !== 'chronicle' && buildRelationshipIndex(archive, chars, { includeGrowth: kind === 'graph' });
+    const cursor = getStateLedgerCursor(memory), generationEnd = cursor.endMessageId >= 0 ? cursor.endMessageId : Infinity;
+    const index = kind !== 'chronicle' && buildRelationshipIndex(archive, chars, {
+        generationEnd, includeGrowth: kind === 'graph',
+    });
     if (kind === 'graph') return graph(index, person);
-    const atlas = buildPlaceAtlas(archive);
-    const world = worldStoryRecords(archive).filter(r => r.note.decision === 'accepted');
-    if (kind === 'check') return { cards: checks(memory, index, atlas, world) };
-    const groups = narrativeGroups(archive);
+    const atlas = buildPlaceAtlas(archive, generationEnd);
+    const world = worldStoryRecords(archive, generationEnd).filter(r => r.note.decision === 'accepted');
+    const groups = narrativeGroups(archive, generationEnd, chars);
+    if (kind === 'check') return { cards: checks(memory, index, atlas, world, groups) };
     if (kind === 'timeline') return timeline(memory, person, index, atlas, groups, world);
     if (kind === 'chronicle') return { cards: chronicle(groups, world, atlas) };
     return { cards: focus(memory, scene, index, atlas, groups, world) };

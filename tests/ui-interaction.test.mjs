@@ -27,7 +27,7 @@ function harness() {
     function element(value = "") {
         const attrs = new Map(), listeners = new Map();
         return {
-            value, children: [], style: {}, disabled: false, textContent: "", dispatched: [],
+            value, children: [], style: {}, dataset: {}, disabled: false, textContent: "", dispatched: [],
             getAttribute: name => attrs.get(name),
             setAttribute: (name, value) => attrs.set(name, value),
             removeAttribute: name => attrs.delete(name),
@@ -84,7 +84,7 @@ function harness() {
         saveSettings = () => {};
         refreshApiProfileSelect = () => {};
         updateStatusBar = recordStatus;
-        globalThis.ui = { bindWidgetTabs, bindModelMenu, bindModelLookups, bindApiTest, bindEmbeddingTest, applyApiProfileToForm,
+        globalThis.ui = { bindWidgetTabs, saveCurrentWidgetScroll, restoreCurrentWidgetScroll, bindModelMenu, bindModelLookups, bindApiTest, bindEmbeddingTest, applyApiProfileToForm,
             summaryModels: () => [...fetchedModelNames], embeddingModels: () => [...fetchedEmbeddingModelNames] };
     `, scope);
     const node = (id, value) => {
@@ -307,4 +307,58 @@ test("API connectivity test permits only one in-flight paid action and restores 
     assert.match(status.at(-1), /fixture disconnected/);
     assert.equal(button.getAttribute("aria-disabled"), undefined);
     assert.equal(label.textContent, "测试独立 API 连通性");
+});
+
+test('main and nested tabs restore independent positions after layout clamps the hidden panel', async () => {
+    const { document, element, node, ui } = harness();
+    const body = node('tiandao_widget_body');
+    let position = 0;
+    Object.defineProperty(body, 'scrollTop', { get: () => position, set: value => { position = Math.min(value, 800); } });
+    const group = definitions => {
+        const list = element();
+        const tabs = definitions.map(([id, panelId], i) => {
+            const tab = node(id), panel = node(panelId);
+            let hidden = i !== 0;
+            Object.defineProperty(panel, 'hidden', { get: () => hidden, set: value => {
+                hidden = value;
+                if (value) position = 0;
+            } });
+            tab.setAttribute('role', 'tab');
+            tab.setAttribute('aria-controls', panelId);
+            tab.setAttribute('aria-selected', String(i === 0));
+            list.appendChild(tab);
+            return tab;
+        });
+        ui.bindWidgetTabs(list, ui.restoreCurrentWidgetScroll, { onBeforeActivate: ui.saveCurrentWidgetScroll });
+        return tabs;
+    };
+    const main = group([['tiandao_tab_ledger_btn', 'overview'], ['tiandao_tab_archive_btn', 'archive'], ['tiandao_tab_settings_btn', 'settings']]);
+    const archive = group([['tiandao_book_places', 'places'], ['tiandao_book_relationships', 'relationships']]);
+    const settings = group([['tiandao_settings_run_tab', 'run'], ['tiandao_settings_data_tab', 'data']]);
+    document.querySelector = selector => (selector.includes('.tiandao-bookmarks') ? archive
+        : selector.includes('.tiandao-subtabs') ? settings : main).find(tab => tab.getAttribute('aria-selected') === 'true');
+    ui.restoreCurrentWidgetScroll();
+    body.scrollTop = 240;
+    await main[1].fire('click');
+    assert.equal(body.scrollTop, 0);
+    body.scrollTop = 520;
+    await archive[0].fire('keydown', { key: 'ArrowRight' });
+    assert.equal(body.scrollTop, 0);
+    body.scrollTop = 310;
+    await main[2].fire('click');
+    assert.equal(body.scrollTop, 0);
+    body.scrollTop = 110;
+    await settings[1].fire('click');
+    assert.equal(body.scrollTop, 0);
+    body.scrollTop = 430;
+    await main[0].fire('click');
+    assert.equal(body.scrollTop, 240);
+    await main[1].fire('click');
+    assert.equal(body.scrollTop, 310);
+    await archive[1].fire('keydown', { key: 'Home' });
+    assert.equal(body.scrollTop, 520);
+    await main[2].fire('click');
+    assert.equal(body.scrollTop, 430);
+    await settings[0].fire('click');
+    assert.equal(body.scrollTop, 110);
 });

@@ -1,4 +1,5 @@
 import { indexPlaceIdentities, placeMentions, resolvePlace } from './place-identity.js';
+import { publicEvidenceText } from './evidence-view.js';
 
 // Each note belongs to its source L0. The atlas is a view of the surviving sources.
 export const PLACE_KINDS = Object.freeze({
@@ -9,9 +10,9 @@ export const PLACE_KINDS = Object.freeze({
 
 export const PLACE_EXTRACTION_RULE = [
     '地点档案开启。在同一根 JSON 的 placeNotes 数组提取本段公开、对重访有用的地点事实，无则返回 []。只引用剧情正文，省略私密视角、推断和传闻。',
-    '每项为 {"name":"地点原名","region":"所属区域","parent":"直接上级地点","aliases":[],"kind":"event","people":[],"thread":"","stateKey":"","state":"","evidence":"本段逐字原文短句","visibility":"public"}。地点、别名、区域和人名沿用正文用词。只在明确为同一地点时填别名。同名异地用 region、parent 区分，例如南城 / 春风客栈 / 西厢；上级关系须正文明确，未知留空。',
+    '每项为 {"name":"地点原名","region":"所属区域","parent":"直接上级地点","aliases":[],"kind":"event","people":[],"thread":"","stateKey":"","state":"","evidence":"本段逐字原文短句","visibility":"public"}。name 只填当前最具体地点原名，上级建筑或场所填 parent，所属大区填 region；禁止把“上级·子地点”或“上级 / 子地点”拼进 name，已出现过的同地点必须沿用既有层级和命名。只在明确为同一地点时填别名，同名异地用 region、parent 区分，上级关系须正文明确，未知留空。',
     'kind 可选 event（当地关键事件）、promise（在此立约）、resolved（明确完成或取消）、seen（亲自在此）、left（明确离开此地）、home（确认常住地）、destination（仅计划前往）、state（持续状态）、change（已发生的变迁）。people 填直接涉及的人物，每人的目击、住处和行程分开提取。按事情发生的先后排序。',
-    '仅 state/change 填 stateKey（同地同事项复用稳定名称，如通航、掌柜）、state（从 evidence 逐字摘取变化后的状态，如恢复通航）。每项只记一种状态，不能把计划、猜测、短暂动作或已失效的旧状当作现状。',
+    'state/change 只记录重访时仍有效、且改变了该场所自身可用性、陈设布局或归属的持久状态（如门锁封闭/开启、停航/复航、建筑损毁、器物首次翻倒损坏等），仅填 stateKey（同地同事项复用稳定名称，如房门、通航、香炉）与 state（从 evidence 逐字摘取 2~16 字的结果短语，如“封闭”“翻倒”）。不得把人物摔倒、碰撞、沾灰、情绪或对已损坏物件的再次触碰记作 state/change，也不要把整句人物动作描写抄进 state。',
     'promise/resolved 的 thread 填含当事人与事项的稳定约定名，同一约定复用原名。结果在异地发生时用实际发生地。每项证据限 180 字，每段最多 24 项。',
 ].join('\n');
 
@@ -25,13 +26,20 @@ const personKinds = ['seen', 'left', 'home', 'destination'];
 const revisitTypes = new Map([
     ['渡口', /(?:渡口|渡)$/], ['码头', /码头$/], ['客栈', /客栈$/], ['驿站', /驿站$/],
     ['车站', /车站$/], ['酒馆', /酒馆$/], ['神殿', /神殿$/], ['图书馆', /图书馆$/],
+    ['茶馆', /(?:茶馆|茶楼|茶肆)$/], ['酒楼', /(?:酒楼|饭庄|餐厅)$/], ['书房', /书房$/],
+    ['教堂', /(?:教堂|修道院|圣殿)$/], ['府邸', /(?:府邸|宅邸|府|庄园)$/], ['衙门', /(?:衙门|官府|公堂)$/],
+    ['港口', /(?:港口|港)$/], ['仓库', /仓库$/], ['集市', /(?:集市|市集|坊市)$/],
+    ['营地', /营地$/], ['医院', /(?:医院|诊所|医馆|药房)$/], ['实验室', /(?:实验室|工坊|炼金室)$/],
+    ['公寓', /(?:公寓|宿舍|宅|家)$/], ['广场', /广场$/], ['城门', /城门$/],
 ]);
+const revisitTypePattern = new RegExp('(?:回到|重回|返回|回|重返|再去)(?:上次的|之前的|原来的|那座|那个|那家|那间)?\\s*(' + [...revisitTypes.keys()].map(term => term.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|') + ')');
 
 // Fail closed per note without retrying an otherwise successful, paid L0 response.
 export function normalizePlaceNotes(value, { sourceText, strict = false } = {}) {
     const invalid = () => { if (strict) throw new Error('地点档案格式无效'); };
     if (!Array.isArray(value) || value.length > 24) { invalid(); return []; }
     const notes = [], seen = new Set();
+    const evidenceSource = sourceText === undefined ? undefined : publicEvidenceText(sourceText);
     for (const raw of value) {
         if (!raw || raw.visibility !== 'public' || typeof raw.kind !== 'string' || !Object.hasOwn(PLACE_KINDS, raw.kind)
             || !textField(raw.name, 60) || !raw.name.trim() || !textField(raw.evidence, 180) || !raw.evidence.trim()
@@ -49,8 +57,8 @@ export function normalizePlaceNotes(value, { sourceText, strict = false } = {}) 
         const isPromise = raw.kind === 'promise' || raw.kind === 'resolved';
         const thread = isPromise ? (raw.thread || '').trim() : '';
         if ((isPromise && !thread) || (personKinds.includes(raw.kind) && !people.length)) { invalid(); continue; }
-        if (sourceText !== undefined && (!sourceText.includes(evidence) || !sourceText.includes(name)
-            || [...people, ...aliases, region, parent].some(term => term && !sourceText.includes(term)))) { invalid(); continue; }
+        if (evidenceSource !== undefined && (!evidenceSource.includes(evidence) || !evidenceSource.includes(name)
+            || [...people, ...aliases, region, parent].some(term => term && !evidenceSource.includes(term)))) { invalid(); continue; }
         const note = { name, region, aliases, kind: raw.kind, people, thread, evidence, visibility: 'public' };
         if (parent) note.parent = parent;
         if (isState) Object.assign(note, { stateKey, state });
@@ -111,19 +119,21 @@ export function placeArchiveHints(archive, dialogue, startMessageId) {
     return hints.size ? '\n【先前公开地点与约定名，仅供辨认，证据须取自本段正文】\n' + [...hints].join('\n') : '';
 }
 
-export function matchScenePlace(context, location, region = '') {
+export function matchScenePlace(context, location, region = '', { includeAncestors = false } = {}) {
     if (!context?.atlas) return null;
     const target = resolvePlace(context.atlas, location, region);
     if (target === null) return null;
-    return !!target && context.confirmed.has(target.id);
+    return !!target && (context.confirmed.has(target.id)
+        || includeAncestors && target.ancestors.some(scope => context.confirmed.has(scope.id)));
 }
 
 export function formatPlaceHit({ note, place, isCurrent }, { omitEvidence = false } = {}) {
     const path = place?.path || [note.region, note.parent, note.name].filter(Boolean);
     const people = note.people?.length ? `（${note.people.join('、')}）` : '';
     const state = note.stateKey ? ` · ${isCurrent ? '最新记录' : '历史状态，已被更新'} · ${note.stateKey}：${note.state}` : '';
+    const duplicateState = Boolean(note.state && note.evidence.trim() === note.state.trim());
     return `• ${path.join(' / ')} · ${PLACE_KINDS[note.kind]}${people}${state}`
-        + (omitEvidence ? '' : (state ? '；依据：' : '：') + note.evidence);
+        + (omitEvidence || duplicateState ? '' : (state ? '；依据：' : '：') + note.evidence);
 }
 
 export function buildPlaceAtlas(archive = [], generationEnd = Infinity) {
@@ -153,7 +163,7 @@ export function buildPlaceAtlas(archive = [], generationEnd = Infinity) {
 
 function matchPlaces(atlas, query, context) {
     const text = keyOf(query), mentions = placeMentions(atlas, text);
-    const revisit = text.match(/(?:回到|重回|返回|回|重返|再去)(?:上次的|之前的|原来的|那座|那个|那家|那间)?\s*(渡口|码头|客栈|驿站|车站|酒馆|神殿|图书馆)/);
+    const revisit = text.match(revisitTypePattern);
     if (revisit && !mentions.some(hit => hit.word === revisit[1])) {
         const type = revisit[1];
         mentions.push({ word: type, choices: new Set(atlas.places.filter(place =>
@@ -171,7 +181,7 @@ function matchPlaces(atlas, query, context) {
         used.add(place.id);
         matches.push({ place, reason: revisit?.[1] === word
             ? `重访「${word}」匹配到「${place.name}」` : `提到地点「${word}」` });
-        if (matches.length === 2) break;
+        if (matches.length >= 4) break;
     }
     return matches;
 }

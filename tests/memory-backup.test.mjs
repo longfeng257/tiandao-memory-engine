@@ -499,6 +499,22 @@ test("oversized memory can continue without claiming an automatic recovery point
     assert.doesNotMatch(h.statuses.at(-1).text, /恢复点已保存/);
 });
 
+test("invalid oversized legacy memory survives a failed clear without normalization loss", async () => {
+    const h = makeHarness();
+    const metadata = h.context().chatMetadata;
+    metadata.tiandao_memory.farHistory = {
+        text: "a".repeat(4_000_001), earliestRound: 0, latestRound: 0, updatedAt: 7,
+        segments: [{ text: "malformed segment retained", earliestRound: 3, latestRound: 2 }],
+    };
+    const original = metadata.tiandao_memory;
+    const before = JSON.stringify(original);
+    h.setPersist(() => false);
+    await h.api.clearCurrentChatMemory();
+    assert.equal(metadata.tiandao_memory, original);
+    assert.equal(JSON.stringify(metadata.tiandao_memory), before);
+    assert.match(h.statuses.at(-1).text, /清空记忆失败/);
+});
+
 for (const edit of ["todo", "inventory", "pin", "L0", "rebuilt L0"]) {
     test(`${edit} edits restore the prior memory and recovery list on save failure`, async () => {
         const h = makeHarness();

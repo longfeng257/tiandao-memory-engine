@@ -10,7 +10,7 @@ const archive = notes => notes.map((item, i) => ({ level: 0, startMessageId: i *
     roundRange: String(i + 1), worldNotes: [item] }));
 const records = notes => worldStoryRecords(archive(notes));
 const scene = { query: '重返白鹭渡', people: [], places: ['白鹭渡'] };
-const select = (notes, options = {}) => worldProgressForPrompt(records(notes), { scene, ...options }).map(r => r.note.id);
+const select = (notes, options = {}) => worldProgressForPrompt(records(notes), { scene, storyTime: '第4天', ...options }).map(r => r.note.id);
 
 test('a revisit retains the adopted reopening across many remote changes and never fills empty slots with them', () => {
     const notes = [note('closed', { time: '第一天', stage: 'active', observable: '渡口封航' }), note('open'),
@@ -39,7 +39,7 @@ test('newer hidden, undelivered and moved updates mask the prior public state wi
         { knownBy: ['阿绫'], channel: '私信' }, { observable: '' }]) {
         const notes = [note('old'), note('latest', update), note('pending', { decision: 'pending' }), note('no', { decision: 'rejected' })];
         assert.deepEqual(select(notes, { storyTime: '第4天' }), []);
-        assert.deepEqual(worldProgressForPrompt(worldStoryRecords(archive(notes), 1), { scene }).map(r => r.note.id), ['old']);
+        assert.deepEqual(worldProgressForPrompt(worldStoryRecords(archive(notes), 1), { scene, storyTime: '第4天' }).map(r => r.note.id), ['old']);
     }
 });
 
@@ -49,7 +49,7 @@ test('later approvals, flashbacks and speculative restarts do not undo resolutio
     const entries = archive(notes);
     entries[3].worldDecisions = [{ id: 'old', decision: 'accepted', atMessageId: 8 }];
     assert.deepEqual(currentWorldThreads(worldStoryRecords(entries)).map(r => r.note.id), ['open']);
-    assert.deepEqual(select([...notes, note('new', { stage: 'active', time: '第5天' })]), ['new']);
+    assert.deepEqual(select([...notes, note('new', { stage: 'active', time: '第5天' })], { storyTime: '第5天' }), ['new']);
 });
 
 test('delivery needs a concrete channel and recipient or destination, independent of mentions and actor proximity', () => {
@@ -74,7 +74,7 @@ test('story clocks bound events and arrival separately and leave unanchored deli
     }
     assert.deepEqual(select([news], { storyTime: '第十二日09:00' }), ['news']);
     assert.deepEqual(select([note('future', { time: '第十天' })], { storyTime: '第九天' }), []);
-    assert.deepEqual(select([note('local', { time: '数日后' })], { storyTime: '清晨' }), ['local']);
+    assert.deepEqual(select([note('local', { time: '数日后' })], { storyTime: '清晨' }), []);
     const dated = note('date', { occurredAt: '2026-05-01', knownAt: '2026年5月2日 09:15' });
     assert.deepEqual(select([dated], { storyTime: '2026-05-02T09:14' }), []);
     assert.deepEqual(select([dated], { storyTime: '2026/5/2 10:00' }), ['date']);
@@ -83,7 +83,7 @@ test('story clocks bound events and arrival separately and leave unanchored deli
 
 test('optional scope and clocks survive strict reload and hints, malformed restrictions never become public', () => {
     const evidence = '阿绫在白鹭渡收到驿报。';
-    const raw = note('x', { evidence, stage: 'active', occurredAt: '第三天', knownAt: '第4天', channel: '驿报',
+    const raw = note('x', { evidence, observable: evidence, stage: 'active', occurredAt: '第三天', knownAt: '第4天', channel: '驿报',
         knownBy: ['阿绫', '阿绫'], knownIn: ['白鹭渡'] });
     const options = { fromModel: true, sourceText: evidence, storyTime: '第3天', characters: { 沈舟: {}, 绫: { canonicalName: '阿绫' } } };
     const [saved] = normalizeWorldNotes([raw], options);
@@ -101,7 +101,7 @@ test('optional scope and clocks survive strict reload and hints, malformed restr
 
 test('faction actors require the enabled registry and a quote naming them, independent from character ledger resolution', () => {
     const evidence = '白鹭商会挂出了复航旗。';
-    const raw = note('f', { actorType: 'faction', actor: '白鹭商会', evidence, kind: 'proposed' });
+    const raw = note('f', { actorType: 'faction', actor: '白鹭商会', evidence, observable: evidence, kind: 'proposed' });
     const options = { fromModel: true, mode: 'review', factions: ['白鹭商会'], sourceText: evidence + '三天过去了。' };
     const [saved] = normalizeWorldNotes([raw], options);
     assert.equal(saved.decision, 'pending');

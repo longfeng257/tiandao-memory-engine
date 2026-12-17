@@ -43,13 +43,15 @@ test('跨阶段追溯旧标签，已解不重复，私密覆盖及回退遵守�
 test('同名线索不能混淆，已结束篇章可保留影响，经历区分听闻与客观事实', () => {
     const archive = [entry(1, clue(), clue({ topic: '来源', places: ['北城'], tags: [] }),
         clue({ kind: 'chapter', name: '流亡', topic: '离城', status: 'resolved', impact: '旧宅查封' }),
-        clue({ kind: 'experience', name: '沈舟', perspective: 'hearsay', evidence: '沈舟听说旧宅查封。' }))];
-    const recall = scene => recallNarrative(archive, { scene }).map(x => x.text).join('\n');
+        clue({ kind: 'experience', name: '沈舟', perspective: 'hearsay', evidence: '沈舟听说旧宅查封。', visibility: 'private' }))];
+    const recall = (scene, roleplayNames = []) => recallNarrative(archive, { scene, roleplayNames,
+        characters: { 沈舟: { canonicalName: '沈舟' } } }).map(x => x.text).join('\n');
     assert.equal(recall({ query: '铜钱' }), '');
     assert.match(recall({ query: '北城的铜钱' }), /来源/);
     assert.doesNotMatch(recall({ places: ['白鹭渡'], loaded: ['沈舟'] }), /听闻/);
     assert.match(recall({ places: ['白鹭渡'] }), /遗留影响：旧宅查封/);
-    assert.match(recall({ people: ['沈舟'], loaded: ['沈舟'] }), /仅限沈舟的听闻/);
+    assert.doesNotMatch(recall({ people: ['沈舟'], loaded: ['沈舟'] }), /听闻/);
+    assert.match(recall({ people: ['沈舟'] }, ['沈舟']), /仅限沈舟的听闻/);
 });
 
 test('同一总结请求提取脉络与独立势力，存储、备份、召回和删楼形成闭环', async t => {
@@ -58,7 +60,7 @@ test('同一总结请求提取脉络与独立势力，存储、备份、召回�
     const faction = clue({ kind: 'faction', name: '漕帮', topic: '驻地', tags: [], state: '会馆迁至白鹭渡', evidence });
     const payload = { l0_summary: evidence, keywords: [], narrativeNotes: [clue(), faction, clue({ evidence: '不在原文' })],
         worldNotes: [{ actorType: 'faction', actor: '漕帮', thread: '设馆', activity: '会馆开门', location: '白鹭渡', time: '第一天',
-            stage: 'resolved', kind: 'observed', impact: 'routine', visibility: 'observable', observable: '会馆已开门', evidence }],
+            stage: 'resolved', kind: 'observed', impact: 'routine', visibility: 'observable', observable: evidence, evidence }],
         stateLedger: { time: '第一天', characters: {} }, stateUpdate: { version: 1, baseRound: 0, changes: {} } };
     t.mock.method(globalThis, 'fetch', async (_, options) => {
         requests.push(JSON.parse(options.body));
@@ -88,10 +90,11 @@ test('同一总结请求提取脉络与独立势力，存储、备份、召回�
 
 test('300 轮后重访白鹭渡，24 条异地支线不会挤走已采纳的复航告示', () => {
     const memory = createEmptyMemoryData();
+    memory.stateLedger.time = '第300天';
     memory.archivePool = Array.from({ length: 300 }, (_, i) => entry(i+1));
     memory.archivePool[0].placeNotes = [{ name: '白鹭渡', region: '', aliases: ['旧渡口'], people: [], kind: 'event', evidence: '白鹭渡停航待修。', visibility: 'public' }];
     for (let i = 1; i <= 25; i++) memory.archivePool[i].worldNotes = [{ id: 'ship' + i, actor: '船工' + i, thread: '修船', activity: '完工',
-        location: i === 1 ? '白鹭渡' : '外港' + i, time: '第二天', stage: 'resolved', kind: 'proposed', impact: 'routine', visibility: 'observable',
+        location: i === 1 ? '白鹭渡' : '外港' + i, time: '第2天', stage: 'resolved', kind: 'proposed', impact: 'routine', visibility: 'observable',
         observable: i === 1 ? '复航告示' : '异地消息', evidence: '又过了一天。', decision: 'accepted' }];
     for (const mes of ['回白鹭渡看看。', '回旧渡口看看。']) {
         const plan = assemble(memory, [...story(300), { is_user: true, mes }], { placeMemory: true, worldMode: 'routine' });
@@ -100,6 +103,29 @@ test('300 轮后重访白鹭渡，24 条异地支线不会挤走已采纳的复�
         assert.doesNotMatch(byKind(plan, 'world'), /异地消息/);
     }
 });
+
+test('renamed experience owners keep a stable key and require explicit host authorization', () => {
+    const characters = { 'char-7': { canonicalName: '沈舟', aliases: ['林舟'] }, 阿绫: { canonicalName: '阿绫', aliases: [] } };
+    const earlier = { ...clue({ kind: 'experience', name: '林舟', topic: '旧约', state: '林舟记得旧约内容', perspective: 'experienced',
+        evidence: '林舟答应替阿绫保管旧信。', visibility: 'private' }) };
+    const later = { ...clue({ kind: 'experience', name: '沈舟', topic: '旧约', state: '沈舟仍记得旧信', perspective: 'experienced',
+        evidence: '沈舟仍记得替阿绫保管旧信。', visibility: 'private' }) };
+    const archive = [entry(1, earlier), entry(2, later)];
+    const [normalized] = normalizeNarrativeNotes([earlier], { characters, fromModel: true });
+    assert.equal(normalized.ownerEntityId, 'char-7');
+    const groups = narrativeGroups(archive, Infinity, characters);
+    assert.equal(groups.length, 1);
+    assert.equal(groups[0].ownerEntityId, 'char-7');
+    const recall = roleplayNames => recallNarrative(archive, { groups, characters, roleplayNames,
+        scene: { people: ['沈舟'], loaded: ['char-7'], query: '沈舟旧约' } }).map(item => item.text).join('\n');
+    assert.doesNotMatch(recall([]), /仍记得旧信/);
+    assert.match(recall(['沈舟']), /仅限沈舟的亲历/);
+    assert.match(recall(['林舟']), /仍记得旧信/);
+    const ambiguous = { ...characters, 另一个人: { canonicalName: '另一个人', aliases: ['林舟'] } };
+    assert.doesNotMatch(recallNarrative(archive, { characters: ambiguous, roleplayNames: ['林舟'],
+        scene: { people: ['林舟'], loaded: ['char-7'], query: '林舟旧约' } }).map(item => item.text).join('\n'), /旧信/);
+});
+
 
 test('代词重逢可取回公开借债，角色只显示可见习惯，200 人账本不会被裁掉', () => {
     const m = createEmptyMemoryData();

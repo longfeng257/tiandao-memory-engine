@@ -131,6 +131,7 @@ export function buildWidgetMarkup() {
                 <div id="tiandao_tab_archive_content" class="tiandao-tab-page" role="tabpanel" aria-labelledby="tiandao_tab_archive_btn" hidden>
                     <div class="tiandao-cleanup">
                         <button type="button" id="tiandao_cleanup_open" class="tiandao-btn tiandao-btn-sm" aria-controls="tiandao_cleanup_panel">重新梳理 · 保留剧情</button>
+                        <p id="tiandao_cleanup_applied" class="tiandao-cleanup-applied" role="status" hidden></p>
                         <section id="tiandao_cleanup_panel" aria-labelledby="tiandao_cleanup_open" hidden>
                             <div class="tiandao-cleanup-range" role="group" aria-label="梳理轮次">
                                 <div class="tiandao-cleanup-fields">
@@ -145,7 +146,7 @@ export function buildWidgetMarkup() {
                                     <button type="button" id="tiandao_cleanup_all" class="tiandao-btn tiandao-btn-sm">全部</button>
                                 </div>
                             </div>
-                            <p class="tiandao-cleanup-hint">默认最近 10 条归档，可改起止轮次。选段后自动在本地扫描，不调用 API。长期事实请到「档案 → 事实」处理。</p>
+                            <p class="tiandao-cleanup-hint">默认最近 10 条归档，可改起止轮次。① 选段后自动做本地扫描，不调用 API（只查明显重复）；② 点击「按原文核对」对照原文生成补缺与纠错预览；③ 勾选建议后点「应用所选」才会真正写入存档。长期事实请到「档案 → 事实」处理。</p>
                             <div class="tiandao-cleanup-scopes" role="group" aria-label="检查范围">
                                 <label><input type="checkbox" data-cleanup-scope="items" checked />物品</label>
                                 <label><input type="checkbox" data-cleanup-scope="relations" checked />关系</label>
@@ -157,7 +158,7 @@ export function buildWidgetMarkup() {
                             </div>
                             <p id="tiandao_cleanup_summary" role="status" aria-label="已检查范围、截至轮次及批次数"></p>
                             <div class="tiandao-cleanup-review">
-                                <p id="tiandao_cleanup_disclosure" class="tiandao-cleanup-hint">仅在手动启动核对后，才会将所选记录及对应的已归档原文发送至总结 API。</p>
+                                <p id="tiandao_cleanup_disclosure" class="tiandao-cleanup-hint">仅在手动启动核对后，才会将所选记录及对应的已归档原文发送至总结 API。核对生成的建议默认不自动勾选，请核实后勾选再应用。</p>
                                 <button type="button" id="tiandao_cleanup_review" class="tiandao-btn tiandao-btn-sm" aria-describedby="tiandao_cleanup_disclosure">按原文核对</button>
                             </div>
                             <div id="tiandao_cleanup_results"></div>
@@ -400,6 +401,11 @@ export function buildWidgetMarkup() {
                                 <input id="tiandao_narrative_memory" type="checkbox" class="tiandao-checkbox" />
                             </label>
                             <p class="tiandao-field-caption">随新归档记录线索、篇章、势力和个人经历。见「档案 → 脉络」。</p>
+                            <label class="tiandao-toggle-row">
+                                <span class="tiandao-toggle-label">总结参考用户/角色设定与世界书</span>
+                                <input id="tiandao_include_host_context" type="checkbox" class="tiandao-checkbox" />
+                            </label>
+                            <p class="tiandao-field-caption">归档与状态整理时附带用户设定、角色卡及已激活相关世界书，仅用于人物身份、称呼与性别消歧（会发送给总结 API）。</p>
                         </div>
                         <div class="tiandao-card-panel">
                             <label class="tiandao-toggle-row">

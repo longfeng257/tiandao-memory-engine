@@ -1,10 +1,17 @@
+import { normalizeFarHistory, trimFarHistoryFromRound, invalidateFarHistoryRange, mapFarHistoryAfterDeletion, chooseFarHistorySegmentBaseline, buildFarHistoryCommit } from './far-history.js';
+import { buildEvidenceView, containsPublicEvidence } from './evidence-view.js';
+import { buildSourceProvenance } from './source-provenance.js';
+import { selectLexicalArchiveCandidates } from './archive-retrieval-index.js';
+import { cachedNarrativeGroups, cachedRecallNarrative, cachedBuildPlaceAtlas, cachedBuildRelationshipIndex } from './archive-index-cache.js';
+import { recallPlaces } from './place-memory.js';
+import { extractionContext, extractionFacts, EXTRACTION_SCOPE_RULE } from './extraction-context.js';
 import { normalizeLongTermFacts, normalizeFactVectors, getActiveFacts, applyFactChanges, validateFactChanges, revokeFactSource, reconcileFactSourcesAfterDeletion, buildFactExtractionInstruction, buildFactSource, stageFactCandidates } from "./long-term-memory.js";
 export { getActiveFacts, applyFactChanges, validateFactChanges, factSignature, buildFactSource, editFact, deleteFact, mergeFactSources, revokeFactSource, stageFactCandidates } from "./long-term-memory.js";
 import { cleanMessageText, createPromptTextReader, isStoryMessage } from "./host-prompt.js";
 import { NARRATIVE_EXTRACTION_RULE, narrativeHints, normalizeNarrativeNotes, narrativeGroups } from './narrative-memory.js';
 import { PLACE_EXTRACTION_RULE, normalizePlaceNotes, placeArchiveHints } from './place-memory.js';
 import { RELATION_EXTRACTION_RULE, normalizeRelationNotes, relationshipHints } from './relationship-memory.js';
-import { resolveWorldMode, worldExtractionRule, normalizeWorldNotes, normalizeWorldDecisions, worldStoryHints, worldStoryBaseline } from './world-story.js';
+import { resolveWorldMode, worldExtractionRule, normalizeWorldNotes, normalizeWorldDecisions, worldStoryHints, worldStoryBaseline, worldStoryRecords } from './world-story.js';
 export { cleanMessageText } from "./host-prompt.js";
 import { buildStateUpdateInstruction, parseStateUpdateJson, stripStateUpdateBlocks, CURRENT_CHARACTER_STATE_RULES, TODO_RULES, GROWTH_TRANSITION_RULE } from "./state-protocol.js";
 import { safeParseJSON, SUMMARY_FACTS_ONLY_RULE, sanitizeSummaryFlourish } from "./summary-sanitizer.js";
@@ -42,6 +49,8 @@ import {
     characterAliases,
     currentFactQueryIntent,
     characterMentionedInQuery,
+    sampledRawIndexes,
+    rawSummarySourceIsCurrent,
     retrieveRawExcerpts,
 } from "./raw-vectors.js";
 export {
@@ -58,6 +67,7 @@ import { CHARACTER_MEMORY_RULES, CHARACTER_CONTINUITY_RULES, normalizeCharacterM
 export { formatCharacterGrowth, formatGrowthTimeline, characterDisplayName } from "./character-memory.js";
 import { normalizeTodoList, pruneExpiredCompletedTodos, mergeTodoList, applyTodoChanges, isTodoActive, isTodoKnown, isTodoInvolved, validateTodo } from './todo-memory.js';
 export { normalizeTodoList, pruneExpiredCompletedTodos, mergeTodoList, isTodoActive, isTodoKnown, isTodoInvolved };
+export { collectHostBackgroundContext, recordActivatedWorldInfo, clearActivatedWorldInfo } from './host-context.js';
 
 /**
  * 溯微记忆引擎 (Tiandao Memory Engine) - 核心引擎模块
@@ -79,6 +89,7 @@ export const DEFAULT_SETTINGS = {
     autoHideOldMessages: true,       // 默认开启：只向主模型发送最近 N 轮完整一问一答原文，更早已归档轮次只在生成副本中由记忆替换
     keepRecentRoundsCount: 5,        // 默认向主模型发送最近 5 轮完整原文
     includeNativeHidden: false,      // 旧档迁移时可包含 SillyTavern 原生隐藏的 AI 楼层
+    includeHostContext: true,        // 向独立总结与状态提取提供精简的用户设定、角色卡及已激活世界书参考（仅用于消歧）
 
     // 独立总结 API 设置 (留空，由用户根据自身渠道填写，支持一键拉取模型)
     apiUrl: "",
@@ -126,7 +137,6 @@ export const DEFAULT_SETTINGS = {
 
 const MAX_MEMORY_LEVEL = 3;
 export const MAX_SUMMARY_SAVE_CHARS = 4000;
-const MAX_FAR_HISTORY_SAVE_CHARS = 8000;
 const STORY_TIME_RULE = `每条摘要以有依据的具体剧情时间锚点（日期、时刻或季节）开头；覆盖多轮或多阶段时，有起止时间依据就在开头给出起止锚点。时间锚点只取剧情原文、源摘要或本次归档区间对应账本中的明示信息，不得把当前账本时间套用到早期剧情。不得以“当夜/次日/数日后/那天/那一周里”等无锚点宽泛相对词开头；锚点后的内部叙述可用相对推进。完全没有时间依据时可省略锚点；原文或源摘要明示的天数可保留，但不得自行编造“第一日/第二日”等剧情天数。归档轮次仅用于排序和确定覆盖范围，楼层号和现实发送时间都不是剧情时间，不得编造无依据的日期。`;
 const ACTIVE_LEVEL_MIN_KEEP = { 0: 6, 1: 4, 2: 3 };
 const TOP_LEVEL_ANCHOR_COUNT = 4;
@@ -333,12 +343,7 @@ export function createEmptyMemoryData() {
             latestRound: 0,
             count: 0,
         },
-        farHistory: {
-            text: "",
-            earliestRound: 0,
-            latestRound: 0,
-            updatedAt: 0,
-        },
+        farHistory: normalizeFarHistory(null),
         pendingFarHistory: [],
         lastSummaryError: null,
         lastMergeError: null,
@@ -615,6 +620,7 @@ export function applyStateChanges(previous, payload, roundNumber = 0, sourceText
     const knownChars = { ...chars };
     const identityChars = characterIdentityIndex(chars, patch.characters);
     const existingKeys = new Set(Object.keys(chars));
+    const itemOperations = new Map();
     for (const [name, change] of Object.entries(patch.characters || {})) {
         if (!isSafeObjectKey(name) || !name.trim() || !isPlainObject(change)
             || Object.keys(change).some(key => ![...scalars, ...itemFields, 'aliases', 'importance', 'importanceReason', 'named', 'growth', 'growthRemove'].includes(key))) throw Error('人物变更字段无效');
@@ -633,6 +639,10 @@ export function applyStateChanges(previous, payload, roundNumber = 0, sourceText
         const inventoryAdds = list(change.inventoryAdd, 'inventoryAdd');
         const placedAdds = list(change.placedItemsAdd, 'placedItemsAdd');
         const placedRemoveTargets = list(change.placedItemsRemove, 'placedItemsRemove');
+        const operations = { added: new Set(), removed: new Set() };
+        for (const item of [...inventoryAdds, ...placedAdds]) operations.added.add(ledgerItemIdentity(item));
+        for (const item of [...removeTargets, ...placedRemoveTargets]) operations.removed.add(ledgerItemIdentity(item));
+        itemOperations.set(key, operations);
         const inventoryAddIdentities = new Set(inventoryAdds.map(ledgerItemIdentity));
         if (placedAdds.some(item => inventoryAddIdentities.has(ledgerItemIdentity(item)))) {
             throw Error('同一物品不能同时新增为随身和放置状态');
@@ -653,6 +663,35 @@ export function applyStateChanges(previous, payload, roundNumber = 0, sourceText
         if (shouldTrackCharacter(key, merged, { existing: existingKeys.has(key) })) chars[key] = merged;
         else delete chars[key];
     }
+    const ownershipIndex = characters => {
+        const index = new Map();
+        for (const [owner, info] of Object.entries(characters || {})) for (const [kind, items] of [
+            ['inventory', info.inventory], ['placed', info.placedItems],
+        ]) for (const item of items || []) {
+            const identity = ledgerItemIdentity(item);
+            if (!identity) continue;
+            if (!index.has(identity)) index.set(identity, []);
+            index.get(identity).push({ owner, kind });
+        }
+        return index;
+    };
+    const previousOwnerships = ownershipIndex(previous.characters), nextOwnerships = ownershipIndex(chars);
+    const touchedItems = new Set([...itemOperations.values()].flatMap(operation => [...operation.added, ...operation.removed]));
+    for (const identity of touchedItems) {
+        if (!identity) continue;
+        const before = previousOwnerships.get(identity) || [];
+        const after = nextOwnerships.get(identity) || [];
+        const beforeSlots = new Set(before.map(item => `${item.owner}\u0000${item.kind}`));
+        const newSlots = after.filter(item => !beforeSlots.has(`${item.owner}\u0000${item.kind}`));
+        if (after.length > 1 && newSlots.length) throw Error('同一物品不能同时归属多个人物；转交须在同次状态更新中成对移交');
+        if (after.length !== 1 || before.some(item => item.owner === after[0].owner) || before.length === 0) continue;
+        if (before.length !== 1) throw Error('物品原持有人不唯一，无法安全转交');
+        const source = before[0].owner, destination = after[0].owner;
+        const sourceOps = itemOperations.get(source), destinationOps = itemOperations.get(destination);
+        if (!sourceOps?.removed.has(identity) || !destinationOps?.added.has(identity)) {
+            throw Error('跨人物转交物品须在同次状态更新中明确移除原持有人并添加给新持有人');
+        }
+    }
     const todos = applyTodoChanges(resolveTodoPeople(previous.todosAndPromises, identityChars),
         { ...patch, todosAdd: resolveTodoPeople(patch.todosAdd, identityChars) }, roundNumber);
     return normalizeStateLedger({ ...previous, ...(patch.time !== undefined ? { time: patch.time } : {}),
@@ -668,14 +707,15 @@ function promptLedgerField(key, value) {
 
 export async function extractStateChanges(settings, ledger, turn, options = {}) {
     const baseRound = options.baseRound ?? 0;
+    const context = extractionContext(settings, ledger, stripStateUpdateBlocks(turn.dialogueText), turn.userName);
     const attempts = Math.min(5, Math.max(0, numOr(settings.summaryRetryCount, 2))) + 1;
     let lastError;
     for (let i = 0; i < attempts; i++) {
         throwIfAborted(options.signal);
         try {
             const output = await callIndependentLLM(settings, [
-                { role: 'system', content: buildStateUpdateInstruction(baseRound) },
-                { role: 'user', content: '【状态快照】\n' + JSON.stringify(ledger, promptLedgerField) + '\n【本次剧情原文】\n' + stripStateUpdateBlocks(turn.dialogueText) },
+                { role: 'system', content: buildStateUpdateInstruction(baseRound) + (settings.scopedLedger ? EXTRACTION_SCOPE_RULE : '') },
+                { role: 'user', content: (turn.hostContext ? `${turn.hostContext}\n（以上设定与世界书仅用于人物身份、人称性别与专有名词消歧；凡与当前【状态快照】或【本次剧情原文】冲突的初始设定，一律以状态快照和剧情原文为准，不得用设定里的初始穿着/物品/关系覆盖当前状态。）\n\n` : '') + '【状态快照】\n' + JSON.stringify(context.ledger, promptLedgerField) + '\n【本次剧情原文】\n' + stripStateUpdateBlocks(turn.dialogueText) },
             ], { signal: options.signal });
             const payload = parseStateUpdateJson(output);
             if (payload.baseRound !== baseRound) throw Error('状态基准轮次不匹配');
@@ -860,7 +900,14 @@ function migrateLegacyOpeningRound(data) {
             item.roundRange = shiftRoundRangeDown(item.roundRange);
         }
     }
-    for (const history of [data.farHistory, data.fadedHistory]) {
+    if (data.farHistory?.segments?.length) {
+        data.farHistory = normalizeFarHistory({ ...data.farHistory, segments: data.farHistory.segments.map(segment => ({
+            ...segment,
+            earliestRound: Math.max(1, segment.earliestRound - 1),
+            latestRound: Math.max(1, segment.latestRound - 1),
+        })) });
+    }
+    for (const history of [data.fadedHistory]) {
         if (!history) continue;
         if (numOr(history.earliestRound, 0) > 0) {
             history.earliestRound = Math.max(1, history.earliestRound - 1);
@@ -897,6 +944,8 @@ const MEMORY_ENTRY_FIELDS = new Set([
     "worldNotes",
     "worldDecisions",
     "timestamp",
+    "sourceIds",
+    "sourceSignature",
     "postStateSnapshot",
     "postStateDelta",
     "stateMessageId",
@@ -944,6 +993,16 @@ function sanitizeMemoryEntry(item, expectedLevel = null) {
     if (item.timestamp !== undefined) {
         const timestamp = Number(item.timestamp);
         item.timestamp = Number.isFinite(timestamp) ? Math.max(0, timestamp) : 0;
+    }
+    if (item.sourceIds !== undefined) {
+        item.sourceIds = Array.isArray(item.sourceIds) && item.sourceIds.length <= 2000
+            && item.sourceIds.every(id => typeof id === 'string' && id.trim() && id.length <= 200)
+            ? [...new Set(item.sourceIds.map(id => id.trim()))] : [];
+        if (!item.sourceIds.length) delete item.sourceIds;
+    }
+    if (item.sourceSignature !== undefined) {
+        if (typeof item.sourceSignature === 'string' && /^l0-v1:[0-9a-f]{16}$/i.test(item.sourceSignature)) item.sourceSignature = item.sourceSignature.toLowerCase();
+        else delete item.sourceSignature;
     }
     item.text = clampText(item.text, MAX_SUMMARY_SAVE_CHARS);
     item.roundRange = clampText(item.roundRange, 100);
@@ -1035,12 +1094,11 @@ export function reconcileMergeError(memoryData) {
         }
         if (batch) break;
     }
-    const farBaselineText = sanitizeSummaryFlourish(memoryData.farHistory?.text, Infinity);
-    const baseline = error.level === 4 && farBaselineText ? {
-        text: farBaselineText,
-        earliestRound: numOr(memoryData.farHistory.earliestRound, 0),
-        latestRound: numOr(memoryData.farHistory.latestRound, 0),
-    } : null;
+    let baseline = null;
+    if (error.level === 4 && batch) {
+        try { baseline = farHistoryMergeBaseline(chooseFarHistorySegmentBaseline(memoryData.farHistory, range)); }
+        catch (_) { batch = null; }
+    }
     const expected = batch ? mergeSourceSignature(error.level, batch, baseline) : "";
     if (!expected || expected !== error.sourceSignature) {
         memoryData.lastMergeError = null;
@@ -1068,6 +1126,10 @@ function normalizeMergeError(value) {
     };
 }
 
+function farHistoryMergeBaseline(plan) {
+    return { sourceKey: plan.sourceKey, mode: plan.mode, baseline: plan.baseline, consolidation: plan.consolidation };
+}
+
 function mergeSourceSignature(level, items, baseline = null) {
     const source = JSON.stringify({
         level,
@@ -1085,6 +1147,8 @@ export function normalizeMemoryData(memoryData) {
     // Validate durable facts before mutating normalization input: facts are never silently truncated.
     const facts = normalizeLongTermFacts(memoryData.longTermFacts);
     const factVectors = normalizeFactVectors(memoryData.factVectors);
+    // Reject invalid/oversized far history before changing any input fields. Never truncate segments.
+    const farHistory = normalizeFarHistory(memoryData.farHistory);
     const data = memoryData;
     data.longTermFacts = facts;
     data.factVectors = factVectors;
@@ -1162,21 +1226,12 @@ export function normalizeMemoryData(memoryData) {
             count: Math.max(0, numOr(data.fadedHistory.count, 0)),
         };
     }
-    if (!data.farHistory || typeof data.farHistory !== "object") {
-        data.farHistory = { text: "", earliestRound: 0, latestRound: 0, updatedAt: 0 };
-    } else {
-        data.farHistory = {
-            text: clampText(data.farHistory.text, MAX_FAR_HISTORY_SAVE_CHARS),
-            earliestRound: Math.max(0, numOr(data.farHistory.earliestRound, 0)),
-            latestRound: Math.max(0, numOr(data.farHistory.latestRound, 0)),
-            updatedAt: Math.max(0, numOr(data.farHistory.updatedAt, 0)),
-        };
-    }
+    data.farHistory = farHistory;
     data.pendingFarHistory = (Array.isArray(data.pendingFarHistory) ? data.pendingFarHistory : [])
         .filter(item => item && typeof item === "object" && typeof item.text === "string")
         .map(item => ({
             roundRange: clampText(String(item.roundRange || ""), 100),
-            text: String(item.text || "").slice(0, MAX_SUMMARY_SAVE_CHARS),
+            text: item.text,
             level: numOr(item.level, MAX_MEMORY_LEVEL),
         }));
 
@@ -1335,7 +1390,7 @@ function cloneMemoryForUpdate(memoryData, skipNormalize = false) {
         levels,
         archivePool: source.archivePool.slice(),
         fadedHistory: { ...source.fadedHistory },
-        farHistory: { ...source.farHistory },
+        farHistory: normalizeFarHistory(source.farHistory),
         pendingFarHistory: source.pendingFarHistory.map(item => ({ ...item })),
         longTermFacts: deepClone(source.longTermFacts || { version: 1, revisions: [], scannedSources: [], candidates: [] }),
         factVectors: deepClone(source.factVectors || []),
@@ -1402,7 +1457,7 @@ function capTopLevelEntries(memoryData) {
         if (!duplicate) {
             memoryData.pendingFarHistory.push({
                 roundRange: String(item.roundRange || ""),
-                text: String(item.text || "").slice(0, 4000),
+                text: String(item.text || ""),
                 level: MAX_MEMORY_LEVEL,
             });
         }
@@ -1420,11 +1475,15 @@ function getLevelMergeCandidate(settings, memoryData, level, coverage) {
     if (items.length < keepRecent + chunkSize) return null;
     const batch = items.slice(0, chunkSize);
     const range = getContinuousRoundRange(batch);
+    const provenanceCurrent = batch.every(item => !item.sourceSignature
+        || buildSourceProvenance(memoryData.archivePool, item.roundRange)?.sourceSignature === item.sourceSignature);
     return {
-        eligible: Boolean(range && !(level > 0 && coverage.length > 0 && !isRoundRangeCovered(range, coverage))),
+        eligible: Boolean(range && provenanceCurrent
+            && !(level > 0 && coverage.length > 0 && !isRoundRangeCovered(range, coverage))),
         level: level + 1,
         roundRange: range ? `${range.start}-${range.end}` : null,
         items: batch,
+        staleSource: !provenanceCurrent,
     };
 }
 
@@ -1438,28 +1497,26 @@ function getFarHistoryMergeCandidate(memoryData, coverage) {
         batch.push(item);
     }
     const range = getContinuousRoundRange(batch);
-    const previous = sanitizeSummaryFlourish(memoryData.farHistory?.text, Infinity);
-    const existing = memoryData.farHistory || {};
-    const combinedRange = range && previous ? {
-        start: Math.min(numOr(existing.earliestRound, 1), range.start),
-        end: Math.max(numOr(existing.latestRound, 0), range.end),
-    } : range;
+    const existing = normalizeFarHistory(memoryData.farHistory);
+    let plan = null;
+    if (range) {
+        try {
+            plan = chooseFarHistorySegmentBaseline(existing, range);
+        } catch (error) {
+            if (!["NON_ADJACENT_BATCH", "NON_ADJACENT_CONSOLIDATION", "TEXT_LIMIT"].includes(error?.code)) throw error;
+        }
+    }
+    // Check retained stages separately: their envelope may contain invalidated gaps.
+    const ranges = [...existing.segments.map(segment => ({ start: segment.earliestRound, end: segment.latestRound })), range];
     return {
-        eligible: Boolean(range
-            && !(coverage.length > 0 && !isRoundRangeCovered(combinedRange, coverage))
-            && !(previous && !isRoundRangeCovered(combinedRange, [
-                { start: numOr(existing.earliestRound, 1), end: numOr(existing.latestRound, 0) }, range,
-            ]))),
+        eligible: Boolean(plan && !(coverage.length > 0 && ranges.some(value => !isRoundRangeCovered(value, coverage)))),
         level: 4,
         roundRange: range ? (range.start === range.end ? String(range.start) : `${range.start}-${range.end}`) : null,
         items: batch,
-        previous,
-        combinedRange,
-        baseline: previous ? {
-            text: previous,
-            earliestRound: numOr(existing.earliestRound, 0),
-            latestRound: numOr(existing.latestRound, 0),
-        } : null,
+        previous: plan?.previous || "",
+        combinedRange: plan?.combinedRange || range,
+        plan,
+        baseline: plan ? farHistoryMergeBaseline(plan) : null,
     };
 }
 
@@ -1500,7 +1557,7 @@ async function flushFarHistory(settings, memoryData, { signal = null, shouldComm
         const candidate = getFarHistoryMergeCandidate(memoryData, coverage);
         if (!candidate?.eligible) return { status: "blocked" };
         memoryData.pendingFarHistory.sort((a, b) => parseRoundRange(a.roundRange).start - parseRoundRange(b.roundRange).start);
-        const { items: batch, previous, combinedRange, baseline, level, roundRange } = candidate;
+        const { items: batch, previous, plan, baseline, level, roundRange } = candidate;
         const mergeContext = { level, roundRange, items: batch, baseline };
         const source = batch
             .map(item => `[第 ${item.roundRange} 轮，仅用于排序] ${String(item.text || "")}`)
@@ -1513,8 +1570,9 @@ ${SUMMARY_FACTS_ONLY_RULE}
 1. ${STORY_TIME_RULE}
 2. 只留长期仍成立的变化：世界背景、重要转折结果、人物关系定局、长期伏笔和仍未解决的历史约定；省去中间过程。
 3. 只做事实压缩，不做主题升华、抒情、氛围渲染或心理猜测；不得添加比喻、隐喻和空泛评价。
-4. 直接输出纯叙事文本（建议控制在 700 字以内，不设最低字数，事实少可更短），不要 JSON、标题、列表或格式说明。`;
-        const userPrompt = `${previous ? `【已有远史摘要】\n${previous}\n\n` : ""}【需要并入远史的旧阶段】\n${source}\n\n请输出整合后的远史摘要：`;
+4. ${plan.consolidation ? '本次同时处理两个独立任务，只输出 JSON 对象 {"text":"当前阶段与新批次的摘要","consolidatedText":"最早历史阶段的合并摘要"}。两个字段不得互相混入事实，不要输出其他字段或格式说明。' : '直接输出纯叙事文本，不要 JSON、标题、列表或格式说明。'}
+5. 每段建议控制在 700 字以内，不设最低字数，事实少可更短；${plan.consolidation ? '两个字段文本总长度' : '输出长度'}不得超过 ${plan.maxOutputChars} 字。`;
+        const userPrompt = `${plan.consolidation ? `【任务一：仅合并以下最早历史阶段，结果放 consolidatedText】\n${plan.consolidation.baseline.text}\n\n` : ""}${previous ? `【已有远史摘要，仅与下方新批次合并${plan.consolidation ? '，结果放 text' : ''}】\n${previous}\n\n` : ""}【需要并入远史的旧阶段${plan.consolidation ? '，仅此部分与已有当前阶段合并，结果放 text' : ''}】\n${source}\n\n请输出${plan.consolidation ? '两个任务各自的摘要 JSON' : '整合后的远史摘要'}：`;
 
         let merged = "";
         onProgress?.({ level, roundRange, count: batch.length });
@@ -1533,27 +1591,39 @@ ${SUMMARY_FACTS_ONLY_RULE}
         }
         throwIfAborted(signal);
         if (!shouldCommit()) return { status: "blocked" };
-        merged = sanitizeSummaryFlourish(String(merged || "")
-            .replace(/^```[\s\S]*?\n/, "")
-            .replace(/```$/, "")
-            .trim());
-        if (!merged) {
-            const error = new Error("远史合并返回为空，已保留待合并来源");
+        let committed;
+        try {
+            let result;
+            if (plan.consolidation) {
+                const parsed = safeParseJSON(merged);
+                if (typeof parsed?.text !== 'string' || typeof parsed?.consolidatedText !== 'string') {
+                    throw new Error("远史合并缺少独立阶段结果，已保留待合并来源");
+                }
+                result = {
+                    text: sanitizeSummaryFlourish(parsed.text),
+                    consolidatedText: sanitizeSummaryFlourish(parsed.consolidatedText),
+                };
+            } else {
+                result = sanitizeSummaryFlourish(String(merged || "")
+                    .replace(/^```[\s\S]*?\n/, "").replace(/```$/, "").trim());
+            }
+            committed = buildFarHistoryCommit(memoryData.farHistory, plan, result, Date.now());
+            const signedRanges = [plan.combinedRange, ...(plan.consolidation ? [plan.consolidation.baseline] : [])];
+            for (const segment of committed.segments) {
+                const shouldSign = signedRanges.some(range => range.start === segment.earliestRound && range.end === segment.latestRound);
+                if (!shouldSign) continue;
+                const provenance = buildSourceProvenance(memoryData.archivePool,
+                    `${segment.earliestRound}-${segment.latestRound}`);
+                if (!provenance) continue;
+                Object.assign(segment, provenance);
+            }
+        } catch (error) {
             error.mergeContext = mergeContext;
             throw error;
         }
-        if (merged.length > MAX_FAR_HISTORY_SAVE_CHARS) {
-            const error = new Error(`远史合并结果长度（${merged.length} 字）超过可保存上限（${MAX_FAR_HISTORY_SAVE_CHARS} 字），已保留待合并来源`);
-            error.mergeContext = mergeContext;
-            throw error;
-        }
-
-        memoryData.farHistory = {
-            text: merged,
-            earliestRound: combinedRange.start,
-            latestRound: combinedRange.end,
-            updatedAt: Date.now(),
-        };
+        throwIfAborted(signal);
+        if (!shouldCommit()) return { status: "blocked" };
+        memoryData.farHistory = committed;
         memoryData.pendingFarHistory.splice(0, batch.length);
         onMerged?.();
     }
@@ -1921,10 +1991,7 @@ function clearDerivedHistoryFromRound(memoryData, fromRound) {
         });
     }
 
-    const farLatest = numOr(memoryData.farHistory?.latestRound, 0);
-    if (memoryData.farHistory?.text && (farLatest <= 0 || farLatest >= threshold)) {
-        memoryData.farHistory = { text: "", earliestRound: 0, latestRound: 0, updatedAt: 0 };
-    }
+    memoryData.farHistory = trimFarHistoryFromRound(memoryData.farHistory, threshold);
 
     const fadedLatest = numOr(memoryData.fadedHistory?.latestRound, 0);
     const fadedCount = numOr(memoryData.fadedHistory?.count, 0);
@@ -2261,14 +2328,21 @@ export function reconcileMemoryAfterMessageDeletion(
 
     const removedL0 = oldL0.filter(item => !retainedSet.has(item));
     if (removedL0.length) rebaseArchivedTodos(oldL0, retainedSet, mapSourceRound);
-    for (const key of ["farHistory", "fadedHistory"]) {
+    const remappedFarHistory = mapFarHistoryAfterDeletion(memoryData.farHistory, range => {
+        const remapped = { roundRange: `${range.start}-${range.end}` };
+        if (!remapRangeFromSurvivingL0(remapped, oldL0, oldRanges, verifiedSet, roundMap)) return null;
+        return parseRoundRange(remapped.roundRange);
+    });
+    if (JSON.stringify(remappedFarHistory) !== JSON.stringify(memoryData.farHistory)) {
+        memoryData.farHistory = remappedFarHistory;
+        changed = true;
+    }
+    for (const key of ["fadedHistory"]) {
         const history = memoryData[key];
-        if (!(key === "farHistory" ? history?.text : numOr(history?.count, 0) > 0)) continue;
+        if (!(numOr(history?.count, 0) > 0)) continue;
         const remapped = { roundRange: `${numOr(history.earliestRound, 0)}-${numOr(history.latestRound, 0)}` };
         if (!remapRangeFromSurvivingL0(remapped, oldL0, oldRanges, verifiedSet, roundMap)) {
-            memoryData[key] = key === "farHistory"
-                ? { text: "", earliestRound: 0, latestRound: 0, updatedAt: 0 }
-                : { earliestRound: 0, latestRound: 0, count: 0 };
+            memoryData[key] = { earliestRound: 0, latestRound: 0, count: 0 };
             changed = true;
             continue;
         }
@@ -2386,9 +2460,31 @@ function sanitizeStateDelta(delta, depth = 0, path = []) {
 // Parenthetical or colon-suffixed placement text ("挂于衣架"/"已脱下放在沙发上") is an
 // annotation, not a new object; colors, numbers and real names still distinguish items.
 const ITEM_PLACEMENT_ACTION = /(?:拎在|拿在|捧在|握在|夹在|塞进|叠在|摆在|搁在|手持|手提|手握|提握|悬挂|悬置|悬在|悬于)/;
-const ITEM_STATE_CLAUSE = new RegExp('^(?:' + ITEM_PLACEMENT_ACTION.source + '|' + /(?:(?:已|尚未|未|现|先|仍|刚|正在)?(?:穿在|穿戴|佩戴|穿着|穿上|戴在|戴着|戴上|脱下|摘下|卸下|解下|解开|褪下|褪去|取下|抽出|未穿戴|未佩戴|未系|不在身上|当前未穿戴|当前未佩戴|挂在|挂于|挂进|搭在|搭于|放在|放于|放到|放回|置于|扔在|扔到|丢在|掉在|留在|落在|收起|存放|锁在|转移至|转移到|交给|递给|归还给|系在|系着|拿着|拎着|捧着|握着|保管)|(?:在|位于)[^，,。；;]{1,25}(?:上|下|里|内|中|旁|边|侧|处)$|(?:从|自)[^，,。；;]{1,15}(?:抽出|解下|取下|脱下|摘下|卸下)|(?:由|被).+(?:保管|持有|拿着|带走)|(?:交给|递给|转移(?:至|到)|归还给).+)/.source + ')');
-const ITEM_INLINE_STATE = new RegExp(ITEM_PLACEMENT_ACTION.source + '|' + /(?:穿在|穿着|戴在|戴着|脱下|摘下|卸下|解下|解开|抽出|褪下|系在|系着|挂在|挂于|挂进|搭在|搭于|放在|放于|放到|放回|置于|扔在|扔到|丢在|掉在|留在|落在|收起|存放|锁在|转移至|转移到|交给|递给|归还给|(?:由|被)[^，,。；;]+(?:保管|持有|拿着|带走|取下|脱下|摘下|卸下|解下|解开|抽出))/.source);
+const ITEM_STATE_CLAUSE = new RegExp('^(?:' + ITEM_PLACEMENT_ACTION.source + '|' + /(?:(?:已|尚未|未|现|先|仍|刚|正在)?(?:穿在|穿戴|佩戴|穿着|穿上|戴在|戴着|戴上|脱下|摘下|卸下|解下|解开|褪下|褪去|取下|抽出|未穿(?:戴|(?=$|的|[：:\s]))|未佩?戴|未系|不在身上|当前未穿(?:戴|(?=$|的|[：:\s]))|当前未佩?戴|当前未系|挂在|挂于|挂进|搭在|搭于|放在|放于|放到|放回|置于|扔在|扔到|丢在|掉在|留在|落在|收起|存放|锁在|转移至|转移到|交给|递给|归还给|系在|系着|拿着|拎着|捧着|握着|保管)|(?:在|位于)[^，,。；;]{1,25}(?:上|下|里|内|中|旁|边|侧|处)$|(?:从|自)[^，,。；;]{1,15}(?:抽出|解下|取下|脱下|摘下|卸下)|(?:由|被).+(?:保管|持有|拿着|带走|收拢|叠放|整理)|(?:交给|递给|转移(?:至|到)|归还给).+)/.source + ')');
+const ITEM_INLINE_STATE = new RegExp(ITEM_PLACEMENT_ACTION.source + '|' + /(?:穿在|穿着|戴在|戴着|脱下|摘下|卸下|解下|解开|抽出|褪下|系在|系着|挂在|挂于|挂进|搭在|搭于|放在|放于|放到|放回|置于|扔在|扔到|丢在|掉在|留在|落在|收起|存放|锁在|转移至|转移到|交给|递给|归还给|(?:由|被)[^，,。；;]+(?:保管|持有|拿着|带走|收拢|叠放|整理|取下|脱下|摘下|卸下|解下|解开|抽出))/.source);
 const ITEM_STATE_PREFIX = /^(?:(?:(?:(?:已|尚未|未|现|先|仍|刚|正在)[：:\s]*)*(?:穿在|穿着|戴在|戴着|脱下|摘下|卸下|解下|解开|挂在|挂于|挂进|搭在|搭于|放在|放于|放到|置于|扔在|扔到|丢在|掉在|留在|落在|拎在|拿在|捧在|握在|握着|夹在|携带|塞进|叠在|摆在|搁在|收起|存放|锁在|转移至|转移到|交给|归还给|放回)[^，,。；;：:]{0,40}?的)|(?:(?:已|尚未|未|现|先|仍|刚|正在)[：:\s]*)*(?:脱下|摘下|卸下|解下|解开|褪下|取下|抽出|穿着|戴着|放在|挂在|搭在|系在)[^，,。；;：:]{0,30}?的)[：:\s]*/;
+// A lining such as “内衬羊毛的大衣” is part of the construction, not a wearing layer.
+const GARMENT_NAME_END = /(?:衣|衫|裤|裙|袍|服|套装|西装|外套|手套|夹克|马甲|背心|斗篷|披风|披肩|大氅|胸罩|文胸|肚兜|袜|鞋|靴|履|屐|帽|围巾|丝巾|头巾|领巾|领带|领结|腰带|皮带|腰封|铠|盔|甲胄|护甲|shirt|coat|jacket|dress|skirt|pants|trousers|jeans|sweater|hoodie|robe|suit|socks?|shoes?|boots?|gloves?|scarf)$/i;
+const GARMENT_LAYERING_PREFIX = /^(?:内衬|内穿|内搭|外披|外罩|外穿|外套着)(?:的)?/;
+const GARMENT_MATERIAL_NAME = /(?:羊绒|羊毛|毛呢|羊毛呢|真丝|丝绸|绸缎|棉布|纯棉|棉质|亚麻|棉麻|皮革|牛皮|羊皮|麂皮|天鹅绒|丝绒|针织|牛仔布|涤纶|尼龙)(?:制|面料|材质)?/;
+const GARMENT_MATERIAL = new RegExp('^(?:(?:深|浅|暗|淡|亮|鲜|浓|墨|绛|橘|粉)?(?:红|橙|黄|绿|青|蓝|紫|黑|白|灰|棕|褐|金|银)(?:色)?(?:的)?)?' + GARMENT_MATERIAL_NAME.source + '$');
+const LINING_MATERIAL = new RegExp('^' + GARMENT_MATERIAL_NAME.source);
+const GARMENT_ATTRIBUTES = /(?:\([^()]*\)\s*)+$/;
+
+function normalizeGarmentName(text) {
+    const colon = itemColon(text);
+    const head = colon < 0 ? text : text.slice(0, colon).trim();
+    const base = head.replace(GARMENT_ATTRIBUTES, '').trim();
+    if (!GARMENT_NAME_END.test(base)) return text;
+    const layer = base.match(GARMENT_LAYERING_PREFIX)?.[0] || '';
+    const rest = base.slice(layer.length);
+    const lining = layer === '内衬' && (LINING_MATERIAL.test(rest) || rest.startsWith('(') || rest.includes('的'));
+    const name = !lining && GARMENT_NAME_END.test(rest) ? rest : base;
+    // Combine trailing attributes before sorting, keeping construction details inside names intact.
+    const details = [...head.slice(base.length).matchAll(/\(([^()]*)\)/g)].map(match => match[1]);
+    if (colon >= 0) details.push(text.slice(colon + 1));
+    return details.length ? `${name}(${details.join(',')})` : name;
+}
 
 function stripItemStateFromClause(clause) {
     const trimmed = String(clause || '').trim();
@@ -2406,9 +2502,10 @@ function stripItemStateFromClause(clause) {
     }
     if (ITEM_STATE_CLAUSE.test(withoutTimeLead)) return '';
 
-    const leadingState = /^(?:当前)?(?:由|被).*(?:取下|脱下|摘下|卸下|解下|解开|抽出|扔|丢|放|挂|搭|拿|捧|持|保管|收|带走|手中|身上)/.test(stateText)
+    const leadingState = /^(?:当前)?(?:由|被).*(?:取下|脱下|摘下|卸下|解下|解开|抽出|扔|丢|放|挂|搭|拿|捧|持|保管|收|叠|整理|带走|手中|身上)/.test(stateText)
+        || /^(?:与|同|和|连同)[^，,；;]+?(?:一同|一起|并排)?(?:整齐|平铺|妥善|随手)?(?:叠放|叠在|摆在|摆放|放在|放于|搭在|搭于|挂在|挂于|搁在|堆在|留在|收在)/.test(stateText)
         || /^(?:交给|递给|转移(?:至|到)|归还给).+$/.test(stateText)
-        || /(?:当前)?未(?:穿戴|佩戴|系)$/.test(stateText);
+        || /(?:当前)?(?:未|没|不)(?:穿(?:戴)?|佩?戴|系)$/.test(stateText);
     if (leadingState || ITEM_STATE_CLAUSE.test(stateText)) return '';
 
     // Keep identity to the left of a clear inline state; discard the entire state-side
@@ -2455,7 +2552,13 @@ function explicitItemName(value) {
     if (i < 0) return null;
     const name = text.slice(0, i).trim();
     // Older entries used the colon tail for stable details.
-    return name && hasLegacyColonItemDetails(text.slice(i + 1)) ? null : name;
+    const tail = text.slice(i + 1);
+    if (name && hasLegacyColonItemDetails(tail)) return null;
+    if (GARMENT_NAME_END.test(name.normalize('NFKC').replace(GARMENT_ATTRIBUTES, '').trim())) {
+        const material = tail.split(/[，,；;]/).map(part => part.trim()).find(part => GARMENT_MATERIAL.test(part));
+        if (material) return `${name}（${material}）`;
+    }
+    return name;
 }
 
 // Presentation only. Legacy brackets can still be essential to matching an exact lock.
@@ -2492,12 +2595,13 @@ export function ledgerItemIdentity(value) {
     const cached = itemIdentityCache.get(text);
     if (cached !== undefined) return cached;
     const identitySource = explicitItemName(text);
-    const identity = (identitySource === null ? text : identitySource).normalize('NFKC').trim()
-        .replace(/^(?:(?:已摘下|已脱下|已卸下|已解下|已解开|未穿戴|未佩戴|未系|当前未穿戴|当前未佩戴|不在身上))[：:\s]*(?:的)?/, '')
+    const name = (identitySource === null ? text : identitySource).normalize('NFKC').trim()
+        .replace(/^(?:(?:已摘下|已脱下|已卸下|已解下|已解开|已褪下|未穿(?:戴|(?=$|的|[：:\s]))|未佩?戴|未系|当前未穿(?:戴|(?=$|的|[：:\s]))|当前未佩?戴|当前未系|不在身上))[：:\s]*(?:的)?/, '')
         .replace(ITEM_STATE_PREFIX, prefix => {
             const placement = prefix.match(/^(?:已|尚未|未|现|先|仍|刚|正在)*(?:放在|放于|挂在|挂于|挂进|搭在|搭于|系在)([^，,。；;：:]*?)的[：:\s]*$/);
             return placement && !/(?:上|下|里|内|中|旁|边|侧|处|面|口袋|衣架|架|床头|柜|盒|背)$/.test(placement[1]) ? prefix : '';
-        })
+        });
+    const identity = normalizeGarmentName(name)
         .replace(/\(([^()]*)\)/g, (match, detail) => {
             const clauses = detail.split(/[，,；;]/).flatMap(clause => stripItemStateFromClause(clause).split(/[，,；;]/)).filter(Boolean).sort();
             return clauses.length ? '(' + clauses.map(clause => clause.replace(/,/g, '\uE000')).join('\uE000') + ')' : '';
@@ -2564,16 +2668,38 @@ function uniqueLedgerItems(items, refreshOrder = false) {
     return [...byIdentity.values()];
 }
 
+const EXPLICIT_REMOVED_GARMENT_STATUS = /^(?:(?:当前|现|仍|尚|暂时)?(?:未穿戴?|未佩?戴|未系|不在身上)$|已(?:脱下|脱掉|脱去|褪下|褪去|摘下|摘掉|卸下|卸掉|解下)(?!的))/;
+
+function isMisplacedRemovedGarment(item) {
+    const text = item.normalize('NFKC');
+    const colon = itemColon(text);
+    const head = (colon < 0 ? text : text.slice(0, colon)).replace(/\([^()]*\)/g, '').trim();
+    if (!GARMENT_NAME_END.test(head)) return false;
+    const details = [...text.matchAll(/\(([^()]*)\)/g)].map(match => match[1]);
+    if (colon >= 0) details.push(text.slice(colon + 1));
+    return details.some(detail => detail.split(/[,;。]/).some(clause => EXPLICIT_REMOVED_GARMENT_STATUS.test(clause.trim())));
+}
+
 export function normalizeCharacterItems(info = {}) {
-    const removedItemsLock = uniqueLedgerItems(info.removedItemsLock, true);
-    const removed = new Set(removedItemsLock.map(ledgerItemIdentity));
-    const placedItems = uniqueLedgerItems(info.placedItems, true);
-    const placed = new Set(placedItems.map(ledgerItemIdentity));
-    const worn = new Set(splitCurrentClauses(removeLockedWear(normalizeWearText(info.wear), removedItemsLock), true)
+    const rawInventory = Array.isArray(info.inventory) ? info.inventory : [];
+    const rawPlaced = Array.isArray(info.placedItems) ? info.placedItems : [];
+    const locks = uniqueLedgerItems(info.removedItemsLock, true);
+    const wear = normalizeCharacterAppearance(info).wear;
+    const worn = new Set(splitCurrentClauses(wear, true)
         .filter(clause => !WEAR_OFF_CLAUSE.test(clause)).map(wearItemIdentity));
-    const inventory = uniqueLedgerItems(info.inventory)
-        .filter(item => !removed.has(ledgerItemIdentity(item)) && !worn.has(ledgerItemIdentity(item))
-            && !placed.has(ledgerItemIdentity(item)));
+    const items = [...rawInventory, ...rawPlaced];
+    const inferred = new Set(items.filter(item => typeof item === 'string' && isMisplacedRemovedGarment(item))
+        .map(ledgerItemIdentity));
+    // Use the latest location, but never infer a lock that could strip an ambiguously matching worn item on reload.
+    const misplacedRemoved = inferred.size ? uniqueLedgerItems(items, true).filter(item =>
+        inferred.has(ledgerItemIdentity(item)) && removeLockedWear(wear, [item]) === wear) : [];
+    // Keep the dedicated undressing record when an outdated item description also exists.
+    const removedItemsLock = uniqueLedgerItems([...misplacedRemoved, ...locks], true);
+    const garments = new Set([...worn, ...removedItemsLock.map(ledgerItemIdentity)]);
+    const placedItems = uniqueLedgerItems(rawPlaced, true).filter(item => !garments.has(ledgerItemIdentity(item)));
+    const placed = new Set(placedItems.map(ledgerItemIdentity));
+    const inventory = uniqueLedgerItems(rawInventory)
+        .filter(item => !garments.has(ledgerItemIdentity(item)) && !placed.has(ledgerItemIdentity(item)));
     return { removedItemsLock, inventory, placedItems };
 }
 
@@ -3022,32 +3148,42 @@ function mergeCharacterRecord(previousName, oldInfo, incoming, incomingName, rou
     const hasLocation = Boolean(incoming && Object.prototype.hasOwnProperty.call(incoming, "location"));
     const proposedLocation = hasLocation ? asString(incoming.location, previousLocation) : previousLocation;
     const incomingLocationEvidence = asString(incoming?.locationEvidence, "", 500);
+    const verifiedLocationEvidence = incomingLocationEvidence
+        && (sourceText === undefined || containsPublicEvidence(sourceText, incomingLocationEvidence))
+        ? incomingLocationEvidence : "";
     const locationChanged = hasLocation && proposedLocation !== previousLocation;
     // Once a source-backed location exists, later summaries cannot silently replace it with a guess.
     const hasEstablishedLocation = Boolean(asString(oldInfo?.locationEvidence, "", 500));
-    const acceptLocation = !locationChanged || Boolean(incomingLocationEvidence) || !hasEstablishedLocation;
+    const acceptLocation = !locationChanged || (sourceText === undefined
+        ? Boolean(incomingLocationEvidence) || !hasEstablishedLocation
+        : Boolean(verifiedLocationEvidence));
     const location = hasLocation && acceptLocation ? proposedLocation : previousLocation;
     const previousLocationEvidence = asString(oldInfo?.locationEvidence, "", 500);
-    const locationEvidence = incomingLocationEvidence && acceptLocation
-        ? incomingLocationEvidence : previousLocationEvidence;
-    const locationEvidenceChanged = Boolean(incomingLocationEvidence && acceptLocation
-        && (locationChanged || incomingLocationEvidence !== previousLocationEvidence));
+    const locationEvidence = verifiedLocationEvidence && acceptLocation
+        ? verifiedLocationEvidence : previousLocationEvidence;
+    const locationEvidenceChanged = Boolean(verifiedLocationEvidence && acceptLocation
+        && (locationChanged || verifiedLocationEvidence !== previousLocationEvidence));
     const locationRound = locationEvidenceChanged
         ? numOr(roundNumber, numOr(oldInfo?.locationRound, 0)) : numOr(oldInfo?.locationRound, 0);
     const previousAddressing = asString(oldInfo?.addressing, "", 500);
     const hasAddressing = Boolean(incoming && Object.prototype.hasOwnProperty.call(incoming, "addressing"));
     const proposedAddressing = hasAddressing ? asString(incoming.addressing, "", 500) : previousAddressing;
     const incomingAddressingEvidence = asString(incoming?.addressingEvidence, "", 600);
+    const verifiedAddressingEvidence = incomingAddressingEvidence
+        && (sourceText === undefined || containsPublicEvidence(sourceText, incomingAddressingEvidence))
+        ? incomingAddressingEvidence : "";
     const addressingChanged = hasAddressing && proposedAddressing !== previousAddressing;
     // Keep established forms of address unless the current source contains explicit dialogue evidence.
     const hasEstablishedAddressing = Boolean(oldInfo && previousAddressing);
-    const acceptAddressing = !addressingChanged || Boolean(incomingAddressingEvidence) || !hasEstablishedAddressing;
+    const acceptAddressing = !addressingChanged || (sourceText === undefined
+        ? Boolean(incomingAddressingEvidence) || !hasEstablishedAddressing
+        : Boolean(verifiedAddressingEvidence));
     const addressing = hasAddressing && acceptAddressing ? proposedAddressing : previousAddressing;
     const previousAddressingEvidence = asString(oldInfo?.addressingEvidence, "", 600);
-    const addressingEvidence = incomingAddressingEvidence && acceptAddressing
-        ? incomingAddressingEvidence : previousAddressingEvidence;
-    const addressingEvidenceChanged = Boolean(incomingAddressingEvidence && acceptAddressing
-        && (addressingChanged || incomingAddressingEvidence !== previousAddressingEvidence));
+    const addressingEvidence = verifiedAddressingEvidence && acceptAddressing
+        ? verifiedAddressingEvidence : previousAddressingEvidence;
+    const addressingEvidenceChanged = Boolean(verifiedAddressingEvidence && acceptAddressing
+        && (addressingChanged || verifiedAddressingEvidence !== previousAddressingEvidence));
     const addressingRound = addressingEvidenceChanged
         ? numOr(roundNumber, numOr(oldInfo?.addressingRound, 0)) : numOr(oldInfo?.addressingRound, 0);
     const characterMemory = normalizeCharacterMemory({ ...oldInfo, ...incoming });
@@ -3178,7 +3314,10 @@ export async function extractLongTermFacts(settings, memoryData, turn, options =
     const source = buildFactSource(turn, 'history');
     const working = { longTermFacts: normalizeLongTermFacts(memoryData.longTermFacts) };
     revokeReplacedFactSources(working, source.startMessageId, source.endMessageId);
-    const known = getActiveFacts(working, { generationEnd: source.endMessageId }).filter(fact => fact.visibility !== 'private');
+    const context = extractionContext(settings, getStateLedgerAtMessage(memoryData, source.endMessageId).ledger,
+        stripStateUpdateBlocks(turn.dialogueText), turn.userName);
+    const known = extractionFacts(getActiveFacts(working, { generationEnd: source.endMessageId })
+        .filter(fact => fact.visibility !== 'private'), context);
     const output = await callIndependentLLM(settings, [
         { role: 'system', content: '从提供的剧情中提取长期事实，仅返回 JSON {"factChanges":[],"factCandidates":[]}。' + buildFactExtractionInstruction() },
         { role: 'user', content: '【已知事实，仅用于去重和更正】\n' + JSON.stringify(known)
@@ -3198,7 +3337,7 @@ export async function extractLongTermFacts(settings, memoryData, turn, options =
 }
 
 export async function summarizeSingleTurn(settings, memoryData, turnInfo) {
-    const { roundNumber, startMessageId, endMessageId, userName, charName, dialogueText } = turnInfo;
+    const { roundNumber, startMessageId, endMessageId, userName, charName, dialogueText, hostContext = "" } = turnInfo;
     const signal = turnInfo.signal || null;
     throwIfAborted(signal);
     const parsedEndRound = Number(turnInfo.endRound ?? roundNumber);
@@ -3269,7 +3408,8 @@ export async function summarizeSingleTurn(settings, memoryData, turnInfo) {
         ),
     };
 
-    const currentStateJson = JSON.stringify(promptStateLedger, promptLedgerField, 2);
+    const promptContext = extractionContext(settings, promptStateLedger, stripStateUpdateBlocks(dialogueText), userName);
+    const currentStateJson = JSON.stringify(promptContext.ledger, promptLedgerField, 2);
 
     const l0SelectionAndLengthRule = `   - **以后为什么还要记（L0 取舍标准）**：保留关键事件、**末轮结果与最终决定**，以及少量以后能用上的具体细节（如文件名、期限、约定地点、物品/状态关键变化）；普通寒暄或无后续影响的过场动作（如“甲递水，乙喝了”）可略过；若过场中夹带关键事件（如“甲递水时将密信交给乙，乙答应周五前送达”），保留传信方式与期限等关键细节。
    - **篇幅软目标（${summaryWordLimit}，原文信息少就写少，严禁为凑字数注水或逐轮复述）**：完整保留末轮结果；总结不是续写或文学润色，不得升华主题、渲染气氛、揣测心理、添加比喻/隐喻或结尾套话。`;
@@ -3277,13 +3417,13 @@ export async function summarizeSingleTurn(settings, memoryData, turnInfo) {
     let systemPrompt = `你是一个高精度的长线角色扮演状态追踪器与纯叙事记忆引擎。
 请阅读【上一段实体状态账本】与【本次待归档的连续 ${roundCount} 轮剧情原文】，输出严格的 JSON 格式结果。
 
-身份识别原则（极其重要）：
-- “玩家昵称”只是输入者署名，“角色卡名”只是当前卡片的名称；二者都不等于剧情内人物的姓名。
-- 多人卡、群像卡、大世界卡的角色卡名可能代表世界、组织或多个角色，严禁把卡名硬套给某一个出场人物。
-- 玩家可能以具体角色、旁白、系统、上帝视角或完全不在场的观察者身份参与。玩家不一定是角色，也不需要每轮都出现在账本中。
-- 如果玩家在本段剧情中以某个具体角色身份行动，请把玩家控制的那个角色放在 characters 对象的第一位；如果玩家是旁白/系统/上帝视角，则不要为了排序而强行添加玩家条目。
+身份识别与性别原则（极其重要）：
+- “玩家昵称”只是输入者署名，“角色卡名”只是当前卡片的名称；二者可能对应剧情中的具体人物，也可能只是群像卡/旁白署名，须结合设定参考与剧情原文确认实际姓名。
+- 只要用户以具体角色（包括使用第一人称“我”或对应人物名）参与剧情互动，就必须将该用户角色纳入 characters 账本并置于第一位，持续追踪其位置、衣着、身体状态、行动、物品与称呼，严禁只记其他角色而漏掉用户。
+- 仅当用户明确作为纯粹旁白、系统、导演或完全不在场的场外观察者时，才不建档，不要为了排序强行添加旁白条目。
 - 追踪剧情中实际出场的人物，以及虽未出场但有明确持续关系和后续可用事实的场外人物；前者应有独立行动/状态，后者须注明具体收录依据。优先使用剧情内最稳定、最明确的称呼作为键名。
-- 不要使用“User”“Char”“Character”“玩家”“主角”等占位称呼作为人物名；使用剧情中的真实称呼。
+- 严禁在键名、摘要、状态或 addressing 中使用“User”“Char”“Character”“玩家”“主角”等代称（禁止写出“称主角为……”）；必须使用剧情中的真实姓名或稳定称谓。
+- 性别与人称（他/她）：严格依照背景设定或剧情原文明示的性别使用“他/她”指代各人物（包括用户角色），不得仅凭外貌、气质或身份印象混淆性别；设定和原文均未明示时直接写出人名，不得凭空猜测。
 - 若同一人物有本名、称号、昵称或别名，请沿用上一段账本的键名，并在 aliases 中记录本段出现的身份称呼；canonicalName 保持最稳定的本名。敬称、自称、主仆/亲属间叫法写入 addressing，不得混进 aliases。
 - present 表示本段结束时该个体是否仍在场；暂时离开但仍会回归的人物保留条目并标记 present=false，不要直接删除。
 
@@ -3297,7 +3437,7 @@ ${CURRENT_CHARACTER_STATE_RULES}
 1. **纯叙事时间线微摘要 (l0_summary)**：
    - 必须采用清楚的事实型时间线口吻（拒绝任何代码感或“第X楼”等机械字眼）。
    - 范例：“十月十四日上午，在客厅里，甲将密信交给乙，乙答应周五前送达并当场收好火漆封条。”
-   - 用剧情中的实际人物称呼叙述，不要套用“Char/User”占位名。
+   - 用剧情中的实际人物称呼叙述，不要套用“Char/User/主角/玩家”等代称；严格遵循设定与原文明示的人物性别（他/她），未明示时不猜。
    - ${STORY_TIME_RULE}
 ${l0SelectionAndLengthRule}
    - 提取 3~5 个关键词 (keywords)。
@@ -3309,7 +3449,7 @@ ${l0SelectionAndLengthRule}
    - 同一人物沿用上一段账本中的键名；上一段账本中的条目若本段未明确离场，应继续增量更新，不要无故删除。
      * **location**：该个体当前具体所在的地点/房间；只在原文明示当前所在或明确迁移时更新，区分常住地、临时所在和计划目的地。
      * **locationEvidence**：支持本段地点更新的原文短句；没有新证据时沿用旧地点。
-     * **addressing**：稳定的自称及说话者对对象的称呼关系，明确对象，例如“甲自称「本少爷」；手下乙称甲「少爷」”。不要把它当作身份别名。
+     * **addressing**：稳定的自称及说话者对对象的称呼关系，必须明确写出双方姓名或稳定称谓（例如“林舟自称「本少爷」；阿策称林舟「少爷」”），严禁写成“称主角为……”“主角自称……”或只写单方称呼。不要把它当作身份别名。
      * **addressingEvidence**：支持本段新增/改变称呼习惯的原文对话；单次措辞或文风变化不算改变。
      * **bodyStatus**：本段结束时仍有效的身体状态，如伤痕、疼痛或疲劳；明确消退的状态删去，全部消退时返回空字符串，不因未提及推断康复。
      * **statusAndAction**：当前可观察且仍在持续的动作或行动；完成的旧行动不保留，无持续行动时返回空字符串，不推测心理，不写“尚未回应/等待玩家”等收尾。
@@ -3373,30 +3513,35 @@ ${l0SelectionAndLengthRule}
   }
 }`;
 
-    if (summaryOnly) systemPrompt = "你是剧情事实归档器。仅总结提供的连续剧情，返回 JSON {\"l0_summary\":\"有依据的具体剧情时间锚点或起止时间 + 剧情事实；无时间依据可省略锚点\",\"keywords\":[\"关键词\"]}。不要返回或更新人物状态账本。署名只用于区分发言，不能据此虚构剧情身份。尚未公开的私密视角、密信或偷听内容不写入公共剧情时间线。" + STORY_TIME_RULE + "\n" + l0SelectionAndLengthRule + "\n关键词不超过 5 个。\n" + SUMMARY_FACTS_ONLY_RULE;
+    if (summaryOnly) systemPrompt = "你是剧情事实归档器。仅总结提供的连续剧情，返回 JSON {\"l0_summary\":\"有依据的具体剧情时间锚点或起止时间 + 剧情事实；无时间依据可省略锚点\",\"keywords\":[\"关键词\"]}。不要返回或更新人物状态账本。署名只用于区分发言，不能据此虚构剧情身份；叙述中用真实人物名，不用“User/Char/主角/玩家”代称，严格按设定与原文明示性别使用“他/她”。尚未公开的私密视角、密信或偷听内容不写入公共剧情时间线。" + STORY_TIME_RULE + "\n" + l0SelectionAndLengthRule + "\n关键词不超过 5 个。\n" + SUMMARY_FACTS_ONLY_RULE;
 
     if (incrementalState) systemPrompt = "同时完成两项任务：" + STORY_TIME_RULE + "\n总结本次归档范围的全部剧情，keywords 返回不超过 5 个关键词；stateUpdate 仅返回状态基准第 " + stateBaseRound + " 轮之后的新变化。禁止重新执行基准之前的转交、消耗或穿脱。不要返回完整 stateLedger 或完整物品清单。尚未公开的私密视角不写入公共总结。\n" + l0SelectionAndLengthRule + "\n根对象格式：" + JSON.stringify({ l0_summary: "有依据的具体剧情时间锚点或起止时间 + 剧情事实；无时间依据可省略锚点", keywords: [], stateUpdate: { version: 1, baseRound: stateBaseRound, changes: {} } }) + "\n以下状态协议的完整 JSON 应放在 stateUpdate 字段内：\n" + buildStateUpdateInstruction(stateBaseRound) + "\n" + SUMMARY_FACTS_ONLY_RULE;
 
     const safeUserName = String(userName || "").slice(0, 200);
     const safeCharName = String(charName || "").slice(0, 200);
+    const safeHostContext = typeof hostContext === "string" ? hostContext.trim() : "";
+    const hostContextBlock = safeHostContext
+        ? `【背景设定参考（仅用于人物身份、性别/人称与专有名词消歧；若初始设定中的穿着、物品或位置与上一段账本或剧情原文冲突，一律以账本和剧情原文为准）】\n${safeHostContext}\n\n`
+        : "";
     let userPrompt = `【本次归档范围】：第 ${roundRange} 轮（连续 ${roundCount} 轮）
 ${archiveTimeSource}
 【发言标识，仅用于区分输入与回复，不代表剧情身份】：
 - 玩家输入署名：${safeUserName || "未设置"}
 - 本条回复的发言者/角色卡名：${safeCharName || "未设置"}
 
-【上一段实体状态账本 (请在此基础上增量更新，切勿丢失有来源依据的地点、称呼习惯和已摘除饰品锁)】：
+${hostContextBlock}【上一段实体状态账本 (请在此基础上增量更新，切勿丢失有来源依据的地点、称呼习惯和已摘除饰品锁)】：
 ${currentStateJson}
 
 【第 ${roundRange} 轮剧情原文】：
 ${dialogueText}
 
-请先根据剧情本身判断实际出场个体，输出覆盖这段连续剧情的 L0 摘要，并更新到第 ${currentRound} 轮结束后的状态：`;
+请先根据剧情本身与设定参考判断实际出场个体（含用户控制的具体角色），输出覆盖这段连续剧情的 L0 摘要，并更新到第 ${currentRound} 轮结束后的状态：`;
     if (summaryOnly) {
-        userPrompt = `【本次归档范围】第 ${roundRange} 轮（连续 ${roundCount} 轮）\n${archiveTimeSource}\n【玩家署名】${safeUserName}\n【回复署名】${safeCharName}\n【剧情原文】\n${stripStateUpdateBlocks(dialogueText)}`;
+        userPrompt = `【本次归档范围】第 ${roundRange} 轮（连续 ${roundCount} 轮）\n${archiveTimeSource}\n【玩家署名】${safeUserName}\n【回复署名】${safeCharName}\n${hostContextBlock}【剧情原文】\n${stripStateUpdateBlocks(dialogueText)}`;
     }
 
     if (incrementalState) userPrompt += "\n【状态基准】第 " + stateBaseRound + " 轮结束；状态只提取该基准之后的新变化，剧情总结仍覆盖第 " + roundRange + " 轮全部事实。";
+    if (settings.scopedLedger && !summaryOnly) systemPrompt += EXTRACTION_SCOPE_RULE;
     if (settings.longTermMemory === true) systemPrompt += '\n' + buildFactExtractionInstruction();
     if (settings.placeMemory === true) {
         systemPrompt += '\n' + PLACE_EXTRACTION_RULE;
@@ -3413,14 +3558,22 @@ ${dialogueText}
         userPrompt += narrativeHints(narrativeArchive, stripStateUpdateBlocks(dialogueText), startMessageId, { storyTime: stateInputLedger.time });
     }
     const worldMode = resolveWorldMode(settings);
+    const registeredFactions = narrativeMemory && worldMode !== 'off'
+        ? [...new Set(narrativeGroups(narrativeArchive, startMessageId - 1, stateInputLedger.characters).map(group => group.records.at(-1).note)
+            .filter(note => note.kind === 'faction' && note.visibility === 'public').map(note => note.name))] : [];
     if (worldMode !== 'off') {
         systemPrompt += '\n' + worldExtractionRule(worldMode, { narrativeMemory });
         if (!turnInfo.allowWorldSimulation) systemPrompt += '\n本次为历史整理，只提取 kind=observed 的正文进展。';
-        userPrompt += worldStoryBaseline(stateInputLedger.characters)
-            + worldStoryHints(narrativeArchive, startMessageId, { dialogue: stripStateUpdateBlocks(dialogueText), storyTime: stateInputLedger.time });
+        const worldLedger = timeIntervalState.ledger;
+        userPrompt += worldStoryBaseline(worldLedger.characters, registeredFactions, {
+            todosAndPromises: worldLedger.todosAndPromises,
+            records: worldStoryRecords(narrativeArchive, startMessageId - 1),
+            includePersonality: true,
+            storyTime: worldLedger.time,
+        }) + worldStoryHints(narrativeArchive, startMessageId, { dialogue: stripStateUpdateBlocks(dialogueText), storyTime: worldLedger.time });
     }
     if (settings.longTermMemory === true) userPrompt += '\n【归档时点已知长期事实（仅作去重和更正依据，不能照抄为新证据）】\n'
-        + JSON.stringify(getActiveFacts(factWorking, { generationEnd: endMessageId }).filter(fact => fact.visibility !== 'private').map(({ id, text, subjects, storyTime, visibility }) => ({ id, text, subjects, storyTime, visibility })));
+        + JSON.stringify(extractionFacts(getActiveFacts(factWorking, { generationEnd: endMessageId }).filter(fact => fact.visibility !== 'private'), promptContext).map(({ id, text, subjects, storyTime, visibility }) => ({ id, text, subjects, storyTime, visibility })));
     const messages = [
         { role: "system", content: systemPrompt },
         { role: "user", content: userPrompt },
@@ -3566,17 +3719,18 @@ ${dialogueText}
     const previousArchived = getLatestL0Entry(working);
     const archiveBase = previousArchived ? resolveStateLedgerAfterEntry(working, previousArchived) : previousStateLedger;
     const stateDelta = isStateKeyframe ? null : buildCurrentStateDelta(archiveBase || previousStateLedger, summaryState);
+    const evidenceView = buildEvidenceView(dialogueText, settings);
     const placeNotes = settings.placeMemory === true && parsed.placeNotes !== undefined
-        ? normalizePlaceNotes(parsed.placeNotes, { sourceText: stripStateUpdateBlocks(dialogueText) }) : [];
+        ? normalizePlaceNotes(parsed.placeNotes, { sourceText: evidenceView.publicText }) : [];
     const relationNotes = settings.relationshipMemory === true && parsed.relationNotes !== undefined
-        ? normalizeRelationNotes(parsed.relationNotes, { sourceText: stripStateUpdateBlocks(dialogueText), characters: summaryState.characters, fromModel: true }) : [];
+        ? normalizeRelationNotes(parsed.relationNotes, { sourceText: evidenceView.text, characters: summaryState.characters, fromModel: true }) : [];
     const narrativeNotes = narrativeMemory && parsed.narrativeNotes !== undefined
-        ? normalizeNarrativeNotes(parsed.narrativeNotes, { sourceText: stripStateUpdateBlocks(dialogueText) }) : [];
+        ? normalizeNarrativeNotes(parsed.narrativeNotes, { sourceText: evidenceView.text, characters: summaryState.characters, fromModel: true }) : [];
     const factions = narrativeMemory && worldMode !== 'off' && parsed.worldNotes?.length
-        ? [...new Set([...narrativeGroups(narrativeArchive, startMessageId - 1).map(group => group.records.at(-1).note), ...narrativeNotes]
+        ? [...new Set([...narrativeGroups(narrativeArchive, startMessageId - 1, summaryState.characters).map(group => group.records.at(-1).note), ...narrativeNotes]
             .filter(note => note.kind === 'faction' && note.visibility === 'public').map(note => note.name))] : [];
     const worldNotes = worldMode !== 'off' && parsed.worldNotes !== undefined
-        ? normalizeWorldNotes(parsed.worldNotes, { sourceText: stripStateUpdateBlocks(dialogueText), characters: summaryState.characters,
+        ? normalizeWorldNotes(parsed.worldNotes, { sourceText: evidenceView.publicText, characters: summaryState.characters,
             factions, storyTime: summaryState.time, mode: worldMode, fromModel: true }).filter(note => note.kind === 'observed' || turnInfo.allowWorldSimulation === true) : [];
     const l0Entry = {
         id: `L0_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
@@ -3661,11 +3815,14 @@ export async function checkAndCascadeMerge(settings, memoryData, options = {}) {
 
                 working.levels[lvl].splice(0, itemsToMerge.length);
                 if (!Array.isArray(working.levels[lvl + 1])) working.levels[lvl + 1] = [];
+                const provenance = buildSourceProvenance(working.archivePool, mergedRoundRange);
+                if (!provenance) throw new Error(`L${lvl + 1} 来源 L0 不连续或无法核验，已保留源层条目`);
                 working.levels[lvl + 1].push({
                     id: `L${lvl + 1}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
                     level: lvl + 1,
                     roundRange: mergedRoundRange,
                     text: mergedText,
+                    ...provenance,
                     timestamp: Date.now(),
                 });
                 completed++;
@@ -3727,7 +3884,7 @@ export async function rebuildMemoryHierarchy(settings, memoryData, shouldCommit 
         );
     working.levels = { 0: l0Entries.slice() };
     working.fadedHistory = { earliestRound: 0, latestRound: 0, count: 0 };
-    working.farHistory = { text: "", earliestRound: 0, latestRound: 0, updatedAt: 0 };
+    working.farHistory = normalizeFarHistory(null);
     working.pendingFarHistory = [];
     for (const item of l0Entries) item.level = 0;
     const result = await checkAndCascadeMerge(settings, working, {
@@ -3802,8 +3959,18 @@ function getMemorySearchTokens(item) {
 export async function retrieveRelevantArchivedMemories(settings, memoryData, queryText, options = {}) {
     if (!settings.enableRetrieval || !queryText || !Array.isArray(memoryData.archivePool)) return [];
     if (!options.skipNormalize) normalizeMemoryData(memoryData);
+    let sampledIndexes = null;
+    let rawSelected = [];
+    const rawDetails = [];
     if (rawVectorMemoryActive(settings) && Array.isArray(options.chat)) {
-        return retrieveRawExcerpts(settings, memoryData, queryText, options);
+        const config = JSON.stringify(settings);
+        rawSelected = await retrieveRawExcerpts(settings, memoryData, queryText, { ...options, details: rawDetails });
+        if (JSON.stringify(settings) !== config) return [];
+        sampledIndexes = sampledRawIndexes(settings, memoryData, options);
+        if (!sampledIndexes.length) {
+            if (Array.isArray(options.details)) options.details.push(...rawDetails);
+            return rawSelected;
+        }
     }
     const activeL0Ids = new Set((memoryData.levels[0] || []).map(item => item.id));
     const retrievalFocus = String(options.focusQuery || queryText).toLowerCase();
@@ -3813,7 +3980,9 @@ export async function retrieveRelevantArchivedMemories(settings, memoryData, que
     const names = [];
     const namePairs = [];
     const stateMatchChecks = [];
-    for (const [name, character] of Object.entries(memoryData.stateLedger?.characters || {})) {
+    const generationEnd = options.generationEnd ?? Infinity;
+    const ledger = getStateLedgerAtMessage(memoryData, generationEnd).ledger;
+    for (const [name, character] of Object.entries(ledger.characters || {})) {
         const aliases = [...characterAliases(name, character)];
         if (characterMentionedInQuery(name, character, retrievalFocus, retrievalIntent.addressing)) {
             const lowerAliases = [];
@@ -3831,19 +4000,57 @@ export async function retrieveRelevantArchivedMemories(settings, memoryData, que
             }
         }
     }
-    const candidates = memoryData.archivePool.filter(item => {
-        if (activeL0Ids.has(item.id) || item.endMessageId > options.generationEnd
-            || (options.rawStart > 0 && item.endMessageId >= options.rawStart)) return false;
+    const expanded = [focus, ...new Set(names)].join(' ');
+    const graphByEnd = new Map();
+    const addGraph = (record, terms) => {
+        const matches = terms.filter(term => typeof term === 'string' && term.length >= 2 && expanded.includes(term.toLowerCase()));
+        if (!matches.length) return;
+        const previous = graphByEnd.get(record.endMessageId) || new Set();
+        for (const term of matches) previous.add(term);
+        graphByEnd.set(record.endMessageId, previous);
+    };
+    const graphScene = { query: expanded, storyTime: ledger.time };
+    const narrativeHits = cachedRecallNarrative(memoryData.archivePool, { generationEnd, scene: graphScene, characters: ledger.characters, includeSourceNote: true });
+    for (const group of cachedNarrativeGroups(memoryData.archivePool, generationEnd, memoryData.archivePool, ledger.characters)) {
+        const record = group.records.at(-1), note = record.note;
+        if (note.visibility === 'public' && narrativeHits.some(hit => hit.sourceNote === note)) {
+            addGraph(record, [note.name, note.topic, ...note.tags]);
+        }
+    }
+    for (const record of recallPlaces(cachedBuildPlaceAtlas(memoryData.archivePool, generationEnd), expanded)) {
+        if (!record.note.stateKey || record.isCurrent) addGraph(record, [record.note.name, ...record.note.aliases]);
+    }
+    const relationships = cachedBuildRelationshipIndex(memoryData.archivePool, ledger.characters, { generationEnd });
+    for (const edge of relationships.edges.values()) {
+        const record = edge.latest;
+        if (record.note.visibility === 'public' && (record.sourceVisibility === undefined || record.sourceVisibility === 'public')) {
+            addGraph(record, [record.note.topic]);
+        }
+    }
+    const queryBigrams = extractBigramsAndTokens(expanded);
+    const candidateSet = selectLexicalArchiveCandidates(memoryData.archivePool, queryBigrams);
+    if (graphByEnd.size) for (const item of memoryData.archivePool) {
+        if (graphByEnd.has(item?.endMessageId)) candidateSet.add(item);
+    }
+    const candidates = [...candidateSet].filter(item => {
+        if (!item || item.visibility && item.visibility !== 'public' || !hasSummaryFacts(item)
+            || !Number.isInteger(item.startMessageId) || item.startMessageId < 0
+            || !Number.isInteger(item.endMessageId) || item.endMessageId < item.startMessageId
+            || activeL0Ids.has(item.id) || item.endMessageId > generationEnd
+            || item.endMessageId >= (options.rawStart ?? Infinity)) return false;
+        if (sampledIndexes && (!sampledIndexes.some(idx => idx >= item.startMessageId && idx <= item.endMessageId)
+            || !rawSummarySourceIsCurrent(settings, memoryData, item, options))) return false;
         if (!retrievalIntent.current || !stateMatchChecks.length) return true;
         const itemEndRound = parseRoundRange(item.roundRange).end;
         const itemText = String(item.text || '').toLowerCase();
         return !stateMatchChecks.some(check =>
             check.factRound > itemEndRound && check.aliases.some(alias => itemText.includes(alias))
         );
-    });
-    if (!candidates.length) return [];
-    const expanded = [focus, ...new Set(names)].join(' ');
-    const queryBigrams = extractBigramsAndTokens(expanded);
+    }).sort((a, b) => a.startMessageId - b.startMessageId || a.endMessageId - b.endMessageId);
+    if (!candidates.length) {
+        if (Array.isArray(options.details)) options.details.push(...rawDetails);
+        return rawSelected;
+    }
     const scored = candidates.map(item => {
         let score = 0;
         const reasons = [];
@@ -3852,6 +4059,11 @@ export async function retrieveRelevantArchivedMemories(settings, memoryData, que
         const itemText = String(item.text || '').toLowerCase();
         const aliasPair = namePairs.find(([, lower]) => itemText.includes(lower));
         if (aliasPair) { score += 0.25; reasons.push('人物别名：' + aliasPair[0]); }
+        const uniqueGraph = [...(graphByEnd.get(item.endMessageId) || [])];
+        if (uniqueGraph.length) {
+            score += Math.min(2, uniqueGraph.length) * 0.2;
+            reasons.push('图谱关联：' + uniqueGraph.slice(0, 3).join('、'));
+        }
         const tokens = getMemorySearchTokens(item);
         let overlap = 0;
         for (const token of queryBigrams) if (tokens.has(token)) overlap++;
@@ -3860,17 +4072,28 @@ export async function retrieveRelevantArchivedMemories(settings, memoryData, que
         if (lexical >= 0.2) reasons.push('原文词语相近');
         return { item, score, reason: reasons.join('；') || '话题词语相关' };
     });
-    scored.sort((a, b) => b.score - a.score || numOr(b.item.endMessageId, parseRoundRange(b.item.roundRange).end) - numOr(a.item.endMessageId, parseRoundRange(a.item.roundRange).end));
-    const topK = Math.min(20, Math.max(1, numOr(settings.retrievalTopK, 3)));
+    const rawScores = new Map(rawDetails.map(detail => [detail.id, detail]));
+    scored.push(...rawSelected.map(item => ({ item, ...rawScores.get(item.id) })));
+    scored.sort((a, b) => b.score - a.score || numOr(b.item.endMessageId, b.item.messageId ?? parseRoundRange(b.item.roundRange).end)
+        - numOr(a.item.endMessageId, a.item.messageId ?? parseRoundRange(a.item.roundRange).end));
+    const topKValue = settings.retrievalTopK;
+    const topK = Math.min(20, Math.max(1, topKValue == null || typeof topKValue === 'string' && !topKValue.trim()
+        ? 3 : numOr(topKValue, 3)));
     const selected = [];
     const exactTexts = new Set();
+    const bounds = item => item.isRaw ? [item.messageId, item.messageId] : [item.startMessageId, item.endMessageId];
     for (const result of scored) {
         if (result.score < 0.12 || selected.length >= topK) break;
         const text = String(result.item.text || '').replace(/\s+/g, '').toLowerCase();
-        if (exactTexts.has(text)) continue;
+        const [start, end] = bounds(result.item);
+        if (exactTexts.has(text) || selected.some(item => {
+            const [otherStart, otherEnd] = bounds(item);
+            return start <= otherEnd && otherStart <= end;
+        })) continue;
         exactTexts.add(text);
         selected.push(result.item);
-        if (Array.isArray(options.details)) options.details.push({ id: result.item.id, roundRange: result.item.roundRange, score: result.score, reason: result.reason });
+        const reason = sampledIndexes && !result.item.isRaw ? '向量淘汰回退；' + result.reason : result.reason;
+        if (Array.isArray(options.details)) options.details.push({ id: result.item.id, roundRange: result.item.roundRange, score: result.score, reason });
     }
     return selected;
 }
@@ -3921,7 +4144,9 @@ export function buildInjectedMemoryPrompt(
     const loaded = options.loadedCharacters && new Set(options.loadedCharacters);
     const onScene = new Set(options.sceneCharacters || []);
     const primaryKey = todoViewerId(chars, primaryName);
-    const limitedEntries = loaded ? entries.filter(([name, info]) => name === primaryKey || info.present !== false || loaded.has(name))
+    const roleplayKeys = new Set((Array.isArray(options.roleplayNames) ? options.roleplayNames : [])
+        .map(name => todoViewerId(chars, name)).filter(key => key && Object.hasOwn(chars, key)));
+    const limitedEntries = loaded ? entries.filter(([name, info]) => name === primaryKey || roleplayKeys.has(name) || info.present !== false || loaded.has(name))
         : entries;
     for (const [name, original] of limitedEntries) {
         if (!original) continue;
@@ -3940,7 +4165,7 @@ export function buildInjectedMemoryPrompt(
         const placed = (info.placedItems || []).length > 0
             ? `\n    - 放置物品（稳定名称：位置与当前状态）: ${info.placedItems.join("; ")}`
             : "";
-        const view = primaryKey && name === primaryKey && info.viewTarget && info.viewTargetVisible !== false
+        const view = (name === primaryKey || roleplayKeys.has(name)) && info.viewTarget && info.viewTargetVisible !== false
             ? `\n    - 私下所见（第 ${info.viewSeenRound || "?"} 轮，仅此角色知晓，严禁外传）: ${info.viewTarget}`
             : "";
         const displayName = characterDisplayName(name, info);
@@ -3953,8 +4178,9 @@ export function buildInjectedMemoryPrompt(
             : options.worldSimulation ? "（归档时离场，场外活动可继续发展）" : "（暂离场）";
         const characterIdentity = options.includeGrowthIdentity
             ? `\n    - 账本人物键（更新时沿用）: ${identityJson(name)}` : "";
-        const growthText = formatGrowthRecall(info, chars, { name, primaryKey, sceneCharacters: onScene,
-            contextText: options.contextText, includeGrowthIdentity: options.includeGrowthIdentity });
+        const growthText = formatGrowthRecall(info, chars, { name, primaryKey, roleplayKeys, sceneCharacters: onScene,
+            contextText: options.contextText, includeGrowthIdentity: options.includeGrowthIdentity,
+            currentRound: numOr(options.currentRound, numOr(options.snapshotRound, 0)) });
 
         charBlocks.push({
             primary: name === primaryKey,
@@ -3990,14 +4216,17 @@ export function buildInjectedMemoryPrompt(
             MAX_MEMORY_LEVEL,
         ),
     );
-    const farHistoryText = sanitizeSummaryFlourish(memoryData.farHistory?.text, Infinity);
-    if (farHistoryText) {
+    const farSegments = memoryData.farHistory?.segments?.length
+        ? normalizeFarHistory(memoryData.farHistory).segments : [memoryData.farHistory];
+    for (const segment of farSegments) {
+        const text = sanitizeSummaryFlourish(segment?.text, Infinity);
+        if (!text) continue;
         timelineItems.push({
-            text: farHistoryText,
+            text,
             level: -1,
             anchor: false,
-            orderStart: numOr(memoryData.farHistory?.earliestRound, 0),
-            orderEnd: numOr(memoryData.farHistory?.latestRound, 0),
+            orderStart: numOr(segment?.earliestRound, 0),
+            orderEnd: numOr(segment?.latestRound, 0),
         });
     }
 
@@ -4243,12 +4472,9 @@ export function invalidateDerivedSummariesInRange(memoryData, fromRound, toRound
         changed = true;
     }
 
-    const farRange = {
-        start: Math.max(0, numOr(memoryData.farHistory?.earliestRound, 0)),
-        end: Math.max(0, numOr(memoryData.farHistory?.latestRound, 0)),
-    };
-    if (memoryData.farHistory?.text && farRange.end >= from && farRange.start <= to) {
-        memoryData.farHistory = { text: "", earliestRound: 0, latestRound: 0, updatedAt: 0 };
+    const retainedFarHistory = invalidateFarHistoryRange(memoryData.farHistory, from, to);
+    if (JSON.stringify(retainedFarHistory) !== JSON.stringify(memoryData.farHistory)) {
+        memoryData.farHistory = retainedFarHistory;
         changed = true;
     }
     const fadedEarliest = numOr(memoryData.fadedHistory?.earliestRound, 0);
@@ -4454,7 +4680,10 @@ export async function backfillExistingChatHistory(
                 for (let index = turnWindow.userMessageIndex; index >= 0 && index < turn.idx; index++) {
                     if (!chatMessages[index]?.is_user) continue;
                     const text = cleanMessageText(readPromptText(index), settings.targetContentTags, settings.customStripTags);
-                    if (text) turnParts.push('【' + safeUserName + '】：\n' + text);
+                    if (text) {
+                        const msgUserName = String(chatMessages[index].name || safeUserName).slice(0, 200);
+                        turnParts.push('【' + msgUserName + '】：\n' + text);
+                    }
                 }
                 const aClean = cleanMessageText(readPromptText(turn.idx), settings.targetContentTags, settings.customStripTags);
                 if (aClean) {
@@ -4465,10 +4694,14 @@ export async function backfillExistingChatHistory(
             }
             if (batchMsgs.length) {
                 onProgress?.(i + 1, l0Groups.length, roundNumber);
+                const dialogueText = batchMsgs.join("\n\n");
+                const hostContext = typeof options.hostContextForBatch === "function"
+                    ? options.hostContextForBatch(dialogueText)
+                    : "";
                 const result = await summarizeSingleTurn(settings, memoryData, {
                     roundNumber, startRound: firstTurn.round, endRound: roundNumber,
                     startMessageId: firstTurn.window.startMessageId, endMessageId: msgIdx,
-                    userName: safeUserName, charName: safeCharName, dialogueText: batchMsgs.join("\n\n"),
+                    userName: safeUserName, charName: safeCharName, dialogueText, hostContext,
                     onRetry: typeof onRetry === "function" ? (attempt, total, error) => onRetry(attempt, total, error, roundNumber) : null,
                     shouldCommit: () => !signal?.aborted && !(typeof shouldAbort === "function" && shouldAbort())
                         && (typeof shouldCommitTurn !== "function" || shouldCommitTurn())

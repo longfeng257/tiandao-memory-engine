@@ -123,6 +123,34 @@ test('an item transfer updates both holders and an unrelated character remains i
     assert.equal(next.characters.乙.location, '城门');
 });
 
+test('cross-character item ownership rejects add-only duplicates and incomplete transfers atomically', () => {
+    for (const changes of [
+        { 乙: { inventoryAdd: ['铜钥匙'] } },
+        { 甲: {}, 乙: { inventoryAdd: ['铜钥匙'] } },
+    ]) {
+        const memory = fixture();
+        memory.stateLedger.characters.乙 = { location: '城门', inventory: ['信件'], removedItemsLock: [] };
+        const before = JSON.stringify(memory.stateLedger);
+        assert.throws(() => applyStateChanges(memory.stateLedger, patch({ characters: changes }), 1), /转交|归属/);
+        assert.equal(JSON.stringify(memory.stateLedger), before);
+    }
+});
+
+test('ambiguous legacy owners cannot be transferred, while unrelated edits preserve legacy duplicates', () => {
+    const memory = fixture();
+    memory.stateLedger.characters.乙 = { location: '城门', inventory: ['信件'], removedItemsLock: [] };
+    memory.stateLedger.characters.丙 = { location: '北城', inventory: ['铜钥匙'], removedItemsLock: [] };
+    const before = JSON.stringify(memory.stateLedger);
+    const unrelated = applyStateChanges(memory.stateLedger, patch({ characters: { 乙: { location: '南门' } } }), 1);
+    assert.equal(unrelated.characters.乙.location, '南门');
+    assert.equal(JSON.stringify(memory.stateLedger), before);
+    assert.throws(() => applyStateChanges(memory.stateLedger, patch({ characters: {
+        甲: { inventoryRemove: ['铜钥匙'] }, 丙: { inventoryRemove: ['铜钥匙'] }, 乙: { inventoryAdd: ['铜钥匙'] },
+    } }), 1), /持有人不唯一/);
+    assert.equal(JSON.stringify(memory.stateLedger), before);
+});
+
+
 test('placed items move atomically with carried items and survive state snapshots', () => {
     const memory = fixture();
     ensureLiveStateStorage(memory);

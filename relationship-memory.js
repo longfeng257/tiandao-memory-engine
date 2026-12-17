@@ -1,4 +1,5 @@
 import { characterDisplayName, isGenericCharacterAlias } from './character-memory.js';
+import { buildEvidenceView, publicEvidenceText } from './evidence-view.js';
 
 export const RELATION_KINDS = Object.freeze({ debt: '债务', promise: '承诺', attitude: '态度',
     family: '亲属', allegiance: '隶属', other: '其他关系' });
@@ -52,7 +53,10 @@ export function normalizeRelationNotes(value, { sourceText, characters, strict =
             || !raw.knownBy.every(usableName)) { invalid(); continue; }
         const from = raw.from.trim(), to = raw.to.trim(), evidence = raw.evidence.trim();
         const knownBy = [...new Set(raw.knownBy.map(name => name.trim()))];
-        if (sourceText !== undefined && (!sourceText.includes(evidence) || ![from, to, ...knownBy].every(name => sourceText.includes(name)))) continue;
+        const evidenceSource = sourceText === undefined ? undefined
+            : raw.visibility === 'public' ? publicEvidenceText(sourceText) : buildEvidenceView(sourceText).text;
+        if (sourceText !== undefined && (!evidenceSource.includes(evidence)
+            || ![from, to, ...knownBy].every(name => evidenceSource.includes(name)))) continue;
         // A model supplies story names only. The plugin owns identity keys, taken from the ledger at this L0.
         const fromKey = fromModel || raw.fromKey === undefined ? personKey(owners, from) : raw.fromKey;
         const toKey = fromModel || raw.toKey === undefined ? personKey(owners, to) : raw.toKey;
@@ -110,7 +114,7 @@ export function buildRelationshipIndex(archive, characters = {}, { generationEnd
     for (const entry of sources) for (const note of entry.relationNotes) {
         const from = archivePersonKey(characters, owners, note.fromKey ?? note.from);
         const to = archivePersonKey(characters, owners, note.toKey ?? note.to);
-        add({ note, roundRange: entry.roundRange, endMessageId: entry.endMessageId }, from, to, 'archive');
+        add({ note, roundRange: entry.roundRange, endMessageId: entry.endMessageId, sourceVisibility: entry.visibility }, from, to, 'archive');
     }
     // Existing relationship growth has no reliable audience metadata. It is a player-facing view only.
     if (includeGrowth) for (const [from, info] of Object.entries(characters)) {

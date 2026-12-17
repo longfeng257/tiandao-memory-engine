@@ -47,23 +47,27 @@ import {
     getRuntimeDiagnostics,
     sanitizeSummaryFlourish,
     resolveStateUpdateMode, getStateLedgerCursor, getStateLedgerAtMessage, ensureLiveStateStorage,
-    recordStateLedger, applyStateChanges, extractStateChanges, normalizeCharacterAppearance, formatWearText, formatRemovedItem, formatGrowthTimeline, characterDisplayName, todoViewerId, isTodoActive, isTodoKnown, isTodoInvolved,
+    recordStateLedger, applyStateChanges, extractStateChanges, normalizeCharacterAppearance, formatWearText, formatRemovedItem, formatGrowthTimeline, characterDisplayName, todoViewerId, normalizeTodoList, isTodoActive, isTodoInvolved,
+    collectHostBackgroundContext, recordActivatedWorldInfo,
     embedArchivedRawVectors, rawVectorMemoryActive, getRawVectorStats, getEmbeddingVectors, extractLongTermFacts,
 } from "./memory-engine.js";
 import { getActiveFacts, editFact, deleteFact, buildFactSource, acceptFactCandidate, removeFactCandidate } from "./long-term-memory.js";
-import { PLACE_KINDS, buildPlaceAtlas, normalizePlaceNotes, placeHistory } from './place-memory.js';
-import { RELATION_KINDS, buildRelationshipIndex, outgoingRelationships, normalizeRelationNotes } from './relationship-memory.js';
-import { WORLD_MODES, resolveWorldMode, normalizeWorldNotes, worldStoryRecords, currentWorldThreads, worldEvolutionDetails } from './world-story.js';
+import { PLACE_KINDS, normalizePlaceNotes, placeHistory } from './place-memory.js';
+import { RELATION_KINDS, outgoingRelationships, normalizeRelationNotes } from './relationship-memory.js';
+import { WORLD_MODES, resolveWorldMode, normalizeWorldNotes, currentWorldThreads, worldEvolutionDetails } from './world-story.js';
+import { cachedBuildPlaceAtlas, cachedBuildRelationshipIndex, cachedWorldStoryRecords } from './archive-index-cache.js';
 import { retrieveLongTermFacts, embedLongTermFactVectors, pruneFactVectors, getFactVectorStats } from "./fact-vectors.js";
 import { readMainResponseState, stripStateUpdateMessage } from "./state-protocol.js";
 import { loadHostPromptProcessor, createPromptTextReader, preparePromptHistory } from "./host-prompt.js";
 import { bindCoreHistory, buildChatHistoryReplacement, buildHistoryCoverage, contextualRetrievalQuery } from "./history-builder.js";
 import { createSummaryTaskGate } from "./task-gate.js";
+import { createDebouncedTask } from './debounced-task.js';
 import { createRecoveryPoint, appendRecoveryPoint, restoreRecoveryPoint, recoveryChatSignature } from "./recovery-store.js";
 import { createMemoryBackup, parseMemoryBackup, MAX_IMPORT_FILE_BYTES } from "./memory-backup.js";
 import { saveAndVerifyChatMetadata, saveAndVerifyChatMessages, readPersistedFields, readPersistedMessageVisibility, CHAT_PERSISTENCE_STATUS } from "./host-persistence.js";
 import { reconcileNativeVisibility, rollbackNativeVisibility, visibilitySnapshot, visibilityRanges } from "./native-visibility.js";
 
+import { hostRoleplayNames } from './roleplay-context.js';
 import { clearDryRunPrompts, publishDryRunPrompts } from "./prompt-bridge.js";
 import { buildWidgetMarkup } from "./widget-template.js";
 import { normalizeNarrativeNotes } from './narrative-memory.js';
@@ -221,12 +225,13 @@ function deletePendingSave(metadata, pending) {
 
 function retainPendingSummarySave(key, target, pending) {
     const { before, ...draft } = pending;
-    pendingSummarySaves.set(key, { ...draft, key, target, kind: ['merge', 'facts', 'cleanup'].includes(pending.kind) ? pending.kind : 'summary',
+    pendingSummarySaves.set(key, { ...draft, key, target, kind: ['merge', 'facts', 'cleanup', 'reorganize'].includes(pending.kind) ? pending.kind : 'summary',
         baseMemory: buildMemoryUpdateBaseline(before) });
 }
 
 function pendingSaveDescription(pending) {
     if (pending.kind === 'cleanup') return '旧档梳理结果';
+    if (pending.kind === 'reorganize') return '第 ' + pending.roundNumber + ' 轮状态';
     return pending.kind === 'facts' ? '第 ' + pending.roundRange + ' 轮长期事实'
         : pending.kind === 'merge' ? '高层合并结果'
         : '第 ' + pending.roundRange + ' 轮' + (pending.kind === 'state' ? '状态' : '摘要');
@@ -305,7 +310,7 @@ async function retryPendingSummarySave() {
                 if (pending.recoveryDraft && JSON.stringify(captureRecoveryMetadata(metadata)) === JSON.stringify(pending.recoveryDraft)) {
                     applyRecoveryMetadata(metadata, recoveryBefore);
                 }
-                if (!stateOnly && !['merge', 'cleanup'].includes(pending.kind) && canRetry) {
+                if (!stateOnly && !['merge', 'cleanup', 'reorganize'].includes(pending.kind) && canRetry) {
                     target.lastSummaryError = { message: '摘要已生成，等待重试保存：' + String(error.message || error), roundNumber: pending.roundNumber, at: Date.now() };
                 } else if (!canRetry) deletePendingSave(metadata, pending);
                 if (originalIsActive() && canRetry) updateStatusBar('❌ 保存仍未成功，生成结果已保留；可再次重试保存', true);
@@ -316,7 +321,7 @@ async function retryPendingSummarySave() {
         });
         recoveryBusy = false;
         if (saved && originalIsActive()) {
-            if (pending.kind !== 'cleanup') scheduleFactVectorSync(ctx, target);
+            if (!['cleanup', 'reorganize'].includes(pending.kind)) scheduleFactVectorSync(ctx, target);
             if (rawSyncRange) runRawVectorSync(chat, target, rawSyncRange);
             updateStatusBar('✅ ' + pendingSaveDescription(pending) + '已保存；本次没有调用总结 API');
             await refreshPromptInjection('', { skipRetrieval: true }).catch(() => {});
@@ -436,20 +441,28 @@ async function saveReplacementMemory(checkpoint, memory) {
     });
 }
 
-function captureMemoryRollbackGuard(metadata) {
+function captureMemoryRollbackGuard(metadata, { allowDetachedRollback = false } = {}) {
     const ctx = getSTContext();
     const memory = metadata.tiandao_memory;
-    const baseline = buildMemoryUpdateBaseline(memory);
+    // Invalid legacy data must still be replaceable/clearable. Compare its exact raw
+    // contents when strict normalization rejects; never repair or truncate the live value.
+    const snapshot = () => {
+        try { return JSON.stringify(['normalized', buildMemoryUpdateBaseline(memory)]); }
+        catch (_) { return JSON.stringify(['raw', memory]); }
+    };
+    const baseline = snapshot();
     const signature = recoveryChatSignature(ctx.chat || []);
     return () => {
         const current = getSTContext();
-        const chat = (current.chatMetadata || window.chat_metadata) === metadata ? current.chat : ctx.chat;
-        return metadata.tiandao_memory === memory && buildMemoryUpdateBaseline(memory) === baseline
-            && recoveryChatSignature(chat || []) === signature;
+        const attached = (current.chatMetadata || window.chat_metadata) === metadata;
+        const chat = attached ? current.chat : ctx.chat;
+        // Detached metadata still owns its memory when the host reuses the old chat array.
+        return metadata.tiandao_memory === memory && snapshot() === baseline
+            && ((allowDetachedRollback && !attached) || recoveryChatSignature(chat || []) === signature);
     };
 }
 
-async function saveCheckpointedEdit(checkpoint, apply, rollback) {
+async function saveCheckpointedEdit(checkpoint, apply, rollback, { allowDetachedRollback = false } = {}) {
     const ctx = getSTContext(), metadata = checkpoint.metadata;
     const isUnchanged = captureMemoryRollbackGuard(metadata);
     recoveryBusy = true;
@@ -461,7 +474,7 @@ async function saveCheckpointedEdit(checkpoint, apply, rollback) {
                 if (checkpoint.stage && !checkpoint.stage()) throw new Error('无法建立当前聊天的恢复点，本次修改未保存');
                 apply();
                 // A later native edit must survive an older save failure, even after an empty replacement.
-                canRollback = captureMemoryRollbackGuard(metadata);
+                canRollback = captureMemoryRollbackGuard(metadata, { allowDetachedRollback });
                 await persistChatMemory(ctx, metadata, captureChatSaveIdentity(ctx, metadata));
             } catch (error) {
                 try { if (canRollback()) rollback(); }
@@ -674,9 +687,7 @@ function scheduleChatSave() {
 
 function enqueueBackgroundSummary(task, label = "自动归档") {
     summaryQueue = summaryQueue
-        .then(async () => {
-            await task();
-        })
+        .then(() => task())
         .catch(error => {
             console.error(`[溯微] ${label}失败:`, error?.code || error?.status || "unknown");
             updateStatusBar(`❌ ${error.message || label + "失败"}`, true);
@@ -1361,7 +1372,8 @@ async function refreshPromptInjection(customQuery = "", options = {}) {
     const canUseTools = Boolean(ctx.isToolCallingSupported?.());
     const needsRetrieval = settings.longTermMemory || (settings.enableRetrieval && !options.skipRetrieval);
     if (!options.coreChat) syncHiddenMessagesState({ generationType: options.generationType, restoreOnly: Boolean(options.rawOnly) });
-    const coreChat = options.coreChat || preparePromptHistory(fullChat, await loadHostPromptProcessor(ctx), options.generationType, canUseTools);
+    const promptTextProcessor = await loadHostPromptProcessor(ctx);
+    const coreChat = options.coreChat || preparePromptHistory(fullChat, promptTextProcessor, options.generationType, canUseTools);
     if (!isCurrentChat(chatKey) || requestEpoch !== summaryEpoch || loadEpoch !== chatLoadEpoch || scopeKey !== getStateSaveKey(getSTContext()) || currentMemoryReference(ctx) !== memoryData) return null;
     const bound = options.bound || bindCoreHistory(coreChat, fullChat, canUseTools);
     const generationEnd = bound.reduce((end, item) => Number.isInteger(item.sourceIndex) ? Math.max(end, item.sourceIndex) : end, -1);
@@ -1369,6 +1381,14 @@ async function refreshPromptInjection(customQuery = "", options = {}) {
     const historySettings = options.rawOnly ? { ...settings, autoHideOldMessages: false } : settings;
     const roundIndex = getCachedRoundIndex(fullChat, settings.includeNativeHidden);
     const coverage = buildHistoryCoverage(planningMemory, fullChat, historySettings, { generationEnd, canUseTools, roundIndex });
+    const hasContextBudget = Number.isFinite(Number(options.contextSize)) && Number(options.contextSize) >= 1024;
+    const rawFallbackReader = hasContextBudget ? createPromptTextReader(fullChat, promptTextProcessor, options.generationType,
+        settings.includeNativeHidden, canUseTools) : null;
+    const rawFallbackFactory = rawFallbackReader ? () => [...coverage.hiddenIndexes].flatMap(index => {
+        const message = fullChat[index];
+        const mes = message && rawFallbackReader(index);
+        return mes ? [{ sourceIndex: index, message: { ...message, mes } }] : [];
+    }) : null;
     // Query exactly the host's outgoing source, including swipe removal and other extensions' filtering.
     const latestQuery = customQuery || buildLatestUserQuery(coreChat, settings);
     const sceneSources = bound.slice(-8).filter(item => Number.isInteger(item.sourceIndex)
@@ -1407,6 +1427,7 @@ async function refreshPromptInjection(customQuery = "", options = {}) {
     if (settingsSignature !== JSON.stringify(getSettings())) return null;
     const plan = buildChatHistoryReplacement(getPlanningMemory(ctx, memoryData), fullChat, coreChat, options.rawOnly ? { ...settings, autoHideOldMessages: false } : settings, retrieved, ctx.name1 || "", {
         explicitQuery: Boolean(customQuery),
+        roleplayNames: hostRoleplayNames(ctx, options.generationType),
         sceneQuery: latestQuery,
         placeQuery: settings.placeMemory === true ? latestQuery : '',
         relationshipQuery: settings.relationshipMemory === true ? latestQuery : '',
@@ -1414,13 +1435,15 @@ async function refreshPromptInjection(customQuery = "", options = {}) {
             confirmedMemories.get(ctx.chatMetadata || window.chat_metadata) || memoryData,
             generationEnd - (['continue', 'impersonate'].includes(options.generationType) ? 1 : 0)).ledger : undefined,
         bound, generationEnd, facts, generationType: options.generationType, canUseTools, roundIndex: getCachedRoundIndex(fullChat, settings.includeNativeHidden), retrievalDetails,
+        contextSize: options.contextSize, rawFallbackFactory,
     });
     if (options.coreChat) {
         const present = new Set((options.bound || bindGenerationHistory(coreChat, fullChat, ctx)).map(item => item.sourceIndex));
+        const restored = new Set(plan.restoredRawIndexes || []);
         const omitted = generationSetup?.key === scopeKey && generationSetup.loadEpoch === loadEpoch ? generationSetup.hiddenMessages : null;
         for (let index = plan.rawStart; index <= plan.generationEnd; index++) {
             const message = fullChat[index];
-            if ((message?.extra?.tiandao_hidden || omitted?.has(message)) && !present.has(index)) {
+            if ((message?.extra?.tiandao_hidden || omitted?.has(message)) && !present.has(index) && !restored.has(index)) {
                 throw new Error("原文窗口在宿主过滤后发生变化，已停止本次生成，请重新发送以保留完整原文");
             }
         }
@@ -1464,6 +1487,12 @@ function renderInjectionPreview() {
             + " · 原文 " + preview.rawMessages + " 条 ~" + preview.rawTokens + "tk"
             + " / 记忆 " + preview.memoryMessages + " 条 ~" + preview.memoryTokens + "tk"
             + " · 合计 ~" + preview.tokens + "tk（估算）"
+            + (preview.budget?.source === 'host contextSize'
+                ? " · 自适应软目标 " + preview.budget.limitTokens + "tk（宿主容量估算）"
+                : " · 上下文容量未知，本次未自动省略记忆")
+            + (preview.omitted?.length ? " · 预算省略：" + preview.omitted.map(item =>
+                item.kind + (item.roundRange ? ' 第 ' + item.roundRange + ' 轮' : '')).join('、') : '')
+            + (preview.budget?.overflowTokens > 0 ? " · 原文/必要内容超软目标 " + preview.budget.overflowTokens + "tk，未裁剪原文" : '')
             + (preview.sceneSummary ? ' · ' + preview.sceneSummary : '')
             + (preview.retrieval?.length ? " · 召回：" + preview.retrieval.map(item => "第 " + item.roundRange + " 轮（" + item.reason + "）").join("；") : "")
         : "聊天记录区块预览，不含角色卡与其他预设，查看不调用 API。";
@@ -1479,6 +1508,18 @@ function clonePlainData(value) {
         } catch (_) { /* 含不可克隆属性时回退 JSON 序列化 */ }
     }
     return JSON.parse(JSON.stringify(value));
+}
+
+function buildSummaryHostContext(ctx, settings, memoryData, dialogueText = "", charName = "") {
+    const knownCharacterNames = Object.entries(memoryData?.stateLedger?.characters || {})
+        .flatMap(([key, info]) => [key, info?.canonicalName, ...(Array.isArray(info?.aliases) ? info.aliases : [])])
+        .filter(Boolean);
+    return collectHostBackgroundContext(ctx, settings, {
+        scopeKey: getStateSaveKey(ctx),
+        dialogueText,
+        charName,
+        knownCharacterNames,
+    });
 }
 
 async function buildL0GroupSummaryInput(chat, turns, settings, ctx) {
@@ -1513,7 +1554,7 @@ async function buildL0GroupSummaryInput(chat, turns, settings, ctx) {
             const userText = cleanMessageText(readPromptText(index), settings.targetContentTags, settings.customStripTags);
             if (userText) {
                 evidenceTexts.push(userText);
-                lines.push(`【${userName}】：\n${userText}`);
+                lines.push(`【${chat[index].name || userName}】：\n${userText}`);
             }
         }
         const aiText = cleanMessageText(readPromptText(turn.idx), settings.targetContentTags, settings.customStripTags);
@@ -1530,6 +1571,7 @@ async function buildL0GroupSummaryInput(chat, turns, settings, ctx) {
     const first = validTurns[0];
     const last = validTurns.at(-1);
     const firstWindow = first.window || getRoundMessageWindow(chat, first.idx, settings.includeNativeHidden);
+    const dialogueText = blocks.join("\n\n");
     return {
         roundNumber: last.round,
         startRound: first.round,
@@ -1539,7 +1581,8 @@ async function buildL0GroupSummaryInput(chat, turns, settings, ctx) {
         userName,
         charName,
         evidenceTexts,
-        dialogueText: blocks.join("\n\n"),
+        dialogueText,
+        hostContext: buildSummaryHostContext(ctx, settings, currentMemoryReference(ctx), dialogueText, charName),
     };
 }
 
@@ -1875,7 +1918,7 @@ function bindGenerationHistory(core, fullChat, ctx = getSTContext()) {
     return bindCoreHistory(core, fullChat, canUseTools, sources);
 }
 
-globalThis.tiandaoMemoryInterceptor = async function (chat, _contextSize, abort, type) {
+globalThis.tiandaoMemoryInterceptor = async function (chat, contextSize, abort, type) {
     const ctx = getSTContext();
     const chatKey = getChatKey();
     try {
@@ -1901,7 +1944,7 @@ globalThis.tiandaoMemoryInterceptor = async function (chat, _contextSize, abort,
         if (settings.summarizeTiming === "on_next_send" && shouldSettleBeforeGeneration(type)) {
             schedulePendingTurnsBeforeGeneration(fullChat, type);
         }
-        const plan = await refreshPromptInjection("", { coreChat: chat, bound, generationType: type });
+        const plan = await refreshPromptInjection("", { coreChat: chat, bound, generationType: type, contextSize });
         if (!plan || !isCurrentChat(chatKey)) {
             abort?.(true);
             return;
@@ -1927,7 +1970,8 @@ function sameFarHistory(left, right) {
     return left.text === right.text
         && left.earliestRound === right.earliestRound
         && left.latestRound === right.latestRound
-        && left.updatedAt === right.updatedAt;
+        && left.updatedAt === right.updatedAt
+        && JSON.stringify(left.segments || []) === JSON.stringify(right.segments || []);
 }
 
 function getPlanningMemory(ctx, memory) {
@@ -2380,6 +2424,159 @@ function enqueueLiveStateUpdates(chat, upToIndex, options = {}) {
     }, "状态同步");
 }
 
+async function reorganizeCurrentRoundState() {
+    flushSettingInputs();
+    if (!canOrganizeStoryMemory()) return false;
+    if (getPendingSummarySave()) return retryPendingSummarySave();
+    const ctx = getSTContext();
+    if (!isActiveChatContext(ctx) || memoryOperationBusy() || storyEditingKey) {
+        updateStatusBar("请先打开聊天，并等待当前记忆任务或编辑完成", true);
+        return false;
+    }
+    const chat = ctx.chat || [];
+    const settings = getSettings();
+    const turns = getCachedRoundIndex(chat, settings.includeNativeHidden).aiTurns;
+    const latestTurn = turns.at(-1);
+    if (!latestTurn) {
+        updateStatusBar("当前暂无已完成的对话轮次可整理状态", true);
+        return false;
+    }
+    const memory = getChatMemory();
+    const cursor = getStateLedgerCursor(memory);
+    const mode = resolveStateUpdateMode(settings);
+    const catchUp = cursor.endMessageId < latestTurn.idx;
+    if (cursor.endMessageId > latestTurn.idx || (!catchUp && cursor.round !== latestTurn.round)) {
+        updateStatusBar('账本进度与当前聊天不符，已取消重整', true);
+        return false;
+    }
+    const base = getStateLedgerAtMessage(memory, latestTurn.window.startMessageId - 1);
+    const pendingTurns = turns.filter(turn => turn.idx > base.endMessageId && turn.idx <= latestTurn.idx);
+    const firstRound = pendingTurns[0]?.round;
+    const firstGroup = memory.archivePool?.find(entry => entry.level === 0 && entry.endMessageId === latestTurn.idx);
+    if (firstRound !== base.round + 1 || (catchUp && base.round !== cursor.round)
+        || (!catchUp && latestTurn.round > 1 && !base.round && memory.stateSync?.base?.round !== 0
+            && firstGroup?.startMessageId !== turns[0].window.startMessageId)) {
+        updateStatusBar('缺少可用的历史状态快照，已保留当前账本', true);
+        return false;
+    }
+    const paid = mode !== 'main_response';
+    const range = firstRound === latestTurn.round ? String(firstRound) : firstRound + '–' + latestTurn.round;
+    if (paid && !confirm(`重新整理第 ${latestTurn.round} 轮状态账本？
+将基于第 ${base.round} 轮快照，把第 ${range} 轮原文发送到独立 API 提取状态，可能产生费用。保留剧情总结，替换当前状态。`)) return false;
+    const chatKey = getChatKey(ctx);
+    const metadata = ctx.chatMetadata || window.chat_metadata;
+    const saveKey = getStateSaveKey(ctx);
+    const epoch = summaryEpoch;
+    const sourceSignature = recoveryChatSignature(chat.slice(0, latestTurn.idx + 1));
+    const baseline = buildMemoryUpdateBaseline(memory);
+    const settingsSignature = JSON.stringify(settings);
+    const chatLength = chat.length;
+    const active = captureChatSaveIdentity(ctx, metadata);
+    const valid = () => active() && epoch === summaryEpoch && JSON.stringify(getSettings()) === settingsSignature
+        && chat.length === chatLength && buildMemoryUpdateBaseline(memory) === baseline
+        && recoveryChatSignature(chat.slice(0, latestTurn.idx + 1)) === sourceSignature;
+    const stageCheckpoint = prepareRecoveryCheckpoint(`重新整理第 ${latestTurn.round} 轮状态`, memory);
+    if (!stageCheckpoint) return false;
+    return enqueueBackgroundSummary(async () => {
+        if (!valid() || recoveryBusy) return false;
+        const task = await acquireSummaryTask({
+            label: paid ? `重新整理第 ${latestTurn.round} 轮状态` : `重新读取第 ${latestTurn.round} 轮正文状态`,
+            total: 1,
+            canCancel: true,
+        }, valid);
+        if (!task) return false;
+        task.skipFactVectorSync = true;
+        const signal = task.controller.signal;
+        const stateChatToken = markSummaryChat(chatKey);
+        let checkpoint = null;
+        try {
+            updateSummaryTask(task, {
+                current: 1,
+                total: 1,
+                roundNumber: latestTurn.round,
+                detail: paid ? `正在从第 ${base.round} 轮快照重提第 ${latestTurn.round} 轮状态（保留剧情）` : `正在重读第 ${latestTurn.round} 轮正文状态区块`,
+            });
+            let next;
+            if (!paid) {
+                const payload = readMainResponseState(chat[latestTurn.idx]?.mes);
+                if (payload.baseRound !== base.round) throw Error('正文状态与历史快照的基准轮次不匹配，已保留原状态');
+                const sources = chat.slice(base.endMessageId + 1, latestTurn.idx + 1)
+                    .filter(message => message && !message.is_system && !message.extra?.tool_invocations)
+                    .map(message => cleanMessageText(stripStateUpdateMessage(message).mes, settings.targetContentTags, settings.customStripTags));
+                next = applyStateChanges(base.ledger, payload, latestTurn.round, sources);
+            } else {
+                const input = await buildL0GroupSummaryInput(chat, pendingTurns, settings, ctx);
+                if (!input) throw Error('当前轮次没有可提取的有效剧情文本');
+                if (!valid() || signal.aborted) return false;
+                next = await extractStateChanges(settings, base.ledger, { ...input, roundNumber: latestTurn.round }, { baseRound: base.round, signal });
+            }
+            if (!valid() || signal.aborted) return false;
+            const before = clonePlainData(memory);
+            const recoveryBefore = captureRecoveryMetadata(metadata);
+            const sourceFingerprint = buildChatMessageFingerprint([chat[latestTurn.idx]])[0];
+            const draft = clonePlainData(memory);
+            if (catchUp) {
+                if (!recordStateLedger(draft, { endMessageId: latestTurn.idx, roundNumber: latestTurn.round, sourceFingerprint }, next)) {
+                    throw Error('账本进度已变化');
+                }
+            } else {
+                draft.stateLedger = next;
+                if (draft.stateSync) {
+                    const sync = draft.stateSync;
+                    (sync.entries.at(-1) || sync.base).sourceFingerprint = sourceFingerprint;
+                    sync.lastError = null;
+                }
+            }
+            stampLatestL0StateSnapshot(draft);
+            // Active L0 can be a detached copy after loading an older save.
+            const archived = draft.archivePool.find(entry => entry.level === 0 && entry.endMessageId === latestTurn.idx);
+            if (archived?.postStateSnapshot) {
+                if (draft.stateSync) {
+                    archived.stateMessageId = latestTurn.idx;
+                    archived.stateRound = latestTurn.round;
+                }
+                const live = draft.levels[0].find(entry => entry.endMessageId === archived.endMessageId);
+                if (live && live !== archived) {
+                    live.postStateSnapshot = clonePlainData(archived.postStateSnapshot);
+                    if (draft.stateSync) {
+                        live.stateMessageId = archived.stateMessageId;
+                        live.stateRound = archived.stateRound;
+                    }
+                    delete live.postStateDelta;
+                }
+            }
+            checkpoint = deferRecoveryCheckpoint(stageCheckpoint);
+            let applied = false;
+            await saveCheckpointedEdit(checkpoint, () => {
+                if (!valid() || signal.aborted) throw Error('重整已取消或原文已变化');
+                overwriteMemoryData(memory, draft);
+                applied = true;
+            }, () => {
+                if (!applied) return;
+                overwriteMemoryData(memory, before);
+                if (recoveryChatSignature(chat.slice(0, latestTurn.idx + 1)) === sourceSignature || !active()) {
+                    retainPendingSummarySave(saveKey, memory, { kind: 'reorganize', before, draft, signature: sourceSignature,
+                        endMessageId: latestTurn.idx, roundNumber: latestTurn.round, roundRange: range,
+                        recoveryBefore, recoveryDraft: checkpoint.recoveryDraft || recoveryBefore });
+                }
+            }, { allowDetachedRollback: true });
+            await reportSavedMemoryChange(active, checkpoint, `已重新整理第 ${latestTurn.round} 轮状态，剧情总结保持不变`);
+            return true;
+        } catch (error) {
+            if (active() && !signal.aborted && error?.name !== 'AbortError') {
+                updateStatusBar(getPendingSummarySave()?.kind === 'reorganize'
+                    ? '状态已生成，保存未确认；请重试保存，无需再次调用 API'
+                    : '❌ 重新整理本轮状态失败：' + memoryOperationError(error), true);
+            }
+            return false;
+        } finally {
+            unmarkSummaryChat(chatKey, stateChatToken);
+            finishSummaryTask(task);
+            updateFloatingWidgetUI({ forceLedger: true });
+        }
+    }, "重新整理本轮状态");
+}
+
 async function processSingleAiTurn(targetMessageId, isManual = false, options = {}) {
     const settings = getSettings();
     if (recoveryBusy || (!settings.enabled && !isManual)) return false;
@@ -2483,6 +2680,7 @@ async function processSingleAiTurn(targetMessageId, isManual = false, options = 
             userName: summaryInput.userName,
             charName: summaryInput.charName,
             dialogueText: summaryInput.dialogueText,
+            hostContext: summaryInput.hostContext,
             evidenceTexts: summaryInput.evidenceTexts,
             onMergeProgress: progress => {
                 const target = progress.level === 4 ? '远史' : 'L' + progress.level;
@@ -3286,10 +3484,12 @@ function isMobileWidgetViewport() {
         : window.innerWidth <= 600;
 }
 
-function bindWidgetTabs(tabList, onActivate = () => {}) {
+function bindWidgetTabs(tabList, onActivate = () => {}, { onBeforeActivate = null } = {}) {
     const tabs = [...tabList.querySelectorAll('[role="tab"]')];
     const panels = tabs.map(tab => document.getElementById(tab.getAttribute("aria-controls")));
     const activate = index => {
+        const currentIndex = tabs.findIndex(tab => tab.getAttribute("aria-selected") === "true");
+        onBeforeActivate?.(tabs[currentIndex] || null, tabs[index]);
         tabs.forEach((tab, i) => {
             const selected = i === index;
             tab.tabIndex = selected ? 0 : -1;
@@ -3734,6 +3934,8 @@ function initFloatingWidget() {
             mainTabList.querySelector('[aria-selected="true"]').focus({ preventScroll: true });
             updateFloatingWidgetUI();
         } else {
+            saveCurrentWidgetScroll();
+            delete document.getElementById('tiandao_widget_body').dataset.widgetScrollKey;
             closeModelMenu();
             isWidgetExpanded = false;
             widget.classList.remove("tiandao-widget-expanded");
@@ -3780,16 +3982,6 @@ function initFloatingWidget() {
                 const { ledgerReview, recordId } = review.dataset;
                 if (['accepted', 'rejected'].includes(ledgerReview)) void changeWorldDecision(recordId, ledgerReview);
                 if (['accept', 'reject'].includes(ledgerReview)) void changeFactCandidate(recordId, ledgerReview === 'accept');
-                return;
-            }
-            const todoScopeButton = event.target.closest('[data-todo-scope]');
-            if (todoScopeButton) {
-                const scope = todoScopeButton.dataset.todoScope;
-                if (['all', 'mine', 'others'].includes(scope)) {
-                    todoViewScope = getStateSaveKey(getSTContext());
-                    todoViewFilter = scope;
-                    updateFloatingWidgetUI({ forceLedger: true });
-                }
                 return;
             }
             const relationshipButton = event.target.closest('[data-character-relations]');
@@ -3840,6 +4032,10 @@ function initFloatingWidget() {
                 return;
             }
 
+            if (event.target.closest("[data-reorganize-round-state]")) {
+                void reorganizeCurrentRoundState();
+                return;
+            }
             if (event.target.closest("[data-retry-state]")) {
                 const chat = getSTContext().chat || [];
                 enqueueLiveStateUpdates(chat, chat.length - 1, { allowSummary: false });
@@ -3862,11 +4058,16 @@ function initFloatingWidget() {
         });
     }
     debugContent?.addEventListener("click", event => {
+        if (event.target.closest("[data-reorganize-round-state]")) {
+            void reorganizeCurrentRoundState();
+            return;
+        }
         if (!event.target.closest("[data-retry-state]")) return;
         const chat = getSTContext().chat || [];
         enqueueLiveStateUpdates(chat, chat.length - 1, { allowSummary: false });
     });
 
+    document.getElementById('tiandao_widget_body')?.addEventListener('scroll', saveCurrentWidgetScroll, { passive: true });
     bindWidgetTabs(mainTabList, tab => {
         closeModelMenu();
         const ledgerPanel = document.getElementById('tiandao_tab_ledger_content');
@@ -3874,20 +4075,20 @@ function initFloatingWidget() {
             ledgerPanel.dataset.view = tab.id === 'tiandao_tab_characters_btn' ? 'characters' : 'ledger';
             ledgerPanel.setAttribute('aria-labelledby', tab.id);
         }
-        document.getElementById('tiandao_widget_body').scrollTop = 0;
-        if (tab.id === 'tiandao_tab_archive_btn') renderFloatingWidgetUI();
-        else updateFloatingWidgetUI();
-    });
+        renderFloatingWidgetUI();
+        restoreCurrentWidgetScroll();
+    }, { onBeforeActivate: saveCurrentWidgetScroll });
     bindWidgetTabs(card.querySelector('.tiandao-bookmarks'), () => {
-        document.getElementById('tiandao_widget_body').scrollTop = 0;
         // The newly exposed panel must be usable even while the host throttles animation frames.
         renderFloatingWidgetUI();
-    });
+        restoreCurrentWidgetScroll();
+    }, { onBeforeActivate: saveCurrentWidgetScroll });
     bindWidgetTabs(card.querySelector(".tiandao-subtabs"), tab => {
         closeModelMenu();
         renderRetrievalSettings();
         if (tab.id === 'tiandao_settings_data_tab') refreshVectorIndexStatus().catch(() => {});
-    });
+        restoreCurrentWidgetScroll();
+    }, { onBeforeActivate: saveCurrentWidgetScroll });
 
     document.getElementById("tiandao_injection_copy")?.addEventListener("click", async () => {
         if (lastInjectionPreview?.chatKey !== getChatKey()) return;
@@ -3938,7 +4139,7 @@ function initFloatingWidget() {
     document.getElementById("tiandao_story_search")?.addEventListener("input", event => {
         storySearchQuery = event.target.value;
         storyPage = 0;
-        renderStoryTimeline();
+        scheduleArchiveSearch('story', renderStoryTimeline);
     });
     document.getElementById("tiandao_story_scope")?.addEventListener("change", event => {
         storyMemoryScope = event.target.value;
@@ -4226,6 +4427,7 @@ function renderFloatingWidgetUI({ forceLedger = false } = {}) {
     const widget = document.getElementById("tiandao_floating_widget");
     if (!widget) return;
 
+    saveCurrentWidgetScroll();
     applyWidgetAppearance();
 
     // 悬浮窗同时是唯一设置入口。暂停引擎时保留入口，避免用户无法再次开启。
@@ -4334,7 +4536,7 @@ function renderFloatingWidgetUI({ forceLedger = false } = {}) {
         const scope = getStateSaveKey(ctx);
         const ledgerRenderKey = `${scope}|${JSON.stringify(ledgerUserNames(ctx))}|${memoryBusy}|${JSON.stringify(ledgerFreshness)}|${JSON.stringify(memoryData.stateLedger || {})}`;
         const worldRenderKey = JSON.stringify([settings.worldMode, settings.relationshipMemory, settings.enabled, isHostGenerating(),
-            needsWorldLedger ? worldStoryRecords(planningMemory.archivePool).filter(({ note }) => note.decision !== 'rejected') : [],
+            needsWorldLedger ? cachedWorldStoryRecords(planningMemory.archivePool).filter(({ note }) => note.decision !== 'rejected') : [],
             ledgerFactCandidates(ctx, memoryData)]);
         if (forceLedger || ledgerRenderKey !== lastLedgerRenderKey || worldRenderKey !== lastWorldRenderKey) {
             const restore = captureLedgerDisclosureState(bodyInner, scope);
@@ -4357,6 +4559,7 @@ function renderFloatingWidgetUI({ forceLedger = false } = {}) {
         renderStoryTimeline(memoryData);
         renderStoryRecoveryState(memoryData, pendingBacklog);
     }
+    restoreCurrentWidgetScroll();
 }
 
 /**
@@ -4399,7 +4602,7 @@ function renderPlaceArchive(planningMemory = null) {
         select.value = '';
     }
     const archivePool = planningMemory?.archivePool || getPlanningMemory(ctx, getChatMemory()).archivePool;
-    const atlas = buildPlaceAtlas(archivePool);
+    const atlas = cachedBuildPlaceAtlas(archivePool);
     const places = atlas.places;
     const query = search.value.trim().toLowerCase();
     const matches = places.filter(place => !query || [...place.path, ...place.aliases].some(term => term.toLowerCase().includes(query))
@@ -4415,15 +4618,26 @@ function renderPlaceArchive(planningMemory = null) {
     placePage = page.page;
     const pages = page.pages;
     if (place) {
-        const aliases = [...place.aliases].filter(name => name !== place.name);
+        const pathSlash = place.path.join(' / ');
+        const pathDot = place.path.join('·');
+        const aliases = [...place.aliases].filter(name => name !== place.name && name !== pathSlash && name !== pathDot);
         list.innerHTML = (aliases.length ? '<div class="tiandao-field-caption">别名 · ' + escapeHTML(aliases.join('、')) + '</div>' : '')
-            + page.items.map(({ note, roundRange, place: origin }) =>
-                '<div class="tiandao-card-panel"><div class="tiandao-field-caption">第 ' + escapeHTML(roundRange) + ' 轮 · '
-                + PLACE_KINDS[note.kind] + (origin !== place ? ' · ' + escapeHTML(origin.name) : '')
-                + (note.people.length ? ' · ' + escapeHTML(note.people.join('、')) : '') + '</div>'
-                + (note.thread ? '<strong>' + escapeHTML(note.thread) + '</strong>' : '')
-                + (note.state ? '<strong>' + escapeHTML(note.stateKey + ' · ' + note.state) + '</strong>' : '')
-                + '<div class="tiandao-fact-text">' + escapeHTML(note.evidence) + '</div></div>').join('');
+            + page.items.map(({ note, roundRange, place: origin, isCurrent }) => {
+                const statusTag = note.stateKey ? (isCurrent ? ' · 当前状态' : ' · 此前状态') : '';
+                const sameAsState = Boolean(note.state && note.evidence.trim() === note.state.trim());
+                const longDuplicate = Boolean(note.state && !sameAsState && note.state.length >= 16 && note.evidence.includes(note.state));
+                const evidenceHtml = sameAsState
+                    ? ''
+                    : longDuplicate
+                        ? '<details class="tiandao-todo-source"><summary>查看原文依据</summary><div>' + escapeHTML(note.evidence) + '</div></details>'
+                        : '<div class="tiandao-fact-text">' + escapeHTML(note.evidence) + '</div>';
+                return '<div class="tiandao-card-panel"><div class="tiandao-field-caption">第 ' + escapeHTML(roundRange) + ' 轮 · '
+                    + PLACE_KINDS[note.kind] + statusTag + (origin !== place ? ' · ' + escapeHTML(origin.name) : '')
+                    + (note.people.length ? ' · ' + escapeHTML(note.people.join('、')) : '') + '</div>'
+                    + (note.thread ? '<strong>' + escapeHTML(note.thread) + '</strong>' : '')
+                    + (note.state ? '<strong>' + escapeHTML(note.stateKey + ' · ' + note.state) + '</strong>' : '')
+                    + evidenceHtml + '</div>';
+            }).join('');
     } else {
         list.textContent = places.length ? '没有匹配的地点' : getSettings().placeMemory
             ? '暂无地点记录。下一次归档会提取有原文依据的地点。' : '在「设置 → 运行」开启地点档案后开始记录。';
@@ -4434,16 +4648,60 @@ function renderPlaceArchive(planningMemory = null) {
     document.getElementById('tiandao_places_next').disabled = placePage >= pages - 1;
 }
 
+const archiveSearchTasks = new Map();
+function archiveSearchScope() {
+    const chatScope = getStateSaveKey(getSTContext());
+    let viewScope = '';
+    try { viewScope = activeWidgetScrollKey(chatScope); } catch (_) {}
+    return `${chatScope}::${viewScope}`;
+}
+function scheduleArchiveSearch(key, callback) {
+    if (!archiveSearchTasks.has(key)) archiveSearchTasks.set(key, createDebouncedTask({
+        delay: 100, getScope: archiveSearchScope,
+    }));
+    archiveSearchTasks.get(key).scheduleTask(callback);
+}
+
 function bindPlaceArchiveUI() {
+    const search = () => { placePage = 0; scheduleArchiveSearch('places', renderPlaceArchive); };
     const reset = () => { placePage = 0; renderPlaceArchive(); };
-    document.getElementById('tiandao_places_search')?.addEventListener('input', reset);
+    document.getElementById('tiandao_places_search')?.addEventListener('input', search);
     document.getElementById('tiandao_places_select')?.addEventListener('change', reset);
     document.getElementById('tiandao_places_prev')?.addEventListener('click', () => { placePage--; renderPlaceArchive(); });
     document.getElementById('tiandao_places_next')?.addEventListener('click', () => { placePage++; renderPlaceArchive(); });
 }
 
 let relationshipViewScope = '', relationshipPage = 0;
-let todoViewScope = '', todoViewFilter = 'all';
+const widgetTabScrollMemory = new Map();
+
+function activeWidgetScrollKey(scope = getStateSaveKey(getSTContext())) {
+    const activeMain = document.querySelector('#tiandao_widget_card .tiandao-segmented-control [role="tab"][aria-selected="true"]')?.id
+        || 'tiandao_tab_ledger_btn';
+    if (activeMain === 'tiandao_tab_archive_btn') {
+        const sub = document.querySelector('#tiandao_tab_archive_content .tiandao-bookmarks [role="tab"][aria-selected="true"]')?.id || 'tiandao_book_places';
+        return `${scope}::archive::${sub}`;
+    }
+    if (activeMain === 'tiandao_tab_settings_btn') {
+        const sub = document.querySelector('#tiandao_tab_settings_content .tiandao-subtabs [role="tab"][aria-selected="true"]')?.id || 'tiandao_settings_run_tab';
+        return `${scope}::settings::${sub}`;
+    }
+    return `${scope}::${activeMain}`;
+}
+
+function saveCurrentWidgetScroll() {
+    const body = document.getElementById('tiandao_widget_body');
+    const key = activeWidgetScrollKey();
+    if (!body || document.getElementById('tiandao_widget_card')?.hidden || body.dataset.widgetScrollKey !== key) return;
+    widgetTabScrollMemory.set(key, body.scrollTop || 0);
+}
+
+function restoreCurrentWidgetScroll() {
+    const body = document.getElementById('tiandao_widget_body');
+    if (!body || document.getElementById('tiandao_widget_card')?.hidden) return;
+    const key = activeWidgetScrollKey();
+    body.dataset.widgetScrollKey = key;
+    body.scrollTop = widgetTabScrollMemory.get(key) ?? 0;
+}
 function renderRelationshipArchive(planningMemory = null) {
     if (document.getElementById('tiandao_relationships_panel')?.hidden !== false) return;
     const search = document.getElementById('tiandao_relationships_search');
@@ -4455,7 +4713,7 @@ function renderRelationshipArchive(planningMemory = null) {
     }
     const memory = planningMemory || getPlanningMemory(ctx, getChatMemory());
     const saved = confirmedMemories.get(ctx.chatMetadata || window.chat_metadata) || memory;
-    const index = buildRelationshipIndex(memory.archivePool, saved.stateLedger.characters, { includeGrowth: true });
+    const index = cachedBuildRelationshipIndex(memory.archivePool, saved.stateLedger.characters, { includeGrowth: true });
     const query = search.value.trim().toLowerCase();
     const edgeMatches = edge => {
         const note = edge.latest.note;
@@ -4512,7 +4770,9 @@ function renderWorldStory(planningMemory = null) {
     if (scope !== worldViewScope) { worldViewScope = scope; worldPage = 0; search.value = ''; filter.value = 'current'; }
     document.getElementById('tiandao_world_mode').value = resolveWorldMode(getSettings());
     const archivePool = planningMemory?.archivePool || getPlanningMemory(ctx, getChatMemory()).archivePool;
-    const all = worldStoryRecords(archivePool);
+    const all = cachedWorldStoryRecords(archivePool);
+    const idCounts = new Map();
+    for (const { note } of all) if (note.id) idCounts.set(note.id, (idCounts.get(note.id) || 0) + 1);
     const current = new Set(currentWorldThreads(all).map(record => record.note.id));
     const query = search.value.trim().toLowerCase();
     const records = all.filter(({ note }) => (filter.value === 'all' || (filter.value === 'pending'
@@ -4536,9 +4796,10 @@ function renderWorldStory(planningMemory = null) {
             + '<div class="tiandao-field-caption">' + escapeHTML(note.visibility === 'hidden' ? '幕后留档' : '可感知进展 · ' + note.observable) + '</div>'
             + worldEvolutionDetails(note).map(line => '<div class="tiandao-fact-text">' + escapeHTML(line) + '</div>').join('')
             + '<details><summary>触发依据 · 第 ' + escapeHTML(roundRange) + ' 轮</summary>' + escapeHTML(note.evidence) + '</details>'
-            + (note.kind === 'proposed' ? ['accepted', 'rejected'].filter(action => action !== note.decision).map(action =>
+            + (note.kind === 'proposed' && idCounts.get(note.id) === 1 ? ['accepted', 'rejected'].filter(action => action !== note.decision).map(action =>
                 '<button type="button" class="tiandao-btn tiandao-btn-sm" data-world-action="' + action + '" ' + (busy ? 'disabled' : '') + '>'
-                + (action === 'accepted' ? '采用' : '否决') + '</button>').join('') : '') + '</div>';
+                + (action === 'accepted' ? '采用' : '否决') + '</button>').join('')
+                : note.kind === 'proposed' ? '<div class="tiandao-field-caption">记录 ID 重复，暂不能审批</div>' : '') + '</div>';
     }).join('');
     if (!records.length) list.textContent = '暂无匹配进展。选择推进方式后，新的归档会追踪支线，并按故事中的时间与事件生成离场进展。';
     document.getElementById('tiandao_world_count').textContent = records.length + ' 条 · ' + (worldPage + 1) + '/' + pages + ' 页';
@@ -4549,8 +4810,10 @@ function renderWorldStory(planningMemory = null) {
 async function changeWorldDecision(id, decision) {
     if (!['accepted', 'rejected'].includes(decision) || memoryOperationBusy() || isHostGenerating()) return false;
     const ctx = getSTContext(), memory = getChatMemory();
-    const record = worldStoryRecords(getPlanningMemory(ctx, memory).archivePool).find(item => item.note.id === id);
-    if (!record || record.note.kind !== 'proposed' || record.note.decision === decision) return false;
+    const matches = cachedWorldStoryRecords(getPlanningMemory(ctx, memory).archivePool).filter(item => item.note.id === id);
+    if (matches.length !== 1) return false;
+    const [record] = matches;
+    if (record.note.kind !== 'proposed' || record.note.decision === decision) return false;
     const checkpoint = checkpointBeforeChange('调整剧情进展', memory);
     if (!checkpoint) return false;
     const isActive = captureChatSaveIdentity(ctx, ctx.chatMetadata || window.chat_metadata);
@@ -4572,19 +4835,20 @@ async function changeWorldDecision(id, decision) {
 }
 
 function bindWorldArchiveUI() {
-    const relationshipReset = () => { relationshipPage = 0; renderRelationshipArchive(); };
+    const relationshipSearch = () => { relationshipPage = 0; scheduleArchiveSearch('relationships', renderRelationshipArchive); };
     const relationshipPersonReset = () => {
         const search = document.getElementById('tiandao_relationships_search');
         if (search) search.value = '';
         relationshipPage = 0;
         renderRelationshipArchive();
     };
-    document.getElementById('tiandao_relationships_search')?.addEventListener('input', relationshipReset);
+    document.getElementById('tiandao_relationships_search')?.addEventListener('input', relationshipSearch);
     document.getElementById('tiandao_relationships_select')?.addEventListener('change', relationshipPersonReset);
     document.getElementById('tiandao_relationships_prev')?.addEventListener('click', () => { relationshipPage--; renderRelationshipArchive(); });
     document.getElementById('tiandao_relationships_next')?.addEventListener('click', () => { relationshipPage++; renderRelationshipArchive(); });
+    const worldSearch = () => { worldPage = 0; scheduleArchiveSearch('world', renderWorldStory); };
     const worldReset = () => { worldPage = 0; renderWorldStory(); };
-    document.getElementById('tiandao_world_search')?.addEventListener('input', worldReset);
+    document.getElementById('tiandao_world_search')?.addEventListener('input', worldSearch);
     document.getElementById('tiandao_world_filter')?.addEventListener('change', worldReset);
     document.getElementById('tiandao_world_prev')?.addEventListener('click', () => { worldPage--; renderWorldStory(); });
     document.getElementById('tiandao_world_next')?.addEventListener('click', () => { worldPage++; renderWorldStory(); });
@@ -4703,7 +4967,10 @@ async function changeLongTermFact(id, revisionId, patch = null) {
 }
 
 function bindLongTermFactsUI() {
-    document.getElementById('tiandao_facts_search')?.addEventListener('input', () => { factPage = 0; renderLongTermFacts(); });
+    document.getElementById('tiandao_facts_search')?.addEventListener('input', () => {
+        factPage = 0;
+        scheduleArchiveSearch('facts', renderLongTermFacts);
+    });
     document.getElementById('tiandao_facts_prev')?.addEventListener('click', () => { factPage--; renderLongTermFacts(); });
     document.getElementById('tiandao_facts_next')?.addEventListener('click', () => { factPage++; renderLongTermFacts(); });
     document.getElementById('tiandao_facts_extract')?.addEventListener('click', () => extractHistoryFacts());
@@ -4743,6 +5010,13 @@ function bindLongTermFactsUI() {
 
 let cleanupPreview = null;
 const cleanupNode = name => document.getElementById('tiandao_cleanup_' + name);
+
+function showCleanupAppliedNotice(message = '') {
+    const node = cleanupNode('applied');
+    if (!node) return;
+    node.textContent = message;
+    node.hidden = !message;
+}
 
 function discardCleanupPreview() {
     if (!cleanupPreview) return;
@@ -4792,15 +5066,39 @@ function renderCleanupPreview() {
         syncCleanupButtons();
         return;
     }
-    const status = calls === undefined ? `原文核对预计 ${batches.length} 批` : `已核对 ${calls} 批`;
-    cleanupNode('summary').textContent = `${range} · 账本截至第 ${round} 轮 · ${status} · ${rows.length} 项建议${plan.history ? ' · 仅校正至今未变的账本项' : ''}`;
-    const notes = warnings.length ? `<details class="tiandao-cleanup-warnings"><summary>${warnings.length} 项提示</summary>${warnings.map(note => `<p>${escapeHTML(note)}</p>`).join('')}</details>` : '';
-    const suggestions = rows.map((row, i) => `<label class="tiandao-cleanup-row">
-        <input type="checkbox" data-cleanup-row="${i}" ${selected.has(i) ? 'checked' : ''} />
-        <div><strong>${escapeHTML(row.title)}</strong><del>${escapeHTML(row.before || '无记录')}</del><ins>${escapeHTML(row.after || '移除重复项')}</ins><small>${escapeHTML(row.evidence)}</small></div>
-    </label>`).join('');
-    const empty = !plan.scopes.size ? '请勾选检查范围' : calls === undefined ? '本地未发现可直接整理的记录' : '未发现有充分依据的修改';
-    cleanupNode('results').innerHTML = notes + (suggestions || `<p class="tiandao-cleanup-notice">${empty}</p>`);
+    const status = calls === undefined
+        ? `仅本地扫描（原文核对预计 ${batches.length} 批）`
+        : `已按原文核对 ${calls} 批`;
+    cleanupNode('summary').textContent = `${range} · 账本截至第 ${round} 轮 · ${status} · 共 ${rows.length} 项建议（已勾选 ${selected.size} 项）${plan.history ? ' · 仅校正至今未变的账本项' : ''}`;
+    const notes = warnings.length ? `<details class="tiandao-cleanup-warnings"><summary>${warnings.length} 项提示（未直接自动修改的原因）</summary>${warnings.map(note => `<p>${escapeHTML(note)}</p>`).join('')}</details>` : '';
+    const quickTools = rows.length ? `<div class="tiandao-cleanup-select-bar">
+        <span>预览对比（仅勾选的条目会在点击「应用所选」后写入存档）：</span>
+        <span class="tiandao-cleanup-select-links">
+            <a href="#" data-cleanup-pick="all">全选 (${rows.length})</a>
+            <a href="#" data-cleanup-pick="safe">仅选确定去重 (${rows.filter(r => r.safe).length})</a>
+            <a href="#" data-cleanup-pick="none">清空勾选</a>
+        </span>
+    </div>` : '';
+    const suggestions = rows.map((row, i) => {
+        const checked = selected.has(i);
+        return `<label class="tiandao-cleanup-row">
+            <input type="checkbox" data-cleanup-row="${i}" ${checked ? 'checked' : ''} />
+            <div>
+                <strong>${escapeHTML(row.title)} <span class="sw-ledger-tag">${checked ? '将应用' : '待勾选'}</span>${row.safe ? ' <span class="sw-ledger-tag">确定重复</span>' : ''}</strong>
+                <div class="tiandao-cleanup-diff"><span class="tiandao-cleanup-diff-tag">当前</span><del>${escapeHTML(row.before || '无记录')}</del></div>
+                <div class="tiandao-cleanup-diff"><span class="tiandao-cleanup-diff-tag is-after">改为</span><ins>${escapeHTML(row.after || '移除重复项')}</ins></div>
+                <small>依据：${escapeHTML(row.evidence)}</small>
+            </div>
+        </label>`;
+    }).join('');
+    const empty = !plan.scopes.size
+        ? '请先勾选至少一个要检查的范围。'
+        : calls === undefined
+            ? (batches.length
+                ? `本地扫描未发现可直接合并的重复项。如需对照对话原文排查漏记、错位或状态偏差，请点击上方「按原文核对」（预计 ${batches.length} 批）。`
+                : '本地扫描未发现可直接合并的重复项，且所选范围暂无可发送核对的完整归档原文。')
+            : `已对照 ${calls} 批原文逐段核对，当前勾选范围内未发现有充分原文依据的差异，无需修改。`;
+    cleanupNode('results').innerHTML = notes + quickTools + (suggestions || `<p class="tiandao-cleanup-notice">${empty}</p>`);
     syncCleanupButtons();
 }
 
@@ -4821,6 +5119,7 @@ function openCleanupPreview(selection = null) {
     if (!cleanupAvailable()) return;
     const ctx = getSTContext(), chat = ctx.chat || [], memory = currentMemoryReference(ctx);
     if (!memory) return updateStatusBar('当前聊天暂无记忆');
+    showCleanupAppliedNotice('');
     const active = captureChatSaveIdentity(ctx, ctx.chatMetadata || window.chat_metadata);
     const hidden = getSettings().includeNativeHidden;
     const signature = recoveryChatSignature(chat);
@@ -4870,7 +5169,11 @@ async function reviewCleanupPreview() {
         }, messages => callIndependentLLM(settings, messages, { signal }), check);
         check();
         renderCleanupPreview();
-        updateStatusBar('原文核对完成，请勾选要保存的修改');
+        const totalRows = preview.plan.rows.length;
+        const checkedRows = preview.selected.size;
+        updateStatusBar(totalRows
+            ? `原文核对完成：共 ${totalRows} 项建议（已勾选 ${checkedRows} 项），请勾选确认后点击「应用所选」保存`
+            : '原文核对完成：未发现有充分原文依据的差异，当前记录无需修改');
     } catch (error) {
         if (cleanupPreview === preview) updateStatusBar(signal.aborted ? '已停止核对，未修改存档' : '核对失败，未修改存档：' + memoryOperationError(error), !signal.aborted);
     } finally {
@@ -4885,6 +5188,7 @@ async function applyCleanupPreview() {
     const preview = currentCleanupPreview();
     if (!preview?.selected.size) return;
     const { plan, selected, signature } = preview;
+    const appliedTitles = [...selected].sort((a, b) => a - b).map(i => plan.rows[i]?.title).filter(Boolean);
     const ctx = getSTContext(), metadata = ctx.chatMetadata || window.chat_metadata;
     const key = getStateSaveKey(ctx), endMessageId = ctx.chat.length - 1;
     let draft;
@@ -4914,6 +5218,10 @@ async function applyCleanupPreview() {
         return;
     } finally {
         if (cleanupPreview === preview) discardCleanupPreview();
+    }
+    if (active()) {
+        const previewList = appliedTitles.slice(0, 3).join('；') + (appliedTitles.length > 3 ? ` 等 ${appliedTitles.length} 项` : '');
+        showCleanupAppliedNotice(`已应用 ${selected.size} 项梳理修改（剧情总结未改动）：${previewList}`);
     }
     await reportSavedMemoryChange(active, checkpoint, `已应用 ${selected.size} 项修改，剧情总结保持不变`);
 }
@@ -4956,6 +5264,16 @@ function bindCleanupPanel() {
             commitRange(event);
         }
     });
+    panel.addEventListener('click', event => {
+        const pick = event.target?.closest?.('[data-cleanup-pick]');
+        if (!pick || !cleanupPreview || cleanupPreview.busy) return;
+        event.preventDefault();
+        const mode = pick.dataset.cleanupPick;
+        cleanupPreview.selected.clear();
+        if (mode === 'all') cleanupPreview.plan.rows.forEach((_, i) => cleanupPreview.selected.add(i));
+        else if (mode === 'safe') cleanupPreview.plan.rows.forEach((row, i) => { if (row.safe) cleanupPreview.selected.add(i); });
+        renderCleanupPreview();
+    });
     panel.addEventListener('change', event => {
         const box = event.target;
         if (!cleanupPreview || cleanupPreview.busy) return;
@@ -4967,7 +5285,7 @@ function bindCleanupPanel() {
             const index = Number(box.dataset.cleanupRow);
             if (box.checked) cleanupPreview.selected.add(index);
             else cleanupPreview.selected.delete(index);
-            syncCleanupButtons();
+            renderCleanupPreview();
         }
     });
     cleanupNode('close').addEventListener('click', discardCleanupPreview);
@@ -5104,16 +5422,27 @@ function getLedgerFreshness(memoryData) {
 /**
  * 渲染剧情状态账本与可选的同步提示。
  */
-function buildLedgerFreshnessHtml(freshness, memoryBusy = false) {
+function buildLedgerFreshnessHtml(freshness, memoryBusy = false, showReorganize = true) {
     const canRetry = getSettings().enabled && freshness.mode !== 'with_summary' && freshness.pendingRounds > 0;
+    const canReorganize = showReorganize && freshness.latestRound > 0;
     return `<div class="tiandao-ledger-freshness${freshness.stale ? " is-stale" : ""}" role="status">
         <strong>${escapeHTML(freshness.title)}</strong>
         <span>${escapeHTML(freshness.detail)}</span>
-        ${canRetry ? `<button type="button" data-retry-state class="tiandao-btn tiandao-btn-sm" ${memoryBusy ? "disabled" : ""}>${freshness.mode === "main_response" ? "重新读取正文状态（不调用 API）" : "同步状态（调用 API）"}</button>` : ""}
+        <div class="sw-ledger-actions">
+            ${canRetry ? `<button type="button" data-retry-state class="tiandao-btn tiandao-btn-sm" ${memoryBusy ? "disabled" : ""}>${freshness.mode === "main_response" ? "重新读取正文状态（不调用 API）" : "同步状态（调用 API）"}</button>` : ""}
+            ${canReorganize ? `<button type="button" data-reorganize-round-state class="tiandao-btn tiandao-btn-sm" ${memoryBusy ? "disabled" : ""} title="${freshness.mode === "main_response" ? "重新解析本轮回复中的状态区块，不改动剧情总结" : "基于上一轮状态快照重新提取本轮状态账本，不改动剧情总结"}">重新整理本轮状态</button>` : ""}
+        </div>
     </div>`;
 }
 
-let ledgerSelection = '', ledgerCompare = false;
+let ledgerViewScope = '', ledgerSelection = '', ledgerCompare = false;
+
+function syncLedgerViewScope(scope) {
+    if (ledgerViewScope === scope) return;
+    ledgerViewScope = scope;
+    ledgerSelection = '';
+    ledgerCompare = false;
+}
 
 function ledgerUserNames(ctx) {
     return [...new Set([ctx.name1, ...(ctx.chat || []).filter(msg => msg?.is_user).map(msg => msg.name)]
@@ -5131,6 +5460,9 @@ function selectLedgerCharacter(root, name, compare, jump) {
     const cards = [...root.querySelectorAll('[data-ledger-card]')];
     const selected = cards.find(card => card.dataset.ledgerCard === (name || ledgerSelection));
     if (!selected) return;
+    const body = document.getElementById('tiandao_widget_body');
+    const bodyScroll = body?.scrollTop;
+    syncLedgerViewScope(getStateSaveKey(getSTContext()));
     ledgerSelection = selected.dataset.ledgerCard;
     if (compare) ledgerCompare = !ledgerCompare;
     const toggle = root.querySelector('[data-ledger-compare]');
@@ -5148,11 +5480,13 @@ function selectLedgerCharacter(root, name, compare, jump) {
     const header = selected.querySelector('[data-char-toggle]');
     if (header.getAttribute('aria-expanded') !== 'true') header.click();
     if (jump) header.focus({ preventScroll: true });
-    if (!compare) document.getElementById('tiandao_widget_body').scrollTop = 0;
+    if (body) body.scrollTop = bodyScroll;
 }
 
 function captureLedgerDisclosureState(root, scope) {
     const sameChat = root.dataset.ledgerScope === scope;
+    const body = document.getElementById('tiandao_widget_body');
+    const bodyScroll = sameChat && body ? body.scrollTop : null;
     const directory = root.querySelector('.sw-ledger-directory');
     const scroll = directory && [directory.scrollTop, directory.scrollLeft];
     const key = node => JSON.stringify([node.closest('[data-ledger-card]')?.dataset.ledgerCard,
@@ -5171,25 +5505,23 @@ function captureLedgerDisclosureState(root, scope) {
         }
         const next = root.querySelector('.sw-ledger-directory');
         if (next && scroll) [next.scrollTop, next.scrollLeft] = scroll;
-        if (!active) return;
-        const focus = [...root.querySelectorAll('button, input, summary')].find(node => controlKey(node) === activeKey);
-        const ended = focus?.closest('.tiandao-todo-past');
-        if (ended) ended.open = true;
+        const focus = active && [...root.querySelectorAll('button, input, summary, select')].find(node => controlKey(node) === activeKey);
+        const fold = focus?.closest('.tiandao-todo-past');
+        if (fold && !focus.matches('summary')) fold.open = true;
         focus?.focus({ preventScroll: true });
+        if (body && bodyScroll !== null) body.scrollTop = bodyScroll;
     };
 }
 
-function buildLedgerTodoRow(todo, chars, viewer, memoryBusy) {
+function buildLedgerTodoRow(todo, chars, memoryBusy, change = null) {
     const display = id => characterDisplayName(id, chars[id]);
     const completed = todo.completed === true;
     const active = isTodoActive(todo);
     const closed = todo.status === 'cancelled' || todo.status === 'expired';
     const editable = !closed;
     const status = completed ? '已完成' : todo.status === 'cancelled' ? '已取消' : !active ? '已失效' : '';
-    const info = [];
-    if (todo.ownerId) info.push('主责：' + display(todo.ownerId));
+    const info = [todo.ownerId ? '主责：' + display(todo.ownerId) : '归属待定'];
     if (todo.participantIds?.length) info.push('参与：' + todo.participantIds.map(display).join('、'));
-    if (viewer && isTodoKnown(todo, viewer) && !isTodoInvolved(todo, viewer)) info.push('仅知情');
     if (todo.due) info.push('期限：' + todo.due);
     const known = [...new Set([todo.ownerId, ...(todo.participantIds || []), ...(todo.awareIds || [])].filter(Boolean))];
     const detailLines = [known.length ? '知情人：' + known.map(display).join('、') : '知情范围：未记录',
@@ -5198,25 +5530,45 @@ function buildLedgerTodoRow(todo, chars, viewer, memoryBusy) {
         <label class="tiandao-todo-item${completed ? ' tiandao-todo-done' : ''}" title="${escapeHTML(memoryBusy ? '总结进行中，完成后再修改待办状态' : editable ? (completed ? '下一轮总结后自动移除；取消勾选可恢复' : '勾选后自动保存') : status)}">
             ${editable ? `<input type="checkbox" class="tiandao-todo-check" data-todo-id="${escapeHTML(todo.id)}" ${completed ? 'checked' : ''} ${memoryBusy ? 'disabled' : ''} />` : ''}
             <span class="tiandao-todo-text">${escapeHTML(todo.text)}</span>
-            ${status ? `<span class="tiandao-todo-status">${status}</span>` : ''}
+            ${status || change ? `<span class="tiandao-todo-status">${status || change.label}</span>` : ''}
         </label>
-        ${info.length ? `<div class="tiandao-field-caption">${escapeHTML(info.join(' · '))}</div>` : ''}
+        <div class="tiandao-field-caption">${escapeHTML(info.join(' · '))}</div>
+        ${change?.details.map(line => `<div class="tiandao-field-caption tiandao-todo-diff">${escapeHTML(line)}</div>`).join('') || ''}
         <details class="tiandao-todo-source"><summary>${todo.sourceRound ? `第 ${escapeHTML(todo.sourceRound)} 轮 · ` : ''}知情范围与来源</summary>${detailLines.map(line => `<div>${escapeHTML(line)}</div>`).join('')}</details>
     </div>`;
 }
 
-function buildLedgerTodoList(items, chars, viewer, memoryBusy, groupByOwner = false) {
-    const activeGroups = new Map(), ended = [];
+function buildLedgerTodoList(items, chars, memoryBusy, delta = null) {
+    const current = [], ongoing = [], ended = [];
+    let open = 0;
     for (const todo of items) {
-        if (!isTodoActive(todo)) { ended.push(todo); continue; }
-        const group = groupByOwner ? (todo.ownerId || '') : (viewer || '');
-        if (!activeGroups.has(group)) activeGroups.set(group, []);
-        activeGroups.get(group).push(todo);
+        const change = delta?.todos.get(todo.id);
+        const active = isTodoActive(todo);
+        if (active) open++;
+        const rows = change ? current : active ? ongoing : ended;
+        rows.push(buildLedgerTodoRow(todo, chars, memoryBusy, change));
     }
-    const rows = list => list.map(todo => buildLedgerTodoRow(todo, chars, viewer, memoryBusy)).join('');
-    const activeHtml = [...activeGroups].map(([owner, list]) => `${groupByOwner ? `<strong class="tiandao-todo-owner">${escapeHTML(owner ? characterDisplayName(owner, chars[owner]) : '归属待定')} · ${list.length}</strong>` : ''}${rows(list)}`).join('');
-    return (activeHtml || '<div class="tiandao-empty-hint">暂无未完成的约定与待办</div>')
-        + (ended.length ? `<details class="tiandao-todo-past"${activeHtml ? '' : ' open'}><summary>已结束 · ${ended.length}</summary>${rows(ended)}</details>` : '');
+    const fold = (key, title, rows, expanded = false) => rows.length
+        ? `<details class="tiandao-todo-past" data-fold="${key}"${expanded ? ' open' : ''}><summary>${title} · ${rows.length}</summary>${rows.join('')}</details>` : '';
+    if (!delta) return (ongoing.join('')
+        || '<div class="tiandao-empty-hint">暂无未完成的约定与待办</div>')
+        + fold('past', '已结束', ended, !ongoing.length);
+
+    const period = delta.from && delta.from + 1 < delta.round ? `R${delta.from} → R${delta.round}` : '本轮';
+    const empty = !delta.round ? '待办尚未同步' : !delta.from ? '暂无可确认的本轮待办变化' : period + '待办无变化';
+    return `<div class="tiandao-todo-box">
+        <div class="tiandao-todo-title" title="勾选后自动保存，已完成条目会在下一轮总结后移除">
+            <span class="tiandao-sec-mark" aria-hidden="true"></span>
+            <span class="tiandao-sec-title">全员待办与约定</span>
+            <span class="tiandao-todo-count" aria-live="polite">${open} 未完成</span>
+        </div>
+        <div class="tiandao-todo-list">
+            ${current.length ? `<strong class="tiandao-todo-period">${period}变化 · ${current.length}</strong>${current.join('')}`
+                : `<div class="tiandao-empty-hint">${empty}</div>`}
+            ${fold('ongoing', '其他未完成', ongoing)}
+            ${fold('past', '其他已结束', ended)}
+        </div>
+    </div>`;
 }
 
 function buildLedgerGrowthTimeline(info, chars) {
@@ -5236,18 +5588,51 @@ function buildLedgerGrowthTimeline(info, chars) {
 function buildLedgerCharacterTodos(todos, chars, characterName, memoryBusy) {
     const own = todos.filter(todo => isTodoInvolved(todo, characterName));
     const open = own.filter(isTodoActive).length;
-    return `<details class="tiandao-char-todos" open><summary>人物待办 · ${open} 未完成</summary>${buildLedgerTodoList(own, chars, characterName, memoryBusy)}</details>`;
+    return `<details class="tiandao-char-todos" open><summary>人物待办 · ${open} 未完成</summary>${buildLedgerTodoList(own, chars, memoryBusy)}</details>`;
 }
 
-function ledgerChanges(memory, entries, knownTodos) {
+function ledgerTodoChanges(items, base, round, chars) {
+    const changes = new Map();
+    if (!round) return changes;
+    const previous = new Map(normalizeTodoList(base?.todosAndPromises).map(todo => [todo.id, todo]));
+    const display = id => id ? characterDisplayName(id, chars[id]) : '';
+    const people = ids => [...(ids || [])].sort().map(display).join('、');
+    for (const todo of items) {
+        const prior = previous.get(todo.id);
+        const details = [];
+        if (prior) {
+            const compare = (label, before, after) => {
+                if (before !== after) details.push(`${label}：${before || '未记录'} → ${after || '未记录'}`);
+            };
+            compare('内容', prior.text, todo.text);
+            compare('期限', prior.due, todo.due);
+            compare('主责', display(prior.ownerId), display(todo.ownerId));
+            compare('参与', people(prior.participantIds), people(todo.participantIds));
+            compare('知情', people(prior.awareIds), people(todo.awareIds));
+            compare('约定对象', prior.counterparty, todo.counterparty);
+            compare('依据', prior.source, todo.source);
+        }
+        let label = '';
+        if (!base && todo.sourceRound !== round && todo.completedRound !== round) continue;
+        if (!prior) label = !base && todo.sourceRound !== round && todo.completedRound !== round ? ''
+            : todo.completedRound === round ? '已完成' : '新增';
+        else if (prior.completed !== todo.completed || prior.status !== todo.status) {
+            label = isTodoActive(todo) ? '重新开启' : todo.completed ? '已完成' : todo.status === 'cancelled' ? '已取消' : todo.status === 'expired' ? '已失效' : '已结束';
+        } else if (details.length) label = '变更';
+        if (label) changes.set(todo.id, { label, details });
+    }
+    return changes;
+}
+
+function ledgerChanges(memory, entries, items) {
     const { round, endMessageId } = getStateLedgerCursor(memory);
     const previous = round > 1 && endMessageId > 0 ? getStateLedgerAtMessage(memory, endMessageId - 1) : null;
     const base = previous?.round > 0 && previous.round < round ? previous.ledger : null;
     const changes = new Map();
     const time = memory.stateLedger?.time || '未知时间';
     const oldTime = base?.time && base.time !== time ? base.time : '';
-    const todos = round ? knownTodos.filter(todo => todo.sourceRound === round) : [];
-    let count = todos.length + Number(Boolean(oldTime));
+    const todos = ledgerTodoChanges(items, base, round, memory.stateLedger?.characters || {});
+    let count = todos.size + Number(Boolean(oldTime));
     if (base) for (const [id, info] of entries) {
         const prior = Object.hasOwn(base.characters, id) ? base.characters[id] : null;
         const rows = [];
@@ -5283,9 +5668,6 @@ function buildLedgerChangesHtml(delta, chars) {
         <div class="sw-ledger-heading"><strong>${escapeHTML(characterDisplayName(id, chars[id]))} · 状态变化</strong>
             <button type="button" class="tiandao-btn tiandao-btn-sm" data-ledger-jump="${escapeHTML(id)}">查看账本 →</button></div>
         ${rows.join('')}</section>`);
-    if (delta.todos.length) cards.push(`<section class="sw-ledger-panel"><strong>本轮新立约定 · ${delta.todos.length}</strong>
-        ${delta.todos.map(todo => `<div class="sw-ledger-change"><span class="sw-ledger-tag">新约</span>
-            <b>${escapeHTML(characterDisplayName(todo.ownerId, chars[todo.ownerId]) || '归属待定')}</b><span>${escapeHTML(todo.text)}</span></div>`).join('')}</section>`);
     if (!delta.from || !delta.changes.size) cards.unshift(`<div class="sw-ledger-panel">${!delta.from
         ? '暂无可对比的上次快照。可在人物账本查看已记录的状态。' : '人物位置、在场状态、衣着、身体、行动和物品均无变化。'}</div>`);
     return cards.join('');
@@ -5316,25 +5698,18 @@ function buildLedgerHtml(memoryData, freshness = getLedgerFreshness(memoryData),
     const ctx = getSTContext();
     const settings = getSettings();
     const records = settings.worldMode && settings.worldMode !== 'off'
-        ? worldStoryRecords(getPlanningMemory(ctx, memoryData).archivePool) : [];
+        ? cachedWorldStoryRecords(getPlanningMemory(ctx, memoryData).archivePool) : [];
     const worldThreads = records.length ? currentWorldThreads(records) : [];
     const chatKey = getChatKey();
     const scope = getStateSaveKey(ctx);
-    if (todoViewScope !== scope) {
-        todoViewScope = scope;
-        todoViewFilter = 'all';
-        ledgerSelection = '';
-        ledgerCompare = false;
-    }
+    syncLedgerViewScope(scope);
     const memoryBusy = memoryOperationBusy();
     const userNames = ledgerUserNames(ctx);
 
     const viewerCandidates = [...new Set([...userNames].map(name => todoViewerId(chars, name)).filter(id => id && Object.hasOwn(chars, id)))];
     const viewer = viewerCandidates.length === 1 ? viewerCandidates[0] : '';
-    const normalizedTodos = (Array.isArray(ledger.todosAndPromises) ? ledger.todosAndPromises : [])
-        .filter(todo => todo && typeof todo === 'object');
+    const normalizedTodos = normalizeTodoList(ledger.todosAndPromises);
 
-    if (!viewer) todoViewFilter = 'all';
     const entries = Object.entries(chars).filter(([, info]) => info);
     entries.sort(([nameA], [nameB]) => {
         const aPresent = chars[nameA]?.present === false ? 0 : 1;
@@ -5347,8 +5722,10 @@ function buildLedgerHtml(memoryData, freshness = getLedgerFreshness(memoryData),
         return 0;
     });
 
-    const delta = ledgerChanges(memoryData, entries, viewer ? normalizedTodos.filter(todo => isTodoKnown(todo, viewer)) : []);
-    if (!entries.some(([name]) => name === ledgerSelection)) ledgerSelection = entries[0]?.[0] || '';
+    if (!entries.some(([name]) => name === ledgerSelection)) {
+        ledgerSelection = entries[0]?.[0] || '';
+    }
+    const delta = ledgerChanges(memoryData, entries, normalizedTodos);
     if (entries.length < 2) ledgerCompare = false;
     const directory = [false, true].map(away => {
         const group = entries.filter(([, info]) => (info.present === false) === away);
@@ -5502,40 +5879,7 @@ function buildLedgerHtml(memoryData, freshness = getLedgerFreshness(memoryData),
         `);
     }
 
-    const unassignedTodo = todo => !todo.ownerId
-        && !todo.participantIds?.length
-        && !todo.awareIds?.length;
-    const knownTodos = viewer
-        ? normalizedTodos.filter(todo => isTodoKnown(todo, viewer))
-        : normalizedTodos.filter(unassignedTodo);
-    const managementTodos = viewer
-        ? normalizedTodos.filter(todo => isTodoKnown(todo, viewer) || unassignedTodo(todo))
-        : knownTodos;
-    const visibleTodos = todoViewFilter === 'mine'
-        ? managementTodos.filter(todo => viewer && isTodoInvolved(todo, viewer))
-        : todoViewFilter === 'others'
-            ? managementTodos.filter(todo => viewer && isTodoKnown(todo, viewer) && !isTodoInvolved(todo, viewer))
-            : managementTodos;
-    const openTodoCount = visibleTodos.filter(isTodoActive).length;
-    const todoHtml = buildLedgerTodoList(visibleTodos, chars, viewer, memoryBusy, true);
-    const todoScopeButtons = viewer
-        ? [['all', '全部'], ['mine', '我参与的'], ['others', '其他人物']].map(([value, label]) =>
-            `<button type="button" class="tiandao-todo-scope${todoViewFilter === value ? ' is-active' : ''}" data-todo-scope="${value}" aria-pressed="${todoViewFilter === value ? 'true' : 'false'}">${label}</button>`
-        ).join('')
-        : '';
-
-    const todoPanel = `
-        <div class="tiandao-todo-box">
-            <div class="tiandao-todo-view-caption">${viewer ? `${escapeHTML(characterDisplayName(viewer, chars[viewer]))}视角 · 只显示已知事项` : '未明确玩家人物 · 仅显示归属待定事项'}</div>
-            <div class="tiandao-todo-title" title="勾选后自动保存，已完成条目会在下一轮总结后移除">
-                <span class="tiandao-sec-mark" aria-hidden="true"></span>
-                <span class="tiandao-sec-title">待办与跨轮约定</span>
-                <span class="tiandao-todo-count" aria-live="polite">${openTodoCount} 未完成</span>
-            </div>
-            ${todoScopeButtons ? `<div class="tiandao-todo-scopes" role="group" aria-label="待办范围筛选">${todoScopeButtons}</div>` : ''}
-            <div class="tiandao-todo-list">${todoHtml}</div>
-        </div>
-    `;
+    const todoPanel = buildLedgerTodoList(normalizedTodos, chars, memoryBusy, delta);
     const selectedIndex = entries.findIndex(([name]) => name === ledgerSelection);
     if (selectedIndex > 0) charCards.unshift(...charCards.splice(selectedIndex, 1));
     const range = delta.from ? `R${delta.from} → R${delta.round}` : delta.round ? `R${delta.round}` : '尚未同步';
@@ -5544,9 +5888,12 @@ function buildLedgerHtml(memoryData, freshness = getLedgerFreshness(memoryData),
         <div class="sw-ledger-heading sw-ledger-banner">
             <span class="sw-ledger-tag">${escapeHTML(range + changes)}</span>
             <span title="快照故事时间"><i class="fa-regular fa-clock" aria-hidden="true"></i> ${delta.oldTime ? `<s>${escapeHTML(delta.oldTime)}</s> → ` : ''}<strong>${escapeHTML(delta.time)}</strong></span>
-            ${entries.length ? '<button type="button" class="tiandao-btn tiandao-btn-sm" data-ledger-jump="">完整人物账本 →</button>' : ''}
+            <span class="sw-ledger-banner-actions">
+                ${freshness.latestRound > 0 ? `<button type="button" class="tiandao-btn tiandao-btn-sm" data-reorganize-round-state ${memoryBusy ? 'disabled' : ''} title="${freshness.mode === 'main_response' ? '重新解析本轮回复中的状态区块，不改动剧情总结' : '基于上一轮状态快照重新提取本轮状态账本，不改动剧情总结'}">重新整理本轮状态</button>` : ''}
+                ${entries.length ? '<button type="button" class="tiandao-btn tiandao-btn-sm" data-ledger-jump="">完整人物账本 →</button>' : ''}
+            </span>
         </div>
-        ${options.includeFreshness !== false || freshness.stale ? buildLedgerFreshnessHtml(freshness, memoryBusy) : ''}
+        ${options.includeFreshness !== false || freshness.stale ? buildLedgerFreshnessHtml(freshness, memoryBusy, false) : ''}
         <div class="sw-ledger-grid">
             <div class="sw-ledger-stack">${buildLedgerChangesHtml(delta, chars)}</div>
             <div class="sw-ledger-stack">${buildLedgerReviews(records, ledgerFactCandidates(ctx, memoryData), memoryBusy)}${todoPanel}</div>
@@ -6380,6 +6727,7 @@ async function scanChatHistory(backfillBtn) {
         const charName = ctx.name2 || "Character";
         const result = await backfillExistingChatHistory(getSettings(), memoryData, chat, userName, charName, {
             processPromptText: await loadHostPromptProcessor(ctx),
+            hostContextForBatch: dialogueText => buildSummaryHostContext(ctx, getSettings(), memoryData, dialogueText, charName),
             onProgress: (cur, total, roundNumber) => {
                 updateSummaryTask(task, {
                     current: cur,
@@ -6667,7 +7015,9 @@ function bindSettingsUI() {
     bindLongTermFactsUI();
     bindPlaceArchiveUI();
     bindWorldArchiveUI();
-    document.getElementById('tiandao_narrative_search')?.addEventListener('input', () => renderNarrativeArchive(null, true));
+    document.getElementById('tiandao_narrative_search')?.addEventListener('input', () => {
+        scheduleArchiveSearch('narrative', () => renderNarrativeArchive(null, true));
+    });
     document.getElementById('tiandao_narrative_list')?.addEventListener('change', event => {
         const id = event.target.id;
         if (!['td-narrative-category', 'td-narrative-person'].includes(id)) return;
@@ -6853,6 +7203,9 @@ function bindSettingsUI() {
         refreshScene();
         updateStatusBar(enabled ? '从下次归档开始记录剧情脉络' : '已暂停记录与召回，已有脉络仍可查看');
     });
+    bindCheck('tiandao_include_host_context', 'includeHostContext', () => {
+        invalidateActiveSummaryWork('背景设定参考开关已变更');
+    });
     bindCheck('tiandao_place_memory', 'placeMemory', enabled => {
         invalidateActiveSummaryWork('地点档案开关已变更');
         refreshPromptInjection('', { allowNetwork: false }).catch(() => {});
@@ -6974,6 +7327,11 @@ function registerMemoryEvents(ctx = getSTContext()) {
     const eventSource = ctx.eventSource || window.eventSource;
     const eventTypes = ctx.eventTypes || ctx.event_types || window.event_types || window.eventTypes || {};
         if (eventSource && eventTypes) {
+            if (eventTypes.WORLD_INFO_ACTIVATED) eventSource.on(eventTypes.WORLD_INFO_ACTIVATED, (entries) => {
+                const current = getSTContext();
+                if (!isActiveChatContext(current)) return;
+                recordActivatedWorldInfo(getStateSaveKey(current), entries);
+            });
             if (eventTypes.CHAT_CHANGED) eventSource.on(eventTypes.CHAT_CHANGED, async () => {
                 if (generationSetup) generationSetup.stale = true;
                 chatLoadEpoch++;
@@ -6993,6 +7351,7 @@ function registerMemoryEvents(ctx = getSTContext()) {
                 storyEditingKey = null;
                 storyEditingId = null;
                 storyViewRange = null;
+                showCleanupAppliedNotice('');
                 storyPage = 0;
                 storySearchQuery = "";
                 storyMemoryScope = "active";

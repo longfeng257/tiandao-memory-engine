@@ -14,7 +14,10 @@ import * as bridge from "../prompt-bridge.js";
 import * as memoryBackup from "../memory-backup.js";
 import * as longTermMemory from "../long-term-memory.js";
 import * as factVectors from "../fact-vectors.js";
+import * as roleplayContext from "../roleplay-context.js";
+import * as archiveIndexCache from '../archive-index-cache.js';
 import { createSummaryTaskGate } from "../task-gate.js";
+import { createDebouncedTask } from '../debounced-task.js';
 
 const source = (await readFile(new URL("../index.js", import.meta.url), "utf8"))
     .replace(/^import[\s\S]*?;\r?\n/gm, "")
@@ -47,7 +50,7 @@ function harness({ renderTimeline = false, nativeSync = false, events = false } 
     const persisted = new Map(), persistedChats = new Map();
     let nativeSaves = 0, swipeRefreshes = 0, readbacks = 0, readbackAvailable = true, confirmFn = () => true;
     const listeners = new Map();
-    const eventTypes = Object.fromEntries(["CHAT_CHANGED", "GENERATION_STARTED", "GENERATION_ENDED", "GENERATION_STOPPED", "GENERATE_AFTER_DATA", "CHAT_COMPLETION_PROMPT_READY", "USER_MESSAGE_RENDERED", "CHARACTER_MESSAGE_RENDERED", "MESSAGE_EDITED", "MESSAGE_UPDATED", "MESSAGE_DELETED", "MESSAGE_SWIPED"].map(name => [name, name]));
+    const eventTypes = Object.fromEntries(["WORLD_INFO_ACTIVATED", "CHAT_CHANGED", "GENERATION_STARTED", "GENERATION_ENDED", "GENERATION_STOPPED", "GENERATE_AFTER_DATA", "CHAT_COMPLETION_PROMPT_READY", "USER_MESSAGE_RENDERED", "CHARACTER_MESSAGE_RENDERED", "MESSAGE_EDITED", "MESSAGE_UPDATED", "MESSAGE_DELETED", "MESSAGE_SWIPED"].map(name => [name, name]));
     const eventSource = { on(name, listener) { if (!listeners.has(name)) listeners.set(name, []); listeners.get(name).push(listener); },
         async emit(name, ...args) { for (const listener of listeners.get(name) || []) await listener(...args); } };
     const installed = new WeakSet();
@@ -80,7 +83,7 @@ function harness({ renderTimeline = false, nativeSync = false, events = false } 
     };
     installStorage(current);
     const scope = vm.createContext({
-        ...cleanup, ...engine, ...recovery, ...history, ...hostPrompt, ...stateProtocol, ...hostPersistence, ...visibility, ...bridge, ...memoryBackup, ...longTermMemory, ...factVectors, createSummaryTaskGate,
+        ...cleanup, ...engine, ...recovery, ...history, ...hostPrompt, ...stateProtocol, ...hostPersistence, ...visibility, ...bridge, ...memoryBackup, ...longTermMemory, ...factVectors, ...roleplayContext, ...archiveIndexCache, createSummaryTaskGate, createDebouncedTask,
         window: {}, SillyTavern: { getContext: () => current },
         document: { getElementById: id => nodes.get(id) || null },
         FileReader: Reader, confirm: (...args) => confirmFn(...args), console,
@@ -100,9 +103,9 @@ function harness({ renderTimeline = false, nativeSync = false, events = false } 
     scope.renderTimeline = renderTimeline;
     scope.nativeSync = nativeSync; scope.registerEvents = events;
     vm.runInContext(source + '\nconst nativeSyncHidden = syncHiddenMessagesState; updateFloatingWidgetUI = () => { if (renderTimeline) renderStoryTimeline(); }; renderRecoveryPoints = () => {}; if (!renderTimeline) renderStoryTimeline = () => {}; if (!nativeSync) syncHiddenMessagesState = () => {}; updateStatusBar = text => messages.push(text); globalThis.api = { scanChatHistory, organizeStoryMemory, runStoryResummarize, resummarizeStoryRange, getPendingBacklog, buildResummarizePlan, resummarizeRoundInPlace, refreshLedgerFromLatestL0, enqueueLiveStateUpdates, enqueuePendingAiTurns, processSingleAiTurn, refreshPromptInjection, retryPendingSummarySave, retryHierarchyMerges, getPendingSummarySave, recoverPendingSummaries, renderStoryRecoveryState, invalidateActiveSummaryWork, syncLegacyHidden: nativeSyncHidden, saveChatMemory, registerMemoryEvents, flushVisibility: () => visibilitySaveQueue, getCachedRoundIndex, interceptor: globalThis.tiandaoMemoryInterceptor, requestSummaryTaskStop, checkpointBeforeChange, importMemoryJsonFile, restoreSelectedRecovery, buildTimelineHtml, buildLedgerHtml, getLedgerFreshness, invalidateRoundIndexCache, updateTodoCompletion, deleteLedgerItem, memoryOperationBusy, clearCurrentChatMemory, saveStoryEntry: window.tiandaoSaveStoryEntry, preview: () => lastInjectionPreview, setScope: value => {storyMemoryScope=value}, setSearch: value => {storySearchQuery=value} }; if (registerEvents) registerMemoryEvents();', scope);
-    vm.runInContext('Object.assign(api, { bindCleanupPanel, cleanup: () => cleanupPreview, selectLedgerCharacter, filterLedger: value => { todoViewFilter = value; } });', scope);
+    vm.runInContext('Object.assign(api, { bindCleanupPanel, cleanup: () => cleanupPreview, selectLedgerCharacter, reorganizeCurrentRoundState, saveCurrentWidgetScroll, restoreCurrentWidgetScroll, captureLedgerDisclosureState });', scope);
     return { api: scope.api, nodes, readers, messages, setConfirm: callback => { confirmFn = callback; },
-        current: () => current, switchTo: value => { installStorage(value); current = value; },
+        current: () => current, switchTo: value => { installStorage(value); current = value; }, document: scope.document,
         persist: value => persisted.set(contextKey(current), structuredClone(value || current.chatMetadata)),
         emit: (name, ...args) => eventSource.emit(name, ...args), nativeSaves: () => nativeSaves, swipeRefreshes: () => swipeRefreshes,
         persistedChat: () => persistedChats.get(contextKey(current)),
@@ -1450,13 +1453,24 @@ function liveModeHarness(mode, overrides = {}) {
     });
     return { h, ctx, memory: ctx.chatMetadata.tiandao_memory };
 }
-function appendLiveRound(h, ctx, round, data = null) {
-    const block = data ? '<details data-suwei-state="1"><summary>溯微状态</summary><suwei_state>' + JSON.stringify(data) + '</suwei_state></details>' : '';
-    ctx.chat.push({ is_user: true, mes: '问题' + round }, { is_user: false, mes: '剧情' + round + block });
+function appendLiveRound(h, ctx, round, data = null, locationEvidence = '') {
+    const payload = data ? structuredClone(data) : null;
+    const evidence = locationEvidence || Object.values(payload?.changes?.characters || {})
+        .map(info => info?.locationEvidence || (info?.location ? `旅人抵达${info.location}。` : ''))
+        .filter(Boolean).join('\n');
+    if (payload?.changes?.characters) for (const info of Object.values(payload.changes.characters)) {
+        if (info?.location && !info.locationEvidence) info.locationEvidence = locationEvidence || `旅人抵达${info.location}。`;
+    }
+    const block = payload ? '<details data-suwei-state="1"><summary>溯微状态</summary><suwei_state>' + JSON.stringify(payload) + '</suwei_state></details>' : '';
+    ctx.chat.push({ is_user: true, mes: '问题' + round }, { is_user: false, mes: '剧情' + round + '。' + evidence + block });
     h.api.invalidateRoundIndexCache(ctx.chat);
 }
-function stateResponse(changes, baseRound = 0) {
-    return new Response(JSON.stringify({ choices: [{ message: { content: JSON.stringify({ version: 1, baseRound, changes }) } }] }), { headers: { 'Content-Type': 'application/json' } });
+function stateResponse(changes, baseRound = 0, locationEvidence = '') {
+    const payload = structuredClone(changes);
+    for (const info of Object.values(payload?.characters || {})) {
+        if (info?.location && !info.locationEvidence) info.locationEvidence = locationEvidence || `旅人抵达${info.location}。`;
+    }
+    return new Response(JSON.stringify({ choices: [{ message: { content: JSON.stringify({ version: 1, baseRound, changes: payload }) } }] }), { headers: { 'Content-Type': 'application/json' } });
 }
 
 test('independent state updates combine the fifth reply with a five-round L0 into five requests', async t => {
@@ -1466,13 +1480,14 @@ test('independent state updates combine the fifth reply with a five-round L0 int
         const body = JSON.parse(options.body); bodies.push(body);
         const round = ctx.chat.length / 2;
         if (body.messages[0].content.includes('l0_summary')) return new Response(JSON.stringify({ choices: [{ message: { content: JSON.stringify({
-            l0_summary: '旅人走到第' + round + '处营地。', keywords: [], stateUpdate: { version: 1, baseRound: round - 1, changes: { time: '时间' + round, characters: { 旅人: { location: '营地' + round } } } },
+            l0_summary: '旅人走到第' + round + '处营地。', keywords: [], stateUpdate: { version: 1, baseRound: round - 1, changes: { time: '时间' + round, characters: { 旅人: { location: '营地' + round, locationEvidence: '旅人抵达营地' + round + '。' } } } },
         }) } }] }));
         const baseRound = Number(body.messages[0].content.match(/baseRound 必须为 (\d+)/)?.[1]);
-        return stateResponse({ time: '时间' + round, characters: { 旅人: { location: '营地' + round } } }, baseRound);
+        return stateResponse({ time: '时间' + round, characters: { 旅人: { location: '营地' + round } } }, baseRound,
+            '旅人抵达营地' + round + '。');
     });
     for (let round = 1; round <= 5; round++) {
-        appendLiveRound(h, ctx, round);
+        appendLiveRound(h, ctx, round, null, '旅人抵达营地' + round + '。');
         await h.api.enqueueLiveStateUpdates(ctx.chat, ctx.chat.length - 1);
         assert.equal(engine.getStateLedgerCursor(memory).round, round, h.messages.at(-1));
         assert.equal(memory.stateLedger.characters.旅人.location, '营地' + round);
@@ -1516,13 +1531,13 @@ test('main-response state uses no independent requests and L0 remains a separate
 test('main-response failures keep the old snapshot and never fall back to paid state calls', async t => {
     const { h, ctx, memory } = liveModeHarness('main_response', { autoSummarizePerTurn: false });
     const fetch = t.mock.method(globalThis, 'fetch', () => { throw Error('不得偷偷调用独立 API'); });
-    appendLiveRound(h, ctx, 1);
+    appendLiveRound(h, ctx, 1, null, '旅人抵达码头。');
     await h.api.enqueueLiveStateUpdates(ctx.chat, 1);
     assert.equal(engine.getStateLedgerCursor(memory).round, 0);
     assert.equal(memory.stateLedger.characters.旅人.location, '城门');
     assert.match(memory.stateSync.lastError.message, /主模型未返回完整状态区块/);
     assert.match(h.api.buildLedgerHtml(memory), /重新读取正文状态（不调用 API）/);
-    ctx.chat[1].mes += '<suwei_state>{"version":1,"baseRound":0,"changes":{"characters":{"旅人":{"location":"码头"}}}}</suwei_state>';
+    ctx.chat[1].mes += '<suwei_state>{"version":1,"baseRound":0,"changes":{"characters":{"旅人":{"location":"码头","locationEvidence":"旅人抵达码头。"}}}}</suwei_state>';
     await h.api.enqueueLiveStateUpdates(ctx.chat, 1, { allowSummary: false });
     assert.equal(engine.getStateLedgerCursor(memory).round, 1);
     assert.equal(memory.stateLedger.characters.旅人.location, '码头');
@@ -1532,8 +1547,8 @@ test('main-response failures keep the old snapshot and never fall back to paid s
 
 test('a failed live-state save retries the generated result without another model call', async t => {
     const { h, ctx, memory } = liveModeHarness('independent', { autoSummarizePerTurn: false });
-    const fetch = t.mock.method(globalThis, 'fetch', async () => stateResponse({ characters: { 旅人: { location: '码头' } } }));
-    appendLiveRound(h, ctx, 1);
+    const fetch = t.mock.method(globalThis, 'fetch', async () => stateResponse({ characters: { 旅人: { location: '码头' } } }, 0, '旅人抵达码头。'));
+    appendLiveRound(h, ctx, 1, null, '旅人抵达码头。');
     ctx.saveMetadata = async () => { throw Error('disk full'); };
     await h.api.enqueueLiveStateUpdates(ctx.chat, 1);
     assert.equal(fetch.mock.callCount(), 1);
@@ -1550,8 +1565,8 @@ test('a failed live-state save retries the generated result without another mode
 for (const sourceChange of ['reopen', 'edited reply', 'changed baseline']) {
     test('a failed live-state save while switching chats handles ' + sourceChange, async t => {
         const { h, ctx, memory } = liveModeHarness('independent', { autoSummarizePerTurn: false });
-        const fetch = t.mock.method(globalThis, 'fetch', async () => stateResponse({ characters: { 旅人: { location: '码头' } } }));
-        appendLiveRound(h, ctx, 1);
+        const fetch = t.mock.method(globalThis, 'fetch', async () => stateResponse({ characters: { 旅人: { location: '码头' } } }, 0, '旅人抵达码头。'));
+        appendLiveRound(h, ctx, 1, null, '旅人抵达码头。');
         const savedChat = structuredClone(ctx.chat);
         const savedMetadata = structuredClone(ctx.chatMetadata);
         let startSave, rejectSave;
@@ -1649,7 +1664,7 @@ test('continuing a main-model reply replaces its prior state effects from the sa
     const fetch = t.mock.method(globalThis, 'fetch', () => { throw Error('正文模式不能调用状态 API'); });
     appendLiveRound(h, ctx, 1, { version: 1, baseRound: 0, changes: { characters: { 旅人: { location: '旧码头' } } } });
     await h.api.enqueueLiveStateUpdates(ctx.chat, 1);
-    ctx.chat[1].mes += '旅人继续走到新码头。<suwei_state>{"version":1,"baseRound":0,"changes":{"characters":{"旅人":{"location":"新码头"}}}}</suwei_state>';
+    ctx.chat[1].mes += '旅人继续走到新码头。<suwei_state>{"version":1,"baseRound":0,"changes":{"characters":{"旅人":{"location":"新码头","locationEvidence":"旅人继续走到新码头。"}}}}</suwei_state>';
     h.api.invalidateRoundIndexCache(ctx.chat);
     await h.api.enqueueLiveStateUpdates(ctx.chat, 1);
     assert.equal(engine.getStateLedgerCursor(memory).round, 1);
@@ -1813,7 +1828,7 @@ test('ledger compares real saved rounds, skips missing baselines and escapes cha
     assert.doesNotMatch(overview(), /铜钥匙|城外/);
 });
 
-test('ledger overview limits new promises, details and scopes to the resolved viewer', () => {
+test('overview covers the full cast while character cards retain their own promises', () => {
     const h = harness(), ctx = h.current(), memory = ctx.chatMetadata.tiandao_memory;
     memory.lastProcessedRound = 1;
     memory.lastProcessedMessageId = 1;
@@ -1826,20 +1841,69 @@ test('ledger overview limits new promises, details and scopes to the resolved vi
     ];
     const render = () => h.api.buildLedgerHtml(memory).split('<section class="sw-ledger-characters"');
     const [overview, characters] = render();
-    assert.match(overview, /本轮新立约定 · 1/);
-    assert.match(overview, /3 未完成/);
-    assert.match(overview, /仅知情/);
-    assert.doesNotMatch(overview, /私下赴约|私密依据/);
-    assert.match(characters, /私下赴约/);
+    assert.match(overview, /本轮变化 · 2/);
+    assert.match(overview, /4 未完成/);
+    assert.doesNotMatch(overview, /仅知情|data-todo-scope|data-todo-viewer-select|我参与的/);
+    assert.match(overview, /共同巡城[\s\S]*私下赴约[\s\S]*私密依据[\s\S]*其他未完成 · 2[\s\S]*修城门[\s\S]*旧档待办/);
+    assert.equal(overview.match(/共同巡城/g).length, 1);
+    const [traveler, guard] = characters.split('data-ledger-card="守卫"');
+    assert.match(traveler, /共同巡城/);
+    assert.doesNotMatch(traveler, /私下赴约|私密依据|修城门/);
+    assert.match(guard, /私下赴约/);
     assert.doesNotMatch(characters, /不可见目击/);
-    h.api.filterLedger('others');
-    const other = render()[0].split('<div class="tiandao-todo-box">')[1];
-    assert.match(other, /修城门/);
-    assert.doesNotMatch(other, /共同巡城|私下赴约|旧档待办/);
     ctx.chat[0].name = '守卫';
-    const [ambiguous] = render();
-    assert.match(ambiguous, /旧档待办/);
-    assert.doesNotMatch(ambiguous, /共同巡城|修城门|私下赴约|data-todo-scope/);
+    assert.equal(render()[0], overview);
+});
+
+test('overview counts each changed task once and ignores pruned completions and reordered people', () => {
+    const h = harness(), memory = h.current().chatMetadata.tiandao_memory;
+    const first = structuredClone(memory.stateLedger);
+    first.todosAndPromises = [
+        { id: 'change', text: '旧<约>', due: '清晨', participantIds: ['甲'] },
+        { id: 'done', text: '交账' }, { id: 'cancel', text: '会面' }, { id: 'expire', text: '取票' },
+        { id: 'steady', text: '留守', participantIds: ['甲', '乙'], awareIds: ['丙', '丁'] },
+        { id: 'past', text: '旧约', status: 'cancelled' },
+        { id: 'gone', text: '已清理', completed: true, completedRound: 1 },
+    ];
+    engine.recordStateLedger(memory, { roundNumber: 1, endMessageId: 1 }, first);
+    const next = structuredClone(memory.stateLedger);
+    const tasks = next.todosAndPromises;
+    tasks.pop();
+    Object.assign(tasks[0], { text: '新约', due: '正午', participantIds: ['甲', '乙'] });
+    Object.assign(tasks[1], { completed: true, completedRound: 2 });
+    tasks[2].status = 'cancelled';
+    tasks[3].status = 'expired';
+    tasks[4].participantIds.reverse();
+    tasks[4].awareIds.reverse();
+    tasks.push({ id: 'a', text: '轮值', ownerId: '甲' }, { id: 'b', text: '轮值', ownerId: '乙' });
+    engine.recordStateLedger(memory, { roundNumber: 2, endMessageId: 3 }, next);
+    const before = structuredClone(memory);
+    const html = h.api.buildLedgerHtml(memory).split('<section class="sw-ledger-characters"')[0];
+    const [changed, older] = html.split('data-fold="ongoing"');
+    assert.match(changed, /R1 → R2 · 6 项变化/);
+    assert.match(changed, /4 未完成[\s\S]*本轮变化 · 6/);
+    assert.match(changed, /变更[\s\S]*内容：旧&lt;约&gt; → 新约[\s\S]*期限：清晨 → 正午[\s\S]*参与：甲 → /);
+    assert.match(changed, /交账[\s\S]*已完成[\s\S]*会面[\s\S]*已取消[\s\S]*取票[\s\S]*已失效/);
+    assert.equal(changed.match(/>新增</g).length, 2);
+    assert.equal(changed.match(/>轮值</g).length, 2);
+    assert.doesNotMatch(changed, /已清理|留守|旧约|旧<约>|data-todo-id="(?:cancel|expire)"/);
+    assert.match(older, /其他未完成 · 1[\s\S]*留守[\s\S]*其他已结束 · 1[\s\S]*旧约/);
+    assert.deepEqual(memory, before);
+});
+
+test('director can complete and undo another character’s task across a snapshot gap', async () => {
+    const h = harness(), ctx = h.current(), memory = ctx.chatMetadata.tiandao_memory;
+    ctx.name1 = '导演';
+    ctx.chat.forEach(message => { delete message.name; });
+    const ledger = { time: '清晨', characters: {}, todosAndPromises: [{ id: 'secret', text: '私下见面', ownerId: '林舟' }] };
+    engine.recordStateLedger(memory, { roundNumber: 1, endMessageId: 1 }, ledger);
+    engine.recordStateLedger(memory, { roundNumber: 3, endMessageId: 5 }, ledger);
+    const overview = () => h.api.buildLedgerHtml(memory).split('<section class="sw-ledger-characters"')[0];
+    assert.match(overview(), /R1 → R3待办无变化[\s\S]*其他未完成 · 1/);
+    await h.api.updateTodoCompletion('secret', true);
+    assert.match(overview(), /0 未完成[\s\S]*R1 → R3变化 · 1[\s\S]*私下见面[\s\S]*已完成/);
+    await h.api.updateTodoCompletion('secret', false);
+    assert.match(overview(), /1 未完成[\s\S]*R1 → R3待办无变化/);
 });
 
 test('ledger directory selection and comparison survive refresh and reset on chat switch', () => {
@@ -2958,4 +3022,453 @@ test('a late interceptor cannot apply an old chat generation after switching cha
     let aborted = false;
     await h.api.interceptor(core, 32768, () => { aborted = true; }, 'normal');
     assert.equal(aborted, true); assert.equal(h.api.preview().chatKey, 'b');
+});
+
+test('director overview stays global through selection, comparison and chat switches without resetting scroll', () => {
+    const h = harness(), ctx = h.current(), memory = ctx.chatMetadata.tiandao_memory;
+    memory.lastProcessedRound = 1;
+    memory.lastProcessedMessageId = 1;
+    memory.stateLedger.characters.守卫 = { present: true, canonicalName: '阿斯塔', location: '卧房' };
+    memory.stateLedger.todosAndPromises = [
+        { id: 'player_only', ownerId: '旅人', text: '旅人私事', sourceRound: 1 },
+        { id: 'guard_only', ownerId: '守卫', text: '准备替换衣物', sourceRound: 1 },
+        { id: 'shared_todo', ownerId: '旅人', participantIds: ['守卫'], text: '清晨议事', sourceRound: 1 },
+    ];
+    let position = 180, maximum = 500;
+    const body = { get scrollTop() { return position; }, set scrollTop(value) { position = Math.min(value, maximum); } };
+    h.nodes.set('tiandao_widget_body', body);
+    const cards = ['旅人', '守卫'].map(name => ({
+        dataset: { ledgerCard: name },
+        set hidden(value) {
+            maximum = value ? 0 : 500;
+            position = Math.min(position, maximum);
+        },
+        parentElement: { prepend() {} },
+        querySelector: () => ({ getAttribute: () => 'true' }),
+    }));
+    const root = { querySelectorAll: selector => selector === '[data-ledger-card]' ? cards : [], querySelector: () => null };
+    h.api.selectLedgerCharacter(root, '守卫', false, false);
+    assert.equal(body.scrollTop, 180, 'selecting a character must not force scrollTop to 0');
+
+    const guardOverview = h.api.buildLedgerHtml(memory).split('<section class="sw-ledger-characters"')[0];
+    assert.match(guardOverview, /本轮变化 · 3/);
+    assert.match(guardOverview, /旅人私事[\s\S]*准备替换衣物[\s\S]*主责：阿斯塔[\s\S]*清晨议事/);
+    assert.equal((guardOverview.match(/data-reorganize-round-state/g) || []).length, 1);
+    h.api.selectLedgerCharacter(root, '', true, false);
+    ctx.name1 = '旁白';
+    ctx.chat.forEach(message => { delete message.name; });
+    assert.equal(h.api.buildLedgerHtml(memory).split('<section class="sw-ledger-characters"')[0], guardOverview);
+    const other = makeContext('other');
+    other.name1 = '导演';
+    other.chat.forEach(message => { delete message.name; });
+    other.chatMetadata.tiandao_memory = structuredClone(memory);
+    h.switchTo(other);
+    const unknown = h.api.buildLedgerHtml(other.chatMetadata.tiandao_memory).split('<section class="sw-ledger-characters"')[0];
+    assert.match(unknown, /本轮变化 · 3[\s\S]*旅人私事[\s\S]*准备替换衣物[\s\S]*清晨议事/);
+});
+
+test('widget scroll memory is isolated by chat and ignores old DOM scroll events during a chat switch', () => {
+    const h = harness(), a = h.current(), b = makeContext('b');
+    h.document.querySelector = () => null;
+    const body = { dataset: {}, scrollTop: 0 };
+    h.nodes.set('tiandao_widget_body', body);
+    h.api.restoreCurrentWidgetScroll();
+    body.scrollTop = 240;
+    h.api.saveCurrentWidgetScroll();
+    h.switchTo(b);
+    body.scrollTop = 350;
+    h.api.saveCurrentWidgetScroll();
+    h.api.restoreCurrentWidgetScroll();
+    assert.equal(body.scrollTop, 0);
+    body.scrollTop = 520;
+    h.api.saveCurrentWidgetScroll();
+    h.switchTo(a);
+    h.api.saveCurrentWidgetScroll();
+    h.api.restoreCurrentWidgetScroll();
+    assert.equal(body.scrollTop, 240);
+    h.switchTo(b);
+    h.api.restoreCurrentWidgetScroll();
+    assert.equal(body.scrollTop, 520);
+});
+
+test('ledger rerender opens the completed group before restoring scroll and focus', () => {
+    const h = harness();
+    let position = 240, maximum = 500, endedOpen = false;
+    const body = { get scrollTop() { return position; }, set scrollTop(value) { position = Math.min(value, maximum); } };
+    h.nodes.set('tiandao_widget_body', body);
+    const ended = { dataset: { fold: 'past' }, classList: ['tiandao-todo-past'],
+        closest: () => null,
+        get open() { return endedOpen; }, set open(value) { endedOpen = value; maximum = value ? 500 : 60; },
+    };
+    const control = { dataset: { todoId: 'one' }, classList: ['tiandao-todo-check'], matches: () => false,
+        closest: selector => selector === '.tiandao-todo-past' ? ended : selector === '[data-ledger-task]' ? { dataset: { ledgerTask: 'one' } } : null,
+        focus(options) { assert.equal(options.preventScroll, true); h.document.activeElement = control; },
+    };
+    h.document.activeElement = control;
+    let controls = [control], folds = [];
+    const root = { dataset: { ledgerScope: 'a' }, contains: node => node === control,
+        querySelector: () => null,
+        querySelectorAll: selector => selector === 'details' ? folds : controls,
+    };
+    const restore = h.api.captureLedgerDisclosureState(root, 'a');
+    ended.open = false;
+    body.scrollTop = 0;
+    h.document.activeElement = null;
+    controls = [control]; folds = [ended];
+    restore();
+    assert.equal(ended.open, true);
+    assert.equal(body.scrollTop, 240);
+    assert.equal(h.document.activeElement, control);
+});
+
+test('reorganizeCurrentRoundState re-extracts current round state from prior baseline while preserving story summaries', async t => {
+    const { h, ctx, memory } = liveModeHarness('with_summary', { l0RoundsPerSummary: 1, autoSummarizePerTurn: false });
+    ctx.chat = [
+        { is_user: true, mes: '第一轮行动' },
+        { is_user: false, mes: '旅人在城门收好铜钥匙。' },
+        { is_user: true, mes: '第二轮前往卧房更衣' },
+        { is_user: false, mes: '旅人进入卧房脱下黑色外袍放在椅背上。' },
+    ];
+    h.api.invalidateRoundIndexCache(ctx.chat);
+    const round1Ledger = {
+        time: '清晨',
+        characters: { 旅人: { location: '城门', wear: '黑色外袍、白衬衫', inventory: ['铜钥匙'], placedItems: [], removedItemsLock: [] } },
+        todosAndPromises: [],
+    };
+    const round2BadLedger = {
+        time: '清晨',
+        characters: { 旅人: { location: '城门', wear: '黑色外袍、白衬衫', inventory: ['铜钥匙'], placedItems: ['黑色外袍：椅背，当前未穿'], removedItemsLock: [] } },
+        todosAndPromises: [],
+    };
+    memory.archivePool = [
+        { id: 'l0-1', level: 0, roundRange: '1', startMessageId: 0, endMessageId: 1, text: '手改保留的第一轮剧情。', postStateSnapshot: structuredClone(round1Ledger) },
+        { id: 'l0-2', level: 0, roundRange: '2', startMessageId: 2, endMessageId: 3, text: '手改保留的第二轮剧情。', postStateSnapshot: structuredClone(round2BadLedger) },
+    ];
+    memory.levels[0] = structuredClone(memory.archivePool);
+    memory.stateLedger = structuredClone(round2BadLedger);
+    memory.lastProcessedRound = 2;
+    memory.lastProcessedMessageId = 3;
+
+    let apiCalls = 0;
+    t.mock.method(globalThis, 'fetch', async (_url, options) => {
+        apiCalls++;
+        const body = JSON.parse(options.body);
+        assert.match(body.messages[0].content, /baseRound 必须为 1/);
+        return stateResponse({
+            time: '辰时',
+            characters: {
+                旅人: {
+                    location: '卧房',
+                    locationEvidence: '旅人进入卧房脱下黑色外袍放在椅背上。',
+                    wear: '白衬衫',
+                    removedItemsLockAdd: ['黑色外袍：搭在椅背上'],
+                },
+            },
+        }, 1);
+    });
+
+    const ok = await h.api.reorganizeCurrentRoundState();
+    assert.equal(ok, true);
+    assert.equal(apiCalls, 1);
+    assert.equal(memory.stateLedger.time, '辰时');
+    assert.equal(memory.stateLedger.characters.旅人.location, '卧房');
+    assert.equal(memory.stateLedger.characters.旅人.wear, '白衬衫');
+    assert.deepEqual(memory.stateLedger.characters.旅人.removedItemsLock, ['黑色外袍：搭在椅背上']);
+    assert.deepEqual(memory.stateLedger.characters.旅人.placedItems, []);
+    assert.equal(memory.archivePool[0].text, '手改保留的第一轮剧情。');
+    assert.equal(memory.archivePool[1].text, '手改保留的第二轮剧情。');
+    assert.equal(memory.levels[0][1].postStateSnapshot.characters.旅人.location, '卧房');
+    assert.equal(engine.resolveStateLedgerAfterEntry(memory, memory.archivePool[1]).characters.旅人.location, '卧房');
+});
+
+test('reorganizeCurrentRoundState in main_response mode re-reads embedded state block without API call', async t => {
+    const { h, ctx, memory } = liveModeHarness('main_response', { autoSummarizePerTurn: false });
+    const fetch = t.mock.method(globalThis, 'fetch', () => { throw Error('main_response 重整不得调用独立 API'); });
+    appendLiveRound(h, ctx, 1, { version: 1, baseRound: 0, changes: { characters: { 旅人: { location: '旧码头' } } } });
+    await h.api.enqueueLiveStateUpdates(ctx.chat, 1);
+    assert.equal(memory.stateLedger.characters.旅人.location, '旧码头');
+
+    // User or regex fixed the state block in the latest reply and clicks reorganizeCurrentRoundState
+    ctx.chat[1].mes = '旅人抵达北门客栈。<details data-suwei-state="1"><summary>溯微状态</summary><suwei_state>'
+        + JSON.stringify({ version: 1, baseRound: 0, changes: { characters: { 旅人: {
+            location: '北门客栈', locationEvidence: '旅人抵达北门客栈。',
+        } } } })
+        + '</suwei_state></details>';
+    h.api.invalidateRoundIndexCache(ctx.chat);
+    const ok = await h.api.reorganizeCurrentRoundState();
+    assert.equal(ok, true);
+    assert.equal(fetch.mock.callCount(), 0);
+    assert.equal(memory.stateLedger.characters.旅人.location, '北门客栈');
+    assert.equal(engine.getStateLedgerCursor(memory).round, 1);
+});
+
+test('cleanup preview shows diff badges and records persistent applied notice after saving', async () => {
+    const { h, ui } = cleanupFixture();
+    const appliedNode = { hidden: true, textContent: '' };
+    h.nodes.set('tiandao_cleanup_applied', appliedNode);
+    ui.open.click();
+    assert.match(ui.summary.textContent, /仅本地扫描[\s\S]*已勾选 1 项/);
+    assert.match(ui.results.innerHTML, /将应用/);
+    assert.match(ui.results.innerHTML, /tiandao-cleanup-diff-tag/);
+    await ui.apply.click();
+    assert.equal(appliedNode.hidden, false);
+    assert.match(appliedNode.textContent, /已应用 1 项梳理修改/);
+});
+
+for (const synced of [false, true]) {
+    test('manual state reorganization ' + (synced ? 'replaces a synced round' : 'catches up pending rounds') + ' with confirmation and save retry', async t => {
+        const { h, ctx, memory } = liveModeHarness('with_summary', { autoSummarizePerTurn: false });
+        appendLiveRound(h, ctx, 1);
+        appendLiveRound(h, ctx, 2);
+        if (synced) {
+            engine.recordStateLedger(memory, { endMessageId: 1, roundNumber: 1 }, structuredClone(memory.stateLedger));
+            engine.recordStateLedger(memory, { endMessageId: 3, roundNumber: 2 }, { ...structuredClone(memory.stateLedger), time: '旧时间' });
+            memory.archivePool = [{ id: 'story', level: 0, startMessageId: 0, endMessageId: 3,
+                roundRange: '1-2', text: '手改剧情', stateMessageId: 1, stateRound: 1,
+                postStateSnapshot: structuredClone(memory.stateLedger) }];
+            memory.levels[0] = structuredClone(memory.archivePool);
+            memory.lastProcessedRound = 2;
+            memory.lastProcessedMessageId = 3;
+        }
+        const baseRound = synced ? 1 : 0;
+        const fetch = t.mock.method(globalThis, 'fetch', async () => stateResponse({ time: '午时' }, baseRound));
+        h.setConfirm(message => {
+            assert.match(message, synced ? /第 2 轮原文.*独立 API/ : /第 1–2 轮原文.*独立 API/);
+            return false;
+        });
+        assert.equal(await h.api.reorganizeCurrentRoundState(), false);
+        assert.equal(fetch.mock.callCount(), 0);
+        h.setConfirm(() => true);
+        ctx.saveMetadata = async () => { throw Error('disk full'); };
+        assert.equal(await h.api.reorganizeCurrentRoundState(), false);
+        assert.equal(engine.getStateLedgerCursor(memory).round, synced ? 2 : 0);
+        assert.notEqual(memory.stateLedger.time, '午时');
+        const pending = h.api.getPendingSummarySave();
+        assert.equal(pending?.kind, 'reorganize', h.messages.join(' '));
+        assert.equal(await h.api.reorganizeCurrentRoundState(), false, 'failed retry must keep the generated result');
+        assert.equal(h.api.getPendingSummarySave(), pending);
+        ctx.saveMetadata = async () => {};
+        assert.equal(await h.api.reorganizeCurrentRoundState(), true);
+        assert.equal(h.api.getPendingSummarySave(), null);
+        assert.equal(memory.stateLedger.time, '午时');
+        assert.equal(engine.getStateLedgerCursor(memory).round, 2);
+        assert.equal(memory.lastProcessedRound, synced ? 2 : 0);
+        if (synced) {
+            assert.equal(memory.archivePool[0].text, '手改剧情');
+            assert.equal(memory.levels[0][0].postStateSnapshot.time, '午时');
+            assert.equal(memory.archivePool[0].stateRound, 2);
+            assert.equal(memory.levels[0][0].stateMessageId, 3);
+        }
+        assert.equal(fetch.mock.callCount(), 1);
+    });
+}
+
+for (const sourceChange of ['reopen', 'edited reply', 'changed baseline']) {
+    test('manual state reorganization retains a failed save after chat array reuse: ' + sourceChange, async t => {
+        const { h, ctx, memory } = liveModeHarness('independent', { autoSummarizePerTurn: false });
+        appendLiveRound(h, ctx, 1);
+        const savedChat = structuredClone(ctx.chat), savedMetadata = structuredClone(ctx.chatMetadata);
+        const fetch = t.mock.method(globalThis, 'fetch', async () => stateResponse({ time: '午时' }));
+        let startSave, rejectSave, nextSaves = 0;
+        const started = new Promise(resolve => { startSave = resolve; });
+        ctx.saveMetadata = () => new Promise((_resolve, reject) => { rejectSave = reject; startSave(); });
+        t.after(() => rejectSave?.(Error('fixture cleanup')));
+        const work = h.api.reorganizeCurrentRoundState();
+        await started;
+        assert.equal(memory.stateLedger.time, '午时');
+        const next = makeContext(ctx.chatId);
+        next.characterId = 1;
+        next.chat[1].mes = '另一人物的聊天内容';
+        next.saveMetadata = async () => { nextSaves++; };
+        ctx.chat.splice(0, ctx.chat.length, ...next.chat);
+        next.chat = ctx.chat;
+        h.switchTo(next);
+        h.api.invalidateActiveSummaryWork('切换聊天');
+        const messageCount = h.messages.length;
+        rejectSave(Error('disk full'));
+        assert.equal(await work, false);
+        assert.equal(memory.stateLedger.time, '清晨');
+        assert.equal(engine.getStateLedgerCursor(memory).round, 0);
+        assert.equal(ctx.chatMetadata.suwei_memory_recovery_v1, undefined);
+        assert.equal(h.api.getPendingSummarySave(), null);
+        assert.equal(next.chatMetadata.tiandao_memory.stateLedger.time, '清晨');
+        assert.equal(nextSaves, 0);
+        assert.equal(h.messages.length, messageCount);
+
+        ctx.chat.splice(0, ctx.chat.length, ...savedChat);
+        const reopened = { ...ctx, chatMetadata: savedMetadata, saveMetadata: async () => {} };
+        h.switchTo(reopened);
+        if (sourceChange === 'edited reply') reopened.chat[1].mes = '原聊天的回复已改写';
+        if (sourceChange === 'changed baseline') savedMetadata.tiandao_memory.stateLedger.time = '人工修正';
+        if (sourceChange !== 'reopen') {
+            assert.equal(h.api.getPendingSummarySave(), null);
+            assert.equal(savedMetadata.tiandao_memory.stateLedger.time, sourceChange === 'changed baseline' ? '人工修正' : '清晨');
+        } else {
+            assert.equal(h.api.getPendingSummarySave()?.kind, 'reorganize');
+            assert.equal(await h.api.reorganizeCurrentRoundState(), true);
+            assert.equal(savedMetadata.tiandao_memory.stateLedger.time, '午时');
+            assert.equal(engine.getStateLedgerCursor(savedMetadata.tiandao_memory).round, 1);
+            assert.equal(h.api.getPendingSummarySave(), null);
+            assert.equal(savedMetadata.suwei_memory_recovery_v1.length, 1);
+        }
+        assert.equal(fetch.mock.callCount(), 1);
+    });
+}
+
+test('manual embedded state retains the initial ledger and rejects an obsolete base', async () => {
+    const { h, ctx, memory } = liveModeHarness('main_response', { autoSummarizePerTurn: false });
+    appendLiveRound(h, ctx, 1, { version: 1, baseRound: 0, changes: { time: '午时' } });
+    assert.equal(await h.api.reorganizeCurrentRoundState(), true);
+    assert.equal(await h.api.reorganizeCurrentRoundState(), true);
+    assert.equal(memory.stateLedger.characters.旅人.location, '城门');
+    appendLiveRound(h, ctx, 2, { version: 1, baseRound: 1, changes: { time: '午后' } });
+    assert.equal(await h.api.reorganizeCurrentRoundState(), true);
+    ctx.chat[3].mes = ctx.chat[3].mes.replace('"baseRound":1', '"baseRound":0').replace('午后', '夜晚');
+    h.api.invalidateRoundIndexCache(ctx.chat);
+    assert.equal(await h.api.reorganizeCurrentRoundState(), false);
+    assert.equal(memory.stateLedger.time, '午后');
+});
+
+test('replaying the latest embedded state does not repeat a transfer or clothing removal', async () => {
+    const { h, ctx, memory } = liveModeHarness('main_response', { autoSummarizePerTurn: false });
+    memory.stateLedger.characters.旅人.inventory = ['铜钥匙'];
+    memory.stateLedger.characters.旅人.wear = '黑色外袍、白衬衫';
+    memory.stateLedger.characters.阿斯塔 = { location: '城门', inventory: [] };
+    appendLiveRound(h, ctx, 1, { version: 1, baseRound: 0, changes: { time: '清晨' } });
+    assert.equal(await h.api.reorganizeCurrentRoundState(), true);
+    appendLiveRound(h, ctx, 2, { version: 1, baseRound: 1, changes: { characters: {
+        旅人: { inventoryRemove: ['铜钥匙'], wear: '白衬衫', removedItemsLockAdd: ['黑色外袍：椅背上'] },
+        阿斯塔: { inventoryAdd: ['铜钥匙'] },
+    } } });
+    assert.equal(await h.api.reorganizeCurrentRoundState(), true);
+    const once = structuredClone(memory.stateLedger);
+    assert.deepEqual(once.characters.旅人.inventory, []);
+    assert.deepEqual(once.characters.阿斯塔.inventory, ['铜钥匙']);
+    assert.deepEqual(once.characters.旅人.removedItemsLock, ['黑色外袍：椅背上']);
+    assert.equal(await h.api.reorganizeCurrentRoundState(), true);
+    assert.deepEqual(structuredClone(memory.stateLedger), once);
+    assert.equal(engine.getStateLedgerAtMessage(memory, 1).ledger.characters.旅人.inventory[0], '铜钥匙');
+});
+
+test('state reorganization expands to the available grouped baseline and preserves grouped story text', async t => {
+    const { h, ctx, memory } = liveModeHarness('with_summary', { autoSummarizePerTurn: false });
+    appendLiveRound(h, ctx, 1);
+    appendLiveRound(h, ctx, 2);
+    ctx.chat[3].mes = '旅人抵达山下。';
+    h.api.invalidateRoundIndexCache(ctx.chat);
+    memory.archivePool = [{ id: 'grouped', level: 0, startMessageId: 0, endMessageId: 3,
+        roundRange: '1-2', text: '完整保留的两轮手改剧情', postStateSnapshot: structuredClone(memory.stateLedger) }];
+    memory.levels[0] = structuredClone(memory.archivePool);
+    memory.lastProcessedRound = 2;
+    memory.lastProcessedMessageId = 3;
+    h.setConfirm(message => { assert.match(message, /第 0 轮快照.*第 1–2 轮原文/); return true; });
+    const fetch = t.mock.method(globalThis, 'fetch', async (_url, options) => {
+        const body = JSON.parse(options.body);
+        assert.match(body.messages[0].content, /baseRound 必须为 0/);
+        assert.match(body.messages[1].content, /剧情1/);
+        assert.match(body.messages[1].content, /旅人抵达山下/);
+        return stateResponse({ characters: { 旅人: { location: '山下', locationEvidence: '旅人抵达山下。' } } });
+    });
+    assert.equal(await h.api.reorganizeCurrentRoundState(), true, h.messages.join(' '));
+    assert.equal(fetch.mock.callCount(), 1);
+    assert.equal(memory.stateLedger.characters.旅人.location, '山下');
+    assert.equal(memory.archivePool[0].text, '完整保留的两轮手改剧情');
+    assert.equal(memory.levels[0][0].postStateSnapshot.characters.旅人.location, '山下');
+});
+
+test('state reorganization refuses a missing historical baseline before making a paid request', async t => {
+    const { h, ctx, memory } = liveModeHarness('independent', { autoSummarizePerTurn: false });
+    appendLiveRound(h, ctx, 1);
+    appendLiveRound(h, ctx, 2);
+    memory.stateSync = { version: 1, base: { endMessageId: 3, round: 2, ledger: structuredClone(memory.stateLedger) }, entries: [] };
+    const fetch = t.mock.method(globalThis, 'fetch', () => { throw Error('missing baseline must not call API'); });
+    assert.equal(await h.api.reorganizeCurrentRoundState(), false);
+    assert.equal(fetch.mock.callCount(), 0);
+    assert.match(h.messages.at(-1), /缺少可用的历史状态快照/);
+});
+
+for (const change of ['stop', 'chat', 'source', 'ledger', 'settings', 'new reply']) {
+    test('manual state reorganization discards a response after ' + change + ' changes', async t => {
+        const { h, ctx, memory } = liveModeHarness('with_summary', { autoSummarizePerTurn: false });
+        appendLiveRound(h, ctx, 1);
+        const fetch = t.mock.method(globalThis, 'fetch', async () => {
+            if (change === 'stop') h.api.requestSummaryTaskStop();
+            if (change === 'chat') h.switchTo(makeContext('b'));
+            if (change === 'source') ctx.chat[1].mes = '原文已编辑';
+            if (change === 'ledger') memory.stateLedger.characters.旅人.location = '人工修正地点';
+            if (change === 'settings') ctx.extensionSettings['tiandao-memory-engine'].stateUpdateMode = 'main_response';
+            if (change === 'new reply') appendLiveRound(h, ctx, 2);
+            return stateResponse({ time: '不应生效' });
+        });
+        assert.equal(await h.api.reorganizeCurrentRoundState(), false);
+        assert.equal(fetch.mock.callCount(), 1);
+        assert.equal(memory.stateLedger.time, '清晨');
+        assert.equal(engine.getStateLedgerCursor(memory).round, 0);
+        assert.equal(memory.stateLedger.characters.旅人.location, change === 'ledger' ? '人工修正地点' : '城门');
+        assert.equal(ctx.chatMetadata.suwei_memory_recovery_v1, undefined);
+        assert.equal(h.api.getPendingSummarySave(), null);
+    });
+}
+
+test('summary and state reorganization read persona, character card and activated world info unless disabled', async t => {
+    const h = harness({ events: true }), ctx = h.current();
+    Object.assign(ctx.extensionSettings['tiandao-memory-engine'], {
+        apiUrl: 'https://fixture.invalid/v1',
+        apiKey: 'fixture',
+        model: 'test',
+        summaryRetryCount: 0,
+    });
+    ctx.name1 = '维安诺';
+    ctx.name2 = '阿斯塔';
+    ctx.characters = [{
+        avatar: 'test.png',
+        name: '阿斯塔',
+        description: '{{user}}与{{char}}均为男性。',
+        personality: '冷静',
+        scenario: '大教堂',
+    }];
+    ctx.powerUserSettings = { persona_description: '{{user}}是男性审判官，{{char}}称其大人。' };
+    ctx.chat = [
+        { is_user: true, name: '维安诺', mes: '我推开告解室的门。' },
+        { is_user: false, name: '阿斯塔', mes: '他低声问候：「大人。」' },
+    ];
+    ctx.chatMetadata.tiandao_memory = engine.createEmptyMemoryData();
+    await h.emit('WORLD_INFO_ACTIVATED', [
+        { uid: 'w1', key: ['告解室'], comment: '专属告解室', content: '中央大教堂内的专属告解室。' },
+    ]);
+    const bodies = [];
+    t.mock.method(globalThis, 'fetch', async (_url, options) => {
+        const body = JSON.parse(options.body);
+        bodies.push(body);
+        const userText = body.messages.at(-1).content;
+        const payload = userText.includes('【状态快照】')
+            ? { version: 1, baseRound: 0, changes: { characters: { 维安诺: { location: '专属告解室' } } } }
+            : {
+                l0_summary: '维安诺进入专属告解室，阿斯塔称维安诺为大人。',
+                keywords: ['告解室'],
+                stateLedger: {
+                    time: '深夜',
+                    characters: {
+                        维安诺: { location: '专属告解室' },
+                        阿斯塔: { location: '专属告解室', addressing: '阿斯塔称维安诺「大人」' },
+                    },
+                },
+            };
+        return new Response(JSON.stringify({ choices: [{ message: { content: JSON.stringify(payload) } }] }));
+    });
+
+    await h.api.organizeStoryMemory();
+    assert.equal(bodies.length, 1);
+    assert.match(bodies[0].messages[1].content, /维安诺是男性审判官/);
+    assert.match(bodies[0].messages[1].content, /维安诺与阿斯塔均为男性/);
+    assert.match(bodies[0].messages[1].content, /中央大教堂内的专属告解室/);
+
+    await h.api.reorganizeCurrentRoundState();
+    assert.equal(bodies.length, 2);
+    assert.match(bodies[1].messages[1].content, /维安诺是男性审判官/);
+
+    ctx.extensionSettings['tiandao-memory-engine'].includeHostContext = false;
+    await h.api.reorganizeCurrentRoundState();
+    assert.equal(bodies.length, 3);
+    assert.doesNotMatch(bodies[2].messages[1].content, /维安诺是男性审判官|中央大教堂内的专属告解室/);
 });

@@ -1,5 +1,9 @@
-import { characterDisplayName } from './character-memory.js';
+import { characterDisplayName, normalizeGrowth } from './character-memory.js';
+import { growthSource, isPublicGrowth } from './growth-continuity.js';
+import { isTodoActive, isTodoInvolved, normalizeTodoList } from './todo-memory.js';
 import { matchScenePlace } from './place-memory.js';
+import { publicEvidenceText } from './evidence-view.js';
+import { compareStoryTime, parseStoryTime } from './story-clock.js';
 
 export const WORLD_MODES = Object.freeze({ off: '关闭剧情推进', routine: '日常自动推进',
     autonomous: '全面自动推进', review: '先审阅再采用' });
@@ -26,9 +30,10 @@ export function worldExtractionRule(mode, { narrativeMemory = false } = {}) {
         actorRule + 'thread 沿用同一事项名，activity 写完整最新结果。stage 取 active 或 resolved。已经完成的事项不反复发生。',
         '可选 region 写 location 所属区域，沿用正文原名。同名地点不明时不猜。',
         'NPC 长期目标有变化时附 goal:{"target":"目标","motive":"动机","obstacle":"阻碍","resources":"可用资源","boundary":"底线","status":"active"}。每项限80字，未知省略。沿用原 thread，受阻 blocked、搁置 paused 均保持 active 事项，条件未变不自动恢复。失败 failed、达成 achieved、放弃 abandoned 用 stage=resolved，勿强求成功。',
-        '连锁影响可附 effects，每项限120字。confirmed 已确认后果、ongoing 仍持续的影响仅限 observed，逐字摘自 evidence。原事件结束不代表影响结束。potential 仅为潜在走向，即使采用也未发生，不得混入 activity、observable、摘要、账本或其他事实。后续有新正文依据才可确认。',
+        '连锁影响可附 effects，每项限120字。confirmed 已确认后果、ongoing 仍持续的影响仅限 observed，逐字摘自 evidence；ongoing 只记公开可感知的持续结果，不写秘密动机、心理或私密依据。原事件结束不代表影响结束。potential 仅为潜在走向，即使采用也未发生，不得混入 activity、observable、摘要、账本或其他事实。后续有新正文依据才可确认。',
         ...(narrativeMemory ? [
             '可选字段 {"occurredAt":"发生时间","knownAt":"获知时间","channel":"传播渠道","knownBy":["获知人"],"knownIn":["消息已传到的地区"]}。沿用正文明确的故事时间（如第3天、2026-05-01 09:00），不把计划当结果、回忆当新进展。获知不得早于发生。',
+            '时间锚点尽量沿用账本的同一历法与精度；本段明确承接已有日期时，可据此写完整日期与时刻，不凭相对措辞编造日期。knownAt 已有明确时刻时保留时刻；当前时间不明、只知同一天而不知时刻、或历法无法对齐时，不能判定该消息已送达。',
             '当地可见的变化只写 location 和 observable。跨地传播或限定知情时，channel、knownBy 和 knownIn 只引用 evidence 中明示的渠道、实际收信人或传达地区，获知时间不明就省略。不凭空传播，不把提及、寄出视为送达。无可感知迹象用 hidden。',
         ] : []),
         '正文明确发生的进展用 kind=observed，evidence 引用进展原文。补充创作的幕后发展用 kind=proposed，evidence 引用时间跳跃或因果触发原文。两者分别处理，推演内容只放 worldNotes。l0_summary、stateLedger、stateUpdate、placeNotes、relationNotes 和 factChanges 只记录正文已发生的事实。',
@@ -51,34 +56,9 @@ function ledgerActorKey(characters, value) {
     return matches.length === 1 ? matches[0] : null;
 }
 
-// Compare only explicit anchors on the same clock. Relative phrases, elapsed rounds
-// and real time must never establish that a message has arrived.
-function storyStamp(value) {
-    if (!value || typeof value !== 'string') return null;
-    const stamp = fold(value);
-    const clock = stamp.match(/(?:\s+|t|(?<=[日天]))([01]?\d|2[0-3]):([0-5]\d)$/u);
-    const date = clock ? stamp.slice(0, clock.index).trim() : stamp;
-    const minute = clock ? Number(clock[1]) * 60 + Number(clock[2]) : null;
-    const ordinal = date.match(/^第\s*(\d{1,7}|[一二三四五六七八九两]?十[一二三四五六七八九]?|[一二三四五六七八九两])\s*[天日]$/u);
-    if (ordinal) {
-        const digits = ordinal[1].replace(/两/g, '二').replace(/[一二三四五六七八九]/g, d => '一二三四五六七八九'.indexOf(d) + 1);
-        const [tens, units] = digits.split('十');
-        const day = units === undefined ? Number(tens) : Number(tens || 1) * 10 + Number(units);
-        return { type: 'ordinal', day, minute };
-    }
-    const calendar = date.match(/^(\d{4})年(\d{1,2})月(\d{1,2})日$/u) ?? date.match(/^(\d{4})[-/](\d{1,2})[-/](\d{1,2})$/u);
-    if (!calendar) return null;
-    const [, year, month, day] = calendar.map(Number);
-    if (month < 1 || month > 12 || day < 1 || day > new Date(Date.UTC(year, month, 0)).getUTCDate()) return null;
-    return { type: 'date', day: Date.UTC(year, month - 1, day) / 86400000, minute };
-}
-
 export function compareTime(left, right) {
-    const a = storyStamp(left), b = storyStamp(right);
-    if (!a || !b || a.type !== b.type) return null;
-    if (a.day !== b.day) return a.day - b.day;
-    if (a.minute === b.minute) return 0;
-    return a.minute === null || b.minute === null ? null : a.minute - b.minute;
+    const order = compareStoryTime(left, right);
+    return order === 'before' ? -1 : order === 'after' ? 1 : order === 'same' ? 0 : null;
 }
 
 const goalStatuses = { active: '进行中', blocked: '受阻', paused: '搁置', failed: '失败', achieved: '达成', abandoned: '放弃' };
@@ -110,6 +90,11 @@ function shortFields(raw, labels, max) {
     return fields;
 }
 
+function publicOngoing(note) {
+    return note.kind === 'observed' && note.visibility === 'observable' && Boolean(note.observable?.trim())
+        && text(note.effects?.ongoing, 120) && growthSource(note.evidence).visible(note.effects.ongoing);
+}
+
 function evolutionFields(raw) {
     const fields = {};
     if (raw.goal !== undefined) {
@@ -121,6 +106,7 @@ function evolutionFields(raw) {
     if (raw.effects !== undefined) {
         const effects = shortFields(raw.effects, effectLabels, 120);
         if (!effects || !Object.values(effects).some(Boolean)) return null;
+        if (effects.ongoing && !publicOngoing({ ...raw, effects })) return null;
         for (const consequence of [effects.confirmed, effects.ongoing]) {
             if (!consequence) continue;
             if (raw.kind !== 'observed' || !raw.evidence.includes(consequence)) return null;
@@ -162,6 +148,7 @@ export function normalizeWorldNotes(value, { strict = false, sourceText, charact
     mode = 'off', fromModel = false } = {}) {
     const invalid = () => { if (strict) throw Error('世界剧情记录格式无效'); };
     if (!Array.isArray(value) || (fromModel && value.length > 12)) { invalid(); return []; }
+    const evidenceSource = sourceText === undefined ? undefined : publicEvidenceText(sourceText);
     const result = [];
     for (const raw of value) {
         if (!raw || !text(raw.actor, 200) || !text(raw.thread, 100) || !text(raw.activity, 500)
@@ -172,22 +159,29 @@ export function normalizeWorldNotes(value, { strict = false, sourceText, charact
             || (raw.visibility === 'hidden' && raw.observable.trim())) { invalid(); continue; }
         const fields = continuityFields(raw), evolution = evolutionFields(raw);
         const evidence = raw.evidence.trim();
-        if (!fields || !evolution || compareTime(fields.knownAt, fields.occurredAt || raw.time) < 0) { invalid(); continue; }
-        if (sourceText !== undefined && !sourceText.includes(evidence)) continue;
+        const occurrenceTime = fields?.occurredAt || raw.time;
+        if (!fields || !evolution) { invalid(); continue; }
+        if (fields.knownAt && occurrenceTime) {
+            const knownOrder = compareStoryTime(fields.knownAt, occurrenceTime);
+            if (knownOrder === 'before' || knownOrder === 'incomparable') { invalid(); continue; }
+        }
+        if (evidenceSource !== undefined && !evidenceSource.includes(evidence)) continue;
+        if (fromModel && raw.kind === 'observed' && raw.visibility === 'observable'
+            && evidenceSource !== undefined && !evidenceSource.includes(raw.observable.trim())) continue;
         let actor = raw.actor.trim();
         if (fromModel) {
-            if (compareTime(fields.occurredAt || raw.time, storyTime) > 0) continue;
+            if (occurrenceTime && storyTime && compareStoryTime(occurrenceTime, storyTime) === 'after') continue;
             if (fields.actorType === 'faction') {
                 if (!Array.isArray(factions) || !factions.some(name => typeof name === 'string' && name.trim() === actor)
-                    || typeof sourceText !== 'string' || !evidence.includes(actor) || evidence === actor) continue;
+                    || typeof evidenceSource !== 'string' || !evidence.includes(actor) || evidence === actor) continue;
             } else {
                 actor = ledgerActorKey(characters, raw.actor);
                 if (!actor || (raw.kind === 'proposed' && characters[actor]?.present !== false)) continue;
             }
             // Never silently drop a restriction and turn a private delivery into local news.
             const audience = [...(fields.knownBy ?? []), ...(fields.knownIn ?? [])];
-            if ((fields.channel || audience.length) && (!usable(fields.channel) || typeof sourceText !== 'string'
-                || ![fields.channel, ...audience].every(term => usable(term) && evidence.includes(term)))) continue;
+            if ((fields.channel || audience.length) && (!usable(fields.channel) || typeof evidenceSource !== 'string'
+                || ![fields.channel, ...audience].every(term => usable(term) && evidenceSource.includes(term)))) continue;
             if (fields.knownBy) fields.knownBy = [...new Set(fields.knownBy.map(name => ledgerActorKey(characters, name) ?? name))];
         }
         const decision = fromModel ? (raw.kind === 'observed' || mode === 'autonomous'
@@ -218,24 +212,33 @@ export function normalizeWorldDecisions(value, { strict = false } = {}) {
 
 // Decisions share the L0 source boundary, so a rewind also rewinds approvals.
 export function worldStoryRecords(archive = [], generationEnd = Infinity) {
-    const records = new Map(), decisions = [];
+    const records = [], recordsById = new Map(), decisions = [];
     const sources = archive.filter(entry => entry?.level === 0 && Number.isInteger(entry.startMessageId)
         && entry.startMessageId >= 0 && Number.isInteger(entry.endMessageId) && entry.endMessageId >= entry.startMessageId
         && entry.endMessageId <= generationEnd).sort((a, b) => a.endMessageId - b.endMessageId);
     for (const entry of sources) {
-        for (const note of entry.worldNotes || []) records.set(note.id, { note: { ...note },
-            endMessageId: entry.endMessageId, roundRange: entry.roundRange, decisionEndMessageId: entry.endMessageId });
+        for (const note of entry.worldNotes || []) {
+            const record = { note: { ...note }, endMessageId: entry.endMessageId,
+                roundRange: entry.roundRange, decisionEndMessageId: entry.endMessageId };
+            records.push(record);
+            if (!recordsById.has(note.id)) recordsById.set(note.id, []);
+            recordsById.get(note.id).push(record);
+        }
         for (const change of entry.worldDecisions || []) {
             if (change.atMessageId >= entry.endMessageId && change.atMessageId <= generationEnd) decisions.push(change);
         }
     }
     for (const change of decisions.sort((a, b) => a.atMessageId - b.atMessageId)) {
-        const record = records.get(change.id);
-        if (!record || record.note.kind === 'observed' || record.endMessageId > change.atMessageId) continue;
+        const matches = recordsById.get(change.id);
+        // Approval IDs are stable selectors, not hints. Duplicate source IDs cannot
+        // safely identify which record the player reviewed, so preserve both unchanged.
+        if (matches?.length !== 1) continue;
+        const record = matches[0];
+        if (record.note.kind === 'observed' || record.endMessageId > change.atMessageId) continue;
         record.note.decision = change.decision;
         record.decisionEndMessageId = change.atMessageId;
     }
-    return [...records.values()];
+    return records;
 }
 
 export function currentWorldThreads(records) {
@@ -246,7 +249,7 @@ export function currentWorldThreads(records) {
         const key = threadKey(note), previous = threads.get(key);
         if (previous) {
             // A late approval, flashback or speculative replay cannot roll the thread back.
-            if (record.endMessageId < previous.endMessageId || compareTime(occurrence(note), occurrence(previous.note)) < 0) continue;
+            if (record.endMessageId < previous.endMessageId || compareStoryTime(occurrence(note), occurrence(previous.note)) === 'before') continue;
             if (previous.note.stage === 'resolved' && note.stage === 'active' && note.kind === 'proposed'
                 && (note.visibility !== 'hidden' || previous.note.goal || note.goal)) continue;
             // A change to the same goal can update just the obstacle or status. Never
@@ -263,9 +266,17 @@ export function currentWorldThreads(records) {
     return [...threads.values()];
 }
 
-// Proposals need identities and offstage whereabouts only; the whole ledger would dominate summary-only requests.
-export function worldStoryBaseline(characters = {}) {
+// The proposal baseline carries bounded motivations, never entire cards or growth timelines.
+export function worldStoryBaseline(characters = {}, factions = [], {
+    todosAndPromises = [], records = [], includePersonality = false, storyTime,
+} = {}) {
     const present = [], offstage = [];
+    const todos = normalizeTodoList(todosAndPromises).filter(isTodoActive);
+    const goals = currentWorldThreads(records).filter(({ note }) => {
+        const order = compareStoryTime(occurrence(note), storyTime);
+        return note.actorType !== 'faction' && note.stage === 'active' && Boolean(note.goal)
+            && (order === 'before' || order === 'same');
+    });
     for (const [name, info] of Object.entries(characters || {})) {
         if (!name.trim() || !info || typeof info !== 'object') continue;
         const canonical = typeof info.canonicalName === 'string' ? info.canonicalName.trim() : '';
@@ -275,10 +286,29 @@ export function worldStoryBaseline(characters = {}) {
         if (typeof info.location === 'string' && info.location.trim() && info.location.trim() !== '未知位置') person.location = info.location.trim();
         if (typeof info.statusAndAction === 'string' && info.statusAndAction.trim()) person.statusAndAction = info.statusAndAction.trim();
         if (Number.isInteger(info.lastSeenRound) && info.lastSeenRound > 0) person.lastSeenRound = info.lastSeenRound;
+        const ownGoals = goals.filter(({ note }) => ledgerActorKey(characters, note.actor) === name).slice(-2)
+            .map(({ note }) => ({ thread: note.thread, ...note.goal }));
+        if (ownGoals.length) person.goals = ownGoals;
+        const ownTodos = todos.filter(todo => isTodoInvolved(todo, name)).slice(0, 3).map(todo => ({
+            text: todo.text.slice(0, 120), ...(usable(todo.due) ? { due: todo.due.slice(0, 80) } : {}),
+        }));
+        if (ownTodos.length) person.todos = ownTodos;
+        if (includePersonality) {
+            const personality = normalizeGrowth(info.growth).filter(entry => !entry.target
+                && ['personality', 'values', 'cognition'].includes(entry.dimension)
+                && isPublicGrowth(entry, entry.key)).slice(0, 3)
+                .map(entry => ({ dimension: entry.dimension, state: entry.state.slice(0, 120) }));
+            if (personality.length) person.personality = personality;
+        }
         offstage.push(person);
     }
-    return present.length || offstage.length
-        ? '\n【世界人物基准】\n' + JSON.stringify({ offstage, characters: present }) : '';
+    const factionList = Array.isArray(factions)
+        ? [...new Set(factions.filter(name => typeof name === 'string' && name.trim()).map(name => name.trim()))]
+        : [];
+    if (!present.length && !offstage.length && !factionList.length) return '';
+    const payload = { offstage, characters: present };
+    if (factionList.length) payload.factions = factionList;
+    return '\n【世界人物基准】\n' + JSON.stringify(payload);
 }
 
 function hintThread(current, latest) {
@@ -291,7 +321,8 @@ function hintThread(current, latest) {
     Object.assign(entry, continuityFields(note));
     // Unadopted metadata and even adopted possibilities never become a factual baseline.
     if (current?.note.goal) entry.goal = current.note.goal;
-    const { confirmed, ongoing } = current?.note.effects ?? {};
+    const { confirmed } = current?.note.effects ?? {};
+    const ongoing = current && publicOngoing(current.note) ? current.note.effects.ongoing : undefined;
     if (confirmed || ongoing) entry.effects = { confirmed, ongoing };
     if (current && latest !== current && latest.note.decision !== 'accepted') entry[latest.note.decision] = latest.note.activity;
     return entry;
@@ -301,7 +332,7 @@ function hintThread(current, latest) {
 // ledger clock, delivers messages, adopts proposals or manufactures new records.
 function hasTimeJump(dialogue, storyTime) {
     if (typeof dialogue !== 'string' || !dialogue.trim()) return false;
-    const baseline = storyStamp(storyTime);
+    const baseline = parseStoryTime(storyTime);
     const prose = dialogue.normalize('NFKC').replace(/<(private|think|thinking|reasoning)\b[^>]*>[\s\S]*?(?:<\/\1\s*>|$)|“[^”]*”|「[^」]*」|"[^"\n]*"/gi, '');
     for (const part of prose.split(/[。！？!?\n:，,；;]+/u)) {
         const line = part.trim().replace(/^(?:转眼间?|一晃|不知不觉|时间|时光|又|已是|到了|来到|如今|现在是|已|剧情时间)\s*/u, '');
@@ -310,8 +341,8 @@ function hasTimeJump(dialogue, storyTime) {
             && (!['天', '日'].includes(elapsed[3]) || !/^(?:0*[012]|一|二|两|半)$/u.test(elapsed[2]))) return true;
         if (!baseline) continue;
         const anchor = line.match(/^(?:第\s*[0-9一二三四五六七八九十两]+\s*[天日]|\d{4}年\d{1,2}月\d{1,2}日|\d{4}[-/]\d{1,2}[-/]\d{1,2})(?!\d|前|后|再|将|计划|之前|之后)/u);
-        const now = storyStamp(anchor?.[0]);
-        if (now?.type === baseline.type && now.day - baseline.day >= 3) return true;
+        const now = parseStoryTime(anchor?.[0]);
+        if (now?.calendar === baseline.calendar && now.day - baseline.day >= 3) return true;
     }
     return false;
 }
@@ -369,10 +400,16 @@ function sceneContext(scene, primaryName, current) {
 function scenePriority(note, context, storyTime) {
     const { people, present, places, query, viewer } = context;
     const at = occurrence(note);
-    if (note.visibility !== 'observable' || !note.observable?.trim() || compareTime(at, storyTime) > 0) return null;
+    if (note.visibility !== 'observable' || !note.observable?.trim()) return null;
+    if (at) {
+        const eventOrder = compareStoryTime(at, storyTime);
+        if (eventOrder !== 'before' && eventOrder !== 'same') return null;
+    }
     if (note.knownAt) {
-        const delay = compareTime(note.knownAt, storyTime);
-        if (delay === null || delay > 0 || compareTime(note.knownAt, at) < 0) return null;
+        const deliveryOrder = compareStoryTime(note.knownAt, storyTime);
+        const occurrenceOrder = compareStoryTime(note.knownAt, at);
+        if ((deliveryOrder !== 'before' && deliveryOrder !== 'same')
+            || (occurrenceOrder !== 'same' && occurrenceOrder !== 'after')) return null;
     }
 
     const scoped = note.knownBy?.length || note.knownIn?.length;
@@ -381,8 +418,13 @@ function scenePriority(note, context, storyTime) {
         ? matchScenePlace(context.placeContext, region) : null) ?? places.includes(region));
     if (scoped && (!usable(note.channel) || !(recipient || delivered))) return null;
     const location = usable(note.location) ? fold(note.location) : '';
-    const match = context.placeContext && location ? matchScenePlace(context.placeContext, location, note.region) : null;
-    const local = match ?? (location && (places.length ? places.includes(location) : query.includes(location)));
+    const ongoing = publicOngoing(note);
+    const match = context.placeContext && location ? matchScenePlace(context.placeContext, location, note.region,
+        { includeAncestors: ongoing }) : null;
+    const region = ongoing && usable(note.region) ? fold(note.region) : '';
+    const regional = match !== false && region && ((context.placeContext
+        ? matchScenePlace(context.placeContext, region) : null) ?? places.includes(region));
+    const local = (match ?? (location && (places.length ? places.includes(location) : query.includes(location)))) || regional;
     const actor = fold(note.actor);
     const person = note.actorType !== 'faction' && people.has(actor);
     const topic = query.includes(fold(note.thread)) || query.includes(actor);
@@ -415,6 +457,9 @@ export function worldProgressForPrompt(records, { roundOfIndex = () => 0, limits
         .slice(0, cap).map(({ record }) => {
             if (!record.note.goal && !record.note.effects) return record;
             const { goal, effects, ...note } = record.note;
+            if (effects?.ongoing && publicOngoing(record.note)) {
+                return { ...record, note: { ...note, effects: { ongoing: effects.ongoing } } };
+            }
             return { ...record, note };
         })
         .sort((a, b) => position(a) - position(b));

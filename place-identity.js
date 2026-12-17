@@ -13,6 +13,61 @@ function compatible(a, b) {
         && (!a.parent || !b.parent || fold(a.parent) === fold(b.parent));
 }
 
+const EXPLICIT_PATH_SEP = /\s*[\/／>＞→]\s*/;
+const COMPOUND_PLACE_SEP = /\s*[·•：:]\s*/;
+
+function stripPrefix(name, prefix) {
+    const foldedPrefix = fold(prefix);
+    if (!foldedPrefix) return name;
+    for (const sep of ['/', '／', '>', '＞', '→', '·', '•', '：', ':']) {
+        const match = name.match(new RegExp(`^(.+?)\\s*\\${sep}\\s*(.+)$`));
+        if (match && fold(match[1]) === foldedPrefix && match[2].trim()) return match[2].trim();
+    }
+    return name;
+}
+
+function splitNoteIdentity(note, knownScopes) {
+    let name = String(note.name || '').trim();
+    let region = String(note.region || '').trim();
+    let parent = String(note.parent || '').trim();
+    if (parent) name = stripPrefix(name, parent);
+    else if (region) name = stripPrefix(name, region);
+
+    let parts = EXPLICIT_PATH_SEP.test(name)
+        ? name.split(EXPLICIT_PATH_SEP).map(part => part.trim()).filter(Boolean)
+        : null;
+    if (!parts && COMPOUND_PLACE_SEP.test(name)) {
+        const split = name.split(COMPOUND_PLACE_SEP).map(part => part.trim()).filter(Boolean);
+        // Only split punctuation-joined names (e.g. 中央大教堂·专属告解室) when a prefix matches
+        // a known scope in the atlas, leaving single foreign names like 圣·保罗教堂 intact.
+        if (split.length >= 2 && split.length <= 3 && split.at(-1).length >= 2
+            && split.slice(0, -1).some(part => knownScopes.has(fold(part)))) {
+            parts = split;
+        }
+    }
+    if (parts && parts.length >= 2) {
+        const leaf = parts.at(-1);
+        if (parts.length === 2) {
+            const prefix = parts[0];
+            if (!parent && !region && knownScopes.regions.has(fold(prefix)) && !knownScopes.parents.has(fold(prefix))) {
+                region = prefix;
+                name = leaf;
+            } else if (!parent && fold(prefix) !== fold(region)) {
+                parent = prefix;
+                name = leaf;
+            } else if (!region && fold(prefix) !== fold(parent)) {
+                region = prefix;
+                name = leaf;
+            }
+        } else if (parts.length === 3) {
+            if (!region) region = parts[0];
+            if (!parent && fold(parts[1]) !== fold(region)) parent = parts[1];
+            name = leaf;
+        }
+    }
+    return { name, region, parent };
+}
+
 // Prefer a more specific identity only if there is a unique compatible expansion.
 // An old unqualified note stays separate once multiple regions fit it.
 function expand(place, candidates) {
@@ -33,12 +88,34 @@ function node({ name, region = '', parent = '' }) {
 }
 
 export function indexPlaceIdentities(rows) {
+    const knownScopes = new Set();
+    knownScopes.regions = new Set();
+    knownScopes.parents = new Set();
+    for (const { note } of rows) {
+        if (note.region) { knownScopes.add(fold(note.region)); knownScopes.regions.add(fold(note.region)); }
+        if (note.parent) { knownScopes.add(fold(note.parent)); knownScopes.parents.add(fold(note.parent)); }
+        if (note.name) {
+            if (EXPLICIT_PATH_SEP.test(note.name)) {
+                const parts = note.name.split(EXPLICIT_PATH_SEP).map(part => part.trim()).filter(Boolean);
+                if (parts.length === 2) { knownScopes.add(fold(parts[0])); knownScopes.parents.add(fold(parts[0])); }
+                else if (parts.length === 3) {
+                    knownScopes.add(fold(parts[0])); knownScopes.regions.add(fold(parts[0]));
+                    knownScopes.add(fold(parts[1])); knownScopes.parents.add(fold(parts[1]));
+                }
+            } else if (!COMPOUND_PLACE_SEP.test(note.name)) {
+                knownScopes.add(fold(note.name));
+            }
+        }
+    }
+    const resolvedNotes = new Map();
     const names = new Map(), aliases = new Map(), definitions = new Map();
     for (const { note } of rows) {
-        const id = idOf(note);
+        const parsed = splitNoteIdentity(note, knownScopes);
+        resolvedNotes.set(note, parsed);
+        const id = idOf(parsed);
         if (!definitions.has(id)) {
-            definitions.set(id, { name: note.name, region: note.region, parent: note.parent || '' });
-            register(names, note.name, definitions.get(id));
+            definitions.set(id, { name: parsed.name, region: parsed.region, parent: parsed.parent || '' });
+            register(names, parsed.name, definitions.get(id));
         }
         for (const alias of note.aliases) register(aliases, alias, definitions.get(id));
     }
@@ -59,12 +136,12 @@ export function indexPlaceIdentities(rows) {
     }
     const places = new Map(), terms = new Map();
     for (const row of rows) {
-        const own = canonical(definitions.get(idOf(row.note)));
+        const own = canonical(definitions.get(idOf(resolvedNotes.get(row.note))));
         const identity = expand(own, scoped.get(fold(own.name)));
         const id = idOf(identity);
         if (!places.has(id)) places.set(id, node(identity));
         row.place = places.get(id);
-        for (const alias of [row.note.name, ...row.note.aliases]) row.place.aliases.add(alias);
+        for (const alias of [row.note.name, identity.name, ...row.note.aliases]) row.place.aliases.add(alias);
     }
     for (const place of places.values()) for (const alias of place.aliases) register(terms, alias, place);
 

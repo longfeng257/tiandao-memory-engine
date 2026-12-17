@@ -15,7 +15,7 @@ function oldSave() {
         keywords: ['原有关键词'], timestamp: 100 + round, postStateSnapshot: structuredClone(memory.stateLedger) }));
     memory.levels[0] = structuredClone(memory.archivePool.slice(-1));
     for (const level of [1, 2, 3]) memory.levels[level].push({ id: `l${level}`, level, text: `手改摘要 ${level}`, roundRange: '1-2' });
-    memory.farHistory.text = '远史保持原样';
+    memory.farHistory = { text: '远史保持原样', earliestRound: 1, latestRound: 2, updatedAt: 0 };
     return { memory, turns };
 }
 

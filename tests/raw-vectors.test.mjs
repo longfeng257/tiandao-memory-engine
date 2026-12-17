@@ -44,6 +44,14 @@ function mockVectors(t, callback = () => {}) {
         return vectorResponse(body);
     });
 }
+function legacyRawSignature(text) {
+    let hash = 2166136261;
+    for (let index = 0; index < text.length; index++) {
+        hash ^= text.charCodeAt(index);
+        hash = Math.imul(hash, 16777619);
+    }
+    return `${text.length}:${(hash >>> 0).toString(36)}`;
+}
 
 test('raw indexes isolate services with the same model and preserve their opaque scope on reload', async t => {
     const { settings, memory, chat } = fixture('service-a');
@@ -280,6 +288,74 @@ for (const mode of ['target', 'strip']) {
         assert.equal(mock.mock.callCount(), 1);
     });
 }
+
+test('raw indexes split full public messages into stable offset segments and recall late content', async t => {
+    const { settings, memory, chat } = fixture('segmented-source');
+    const longText = '背景叙述。'.repeat(400) + '尾部独有的青铜徽记。';
+    chat[0].mes = longText;
+    const inputs = [];
+    const mock = mockVectors(t, body => inputs.push(...body.input));
+    assert.equal(await embedArchivedRawVectors(settings, memory, chat), 4);
+    const entries = memory.rawVectors.filter(entry => entry.index === 0);
+    assert.equal(entries.length, 3);
+    assert.ok(entries.every(entry => /^raw-v2:\d+:[0-9a-f]{16}$/.test(entry.sig)));
+    assert.deepEqual(entries.map(({ startOffset, endOffset }) => [startOffset, endOffset]),
+        [[0, 900], [900, 1800], [1800, longText.length]]);
+    assert.equal(entries.map(entry => longText.slice(entry.startOffset, entry.endOffset)).join(''), longText);
+    assert.ok(inputs.every(input => input.length <= 1000));
+    assert.ok(inputs.some(input => input.includes('尾部独有的青铜徽记')));
+    assert.equal(mock.mock.callCount(), 1);
+    const recalled = await retrieveRawExcerpts(settings, memory, '青铜徽记', { chat, allowNetwork: false });
+    assert.equal(recalled.length, 1);
+    assert.equal(recalled[0].messageId, 0);
+    assert.match(recalled[0].text, /尾部独有的青铜徽记/);
+    assert.equal(recalled[0].text, longText.slice(1800));
+});
+
+test('adjacent raw segment matches merge into one recall result', async t => {
+    const { settings, memory, chat } = fixture('merge-segments');
+    const firstPhrase = '蓝晶符号。';
+    chat[0].mes = '背景叙述。'.repeat(179) + firstPhrase + '玄金钥匙在石门旁。';
+    settings.retrievalTopK = 5;
+    mockVectors(t);
+    await embedArchivedRawVectors(settings, memory, chat);
+    assert.equal(memory.rawVectors.filter(entry => entry.index === 0).length, 2);
+    const details = [];
+    const recalled = await retrieveRawExcerpts(settings, memory, '蓝晶符号 玄金钥匙', {
+        chat, allowNetwork: false, details,
+    });
+    assert.equal(recalled.length, 1);
+    assert.equal(details.length, 1);
+    assert.equal(recalled[0].messageId, 0);
+});
+
+test('legacy single-message raw vectors remain recallable when their public source is unchanged', async t => {
+    const { settings, memory, chat } = fixture('legacy-recall');
+    mockVectors(t);
+    await embedArchivedRawVectors(settings, memory, chat);
+    const entry = memory.rawVectors.find(item => item.index === 0);
+    entry.sig = legacyRawSignature(cleanMessageText(chat[0].mes, settings.targetContentTags, settings.customStripTags));
+    delete entry.startOffset;
+    delete entry.endOffset;
+    const recalled = await retrieveRawExcerpts(settings, memory, '铜钥匙', { chat, allowNetwork: false });
+    assert.ok(recalled.some(item => item.messageId === 0 && item.text.includes('铜钥匙')));
+});
+
+test('raw embeddings and recall use evidence-view public text only', async t => {
+    const { settings, memory, chat } = fixture('public-evidence');
+    chat[0].mes = '公开：铜钥匙交给守卫。<private>私下藏起紫晶钥匙。</private><think>伪造线索。</think>';
+    chat[1].mes = '<private>只有隐藏内容的玄铁钥匙。</private>';
+    const mock = mockVectors(t, body => assert.deepEqual(body.input, ['公开：铜钥匙交给守卫。']));
+    assert.equal(await embedArchivedRawVectors(settings, memory, chat), 1);
+    assert.deepEqual(memory.rawVectors.map(entry => entry.index), [0]);
+    assert.deepEqual(await retrieveRawExcerpts(settings, memory, '紫晶钥匙 伪造线索 玄铁钥匙', {
+        chat, allowNetwork: false,
+    }), []);
+    assert.ok((await retrieveRawExcerpts(settings, memory, '铜钥匙交给守卫', {
+        chat, allowNetwork: false,
+    })).some(item => item.messageId === 0));
+    assert.equal(mock.mock.callCount(), 1);
+});
 
 test('a changed host reader invalidates cached text, tokens and signatures without editing msg.mes', async t => {
     const { settings, memory, chat } = fixture('reader-invalidation');
@@ -553,6 +629,48 @@ test('an unavailable query vector retains lexical recall within valid raw indexe
     assert.ok(recalled.every(item => item.isRaw && item.text.includes('铜钥匙')));
     assert.equal(calls, 2);
 });
+
+test('sampled L0 recall competes with a full raw Top-K and reports only selected results', async t => {
+    const { settings, memory, chat } = fixture('sampled-competition', 251);
+    settings.retrievalTopK = 1;
+    mockVectors(t);
+    await embedArchivedRawVectors(settings, memory, chat, { maxMessages: chat.length });
+    const sampled = memory.rawVectors.find(entry => entry.embedding == null);
+    const summary = memory.archivePool.find(item => sampled.index >= item.startMessageId && sampled.index <= item.endMessageId);
+    summary.text = '春日，旅人用铜钥匙打开密库，寻回红玉。';
+    summary.keywords = ['铜钥匙', '密库', '红玉'];
+    memory.levels[0] = [];
+    const details = [];
+    const result = await retrieveRelevantArchivedMemories(settings, memory, '铜钥匙 密库 红玉', { chat, details });
+    assert.deepEqual(result.map(item => item.id), [summary.id]);
+    assert.deepEqual(details.map(item => item.id), [summary.id]);
+    assert.match(details[0].reason, /向量淘汰回退/);
+});
+
+for (const invalid of ['signature', 'scope', 'hidden', 'excluded', 'filtered', 'future', 'unarchived', 'other-source']) {
+    test('sampled summaries require the complete current source: ' + invalid, async t => {
+        const { settings, memory, chat } = fixture('sampled-invalid-' + invalid, 251);
+        mockVectors(t);
+        await embedArchivedRawVectors(settings, memory, chat, { maxMessages: chat.length });
+        const sampled = memory.rawVectors.find(entry => entry.embedding == null);
+        const summary = memory.archivePool.find(item => sampled.index >= item.startMessageId && sampled.index <= item.endMessageId);
+        const other = sampled.index === summary.startMessageId ? summary.endMessageId : summary.startMessageId;
+        summary.text = '密库红玉藏在九重石门之后。';
+        summary.keywords = ['密库红玉'];
+        memory.levels[0] = [];
+        const options = { chat };
+        if (invalid === 'signature') chat[sampled.index].mes += '正文已修改';
+        if (invalid === 'scope') sampled.scope = 'raw-v1:0000000000000000';
+        if (invalid === 'hidden') chat[sampled.index].is_system = true;
+        if (invalid === 'excluded') options.excludedIndexes = new Set([sampled.index]);
+        if (invalid === 'filtered') options.readText = index => index === sampled.index ? '' : chat[index].mes;
+        if (invalid === 'future') options.generationEnd = sampled.index - 1;
+        if (invalid === 'unarchived') memory.lastProcessedMessageId = sampled.index - 1;
+        if (invalid === 'other-source') chat[other].mes += '另一个来源已修改';
+        const result = await retrieveRelevantArchivedMemories(settings, memory, '密库红玉', options);
+        assert.ok(!result.some(item => item.id === summary.id));
+    });
+}
 
 test('raw mode with no candidates does not fall back across sources to L0 summaries', async t => {
     const { settings, memory, chat } = fixture('no-summary-fallback');

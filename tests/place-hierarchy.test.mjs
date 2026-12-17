@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { buildPlaceAtlas, formatPlaceHit, matchScenePlace, normalizePlaceNotes, placeArchiveHints,
+import { buildPlaceAtlas, formatPlaceHit, matchScenePlace, normalizePlaceNotes, PLACE_EXTRACTION_RULE, placeArchiveHints,
     placeHistory, recallPlaces } from '../place-memory.js';
 import { buildSceneContext } from '../scene-memory.js';
 
@@ -120,4 +120,53 @@ test('独有别名的无区域记录仍归原主，冲突的循环上级不扩�
     const ctx = scene('继续', '外院', cycle).placeContext;
     assert.equal(matchScenePlace(ctx, '外院'), true);
     assert.equal(matchScenePlace(ctx, '内院'), false);
+});
+
+test('泛称重访涵盖新增场所类型且保留正则空白匹配与歧义限制', () => {
+    for (const [type, name] of [['茶馆', '听雨茶楼'], ['教堂', '中央修道院'], ['府邸', '沈府'],
+        ['港口', '白鹭港'], ['医院', '济世医馆'], ['实验室', '炼金工坊'], ['公寓', '南城宿舍'],
+        ['广场', '钟楼广场'], ['城门', '南城门'], ['书房', '西书房']]) {
+        const saved = note(name, '南城');
+        const atlas = buildPlaceAtlas([entry(1, saved)]);
+        for (const query of [`回${type}`, `回到上次的 ${type}`, `重返那个\t${type}`, `再去那座　${type}`]) {
+            assert.deepEqual(recallPlaces(atlas, query).map(hit => hit.note), [saved], query);
+        }
+        const ambiguous = buildPlaceAtlas([entry(1, saved, note(`北${name}`, '北城'))]);
+        assert.deepEqual(recallPlaces(ambiguous, `返回 ${type}`), [], type);
+    }
+});
+
+test('ancestor relevance is opt-in and cannot resolve an ambiguous location or conflicting region', () => {
+    const atlas = buildPlaceAtlas(archive);
+    const room = atlas.places.find(place => place.name === '西厢' && place.region === '南城');
+    const region = room.ancestors.find(place => place.name === '南城');
+    const ctx = { atlas, confirmed: new Set([region.id]) };
+    assert.equal(matchScenePlace(ctx, '西厢', '南城'), false);
+    assert.equal(matchScenePlace(ctx, '西厢', '南城', { includeAncestors: true }), true);
+    assert.equal(matchScenePlace(ctx, '西厢', '北城', { includeAncestors: true }), false);
+    assert.equal(matchScenePlace(ctx, '西厢', '', { includeAncestors: true }), false);
+    assert.equal(matchScenePlace(ctx, '新地点', '', { includeAncestors: true }), null);
+});
+
+test('以斜杠或中点拼接已知上级的地名会归并到统一层级路径，外文人名中点不被拆开', () => {
+    const structured = note('专属告解室', '', { parent: '中央大教堂', kind: 'change', stateKey: '香炉状态',
+        state: '香炉翻倒', evidence: '中央大教堂专属告解室里香炉翻倒。' });
+    const dotted = note('中央大教堂·专属告解室', '', { kind: 'event', people: ['阿斯塔'],
+        evidence: '告解室里响起脚步声。' });
+    const slashed = note('圣伊莱尔大修道院 / 圣殿顶层 / 高阶神职人员私人寝殿', '', { kind: 'event',
+        evidence: '寝殿灯火未熄。' });
+    const foreign = note('圣·保罗教堂', '', { kind: 'event', evidence: '圣·保罗教堂钟声响起。' });
+    const atlas = buildPlaceAtlas([entry(1, structured, dotted, slashed, foreign)]);
+    const chapel = atlas.places.filter(place => place.name === '专属告解室');
+    assert.equal(chapel.length, 1);
+    assert.deepEqual(chapel[0].path, ['中央大教堂', '专属告解室']);
+    assert.equal(chapel[0].records.length, 2);
+    const slashOnly = buildPlaceAtlas([entry(1, note('中央大教堂 / 专属告解室', ''), dotted)]);
+    assert.equal(slashOnly.places.length, 1);
+    assert.deepEqual(slashOnly.places[0].path, ['中央大教堂', '专属告解室']);
+    const hall = atlas.places.find(place => place.name === '高阶神职人员私人寝殿');
+    assert.deepEqual(hall.path, ['圣伊莱尔大修道院', '圣殿顶层', '高阶神职人员私人寝殿']);
+    assert.ok(atlas.places.some(place => place.name === '圣·保罗教堂' && place.path.length === 1));
+    assert.match(PLACE_EXTRACTION_RULE, /禁止把“上级·子地点”/);
+    assert.match(PLACE_EXTRACTION_RULE, /再次触碰记作 state\/change/);
 });

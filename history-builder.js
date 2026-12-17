@@ -1,11 +1,15 @@
 import { buildSceneContext } from './scene-memory.js';
-import { recallNarrative } from './narrative-memory.js';
+import { normalizeFarHistory } from './far-history.js';
 import { getActiveFacts } from './long-term-memory.js';
-import { formatPlaceHit, buildPlaceAtlas, recallPlaces } from './place-memory.js';
-import { RELATION_KINDS, buildRelationshipIndex, recallRelationships } from './relationship-memory.js';
-import { resolveWorldMode, worldStoryRecords, worldProgressForPrompt, worldDirectorPrompt } from './world-story.js';
+import { formatPlaceHit, recallPlaces } from './place-memory.js';
+import { RELATION_KINDS, recallRelationships } from './relationship-memory.js';
+import { resolveWorldMode, worldProgressForPrompt, worldDirectorPrompt } from './world-story.js';
+import { cachedBuildPlaceAtlas, cachedRecallNarrative, cachedBuildRelationshipIndex, cachedWorldStoryRecords } from './archive-index-cache.js';
 import { buildStateUpdateInstruction, stripStateUpdateMessage, stripStateUpdateBlocks } from "./state-protocol.js";
 import { cleanMessageText } from './host-prompt.js';
+import { publicEvidenceText } from './evidence-view.js';
+import { planMemoryInjections } from './memory-plan.js';
+import { buildSourceProvenance } from './source-provenance.js';
 import { ledgerItemIdentity, sanitizeSummaryFlourish, buildInjectedMemoryPrompt, buildRoundMessageIndex, computeHiddenMessageCutoff, estimatePromptTokens, numOr, parseRoundRange, getL0CoverageRanges, hasSummaryFacts, isRoundRangeCovered, resolveStateLedgerAfterEntry, getStateLedgerAtMessage, resolveStateUpdateMode } from "./memory-engine.js";
 
 const hasHistoricalFacts = hasSummaryFacts;
@@ -134,13 +138,20 @@ function selectHistoricalEntries(memory, eligibleTurns, archive, turns = eligibl
     for (let rank = 1; rank <= 3; rank++) {
         for (const item of memory.levels?.[rank] || []) candidates.push({ item, rank });
     }
-    const far = memory.farHistory;
-    if (far?.text && far.latestRound >= (far.earliestRound || 1)) candidates.push({
-        item: { roundRange: `${far.earliestRound || 1}-${far.latestRound}`, text: far.text }, rank: 4,
+    let farSegments = [];
+    try { farSegments = normalizeFarHistory(memory.farHistory).segments; }
+    catch { /* An invalid compressed view cannot hide its source dialogue. */ }
+    for (const segment of farSegments) candidates.push({
+        item: { ...segment, roundRange: `${segment.earliestRound}-${segment.latestRound}` }, rank: 4,
     });
     const byStart = new Map();
     for (const { item, rank } of candidates) {
         const { start, end } = parseRoundRange(item.roundRange);
+        if (rank > 0 && (item.sourceSignature || item.sourceIds?.length)) {
+            const provenance = buildSourceProvenance(memory.archivePool, item.roundRange);
+            if (!provenance || provenance.sourceSignature !== item.sourceSignature
+                || (item.sourceIds && JSON.stringify(provenance.sourceIds) !== JSON.stringify(item.sourceIds))) continue;
+        }
         if (start < 1 || start > limit || !hasHistoricalFacts(item)) continue;
         if (end > limit || end < start) continue;
         if (end > turns.length || (rank > 0 && !isRoundRangeCovered({ start, end }, coverage))) continue;
@@ -195,6 +206,11 @@ export function buildHistoryCoverage(memory, fullChat, settings, options = {}) {
     const roundIndex = options.roundIndex || buildRoundMessageIndex(fullChat, settings.includeNativeHidden);
     const turns = roundIndex.aiTurns.filter(turn => turn.idx <= generationEnd);
     const archive = (memory.archivePool || []).filter(item => Number.isInteger(item.endMessageId) && item.endMessageId <= generationEnd);
+    if (options.forceRawHistory) {
+        return { rawStart: 0, selected: [], coveredRounds: 0, generationEnd, hiddenIndexes: new Set(),
+            keepRounds: Math.max(1, Math.floor(numOr(settings.keepRecentRoundsCount, 5))),
+            retainedRounds: turns.length, fallback: '预算省略历史摘要，对应原文已恢复' };
+    }
     let rawStart = settings.autoHideOldMessages
         ? computeHiddenMessageCutoff(fullChat.slice(0, generationEnd + 1), Math.max(1, numOr(settings.keepRecentRoundsCount, 5)), memory.lastProcessedMessageId, settings.includeNativeHidden, { aiTurns: turns })
         : 0;
@@ -229,14 +245,31 @@ export function buildChatHistoryReplacement(memory, fullChat, coreChat, settings
     const roundIndex = options.roundIndex || buildRoundMessageIndex(fullChat, settings.includeNativeHidden);
     const coverage = buildHistoryCoverage(memory, fullChat, settings, { ...options, generationEnd, roundIndex });
     const { rawStart, selected, coveredRounds: pastRound } = coverage;
+    const rawFallbackMessages = options.forceRawHistory
+        ? options.rawFallback ?? options.rawFallbackFactory?.() ?? [] : [];
     // Other extensions' synthetic messages have no source position and must be retained.
-    const raw = bound.filter(item => !Number.isInteger(item.sourceIndex) || item.sourceIndex >= rawStart
+    let raw = bound.filter(item => !Number.isInteger(item.sourceIndex) || item.sourceIndex >= rawStart
         || fullChat[item.sourceIndex]?.extra?.suwei_auto_hide_opt_out
         || (options.canUseTools && Array.isArray(item.message.extra?.tool_invocations)))
         .map(item => {
             const message = stripStateUpdateMessage(item.message, fullChat[item.sourceIndex]);
             return message === item.message ? item : { ...item, message };
         });
+    const restoredRawIndexes = new Set();
+    if (rawFallbackMessages.length) {
+        const present = new Set(raw.map(item => item.sourceIndex).filter(Number.isInteger));
+        for (const item of rawFallbackMessages) {
+            const index = item?.sourceIndex;
+            if (!Number.isInteger(index) || index < 0 || index > generationEnd || present.has(index) || !item.message) continue;
+            const extra = { ...(item.message.extra || {}) };
+            delete extra.tiandao_hidden;
+            const message = { ...item.message, is_system: false, extra };
+            raw.push({ message, sourceIndex: index, order: index });
+            present.add(index);
+            restoredRawIndexes.add(index);
+        }
+        raw.sort((a, b) => (a.sourceIndex ?? a.order) - (b.sourceIndex ?? b.order));
+    }
     const retrievedL0s = (retrieved || []).filter(item => item && !item.isRaw);
     const retrievedRaw = (retrieved || []).filter(item => item?.isRaw);
     const detailById = new Map();
@@ -250,7 +283,7 @@ export function buildChatHistoryReplacement(memory, fullChat, coreChat, settings
     const rawEndIndexes = new Set(raw.map(item => item.sourceIndex));
     const rawDetails = retrievedRaw.filter(item => Number.isInteger(item.messageId) && item.messageId >= 0
         && item.messageId < rawStart && item.messageId <= generationEnd && !rawEndIndexes.has(item.messageId));
-    const events = raw.map((item, sequence) => ({ position: Number.isInteger(item.sourceIndex) ? item.sourceIndex : item.order + 0.01, sequence, message: item.message }));
+    let events = raw.map((item, sequence) => ({ position: Number.isInteger(item.sourceIndex) ? item.sourceIndex : item.order + 0.01, sequence, message: item.message }));
     // Facts have their own retrieval channel and do not depend on historical coverage.
     const activeFacts = new Map((settings.longTermMemory ? getActiveFacts(memory, { generationEnd }) : []).map(fact => [fact.id, fact]));
     const facts = [...new Map((settings.longTermMemory ? options.facts || [] : [])
@@ -266,11 +299,12 @@ export function buildChatHistoryReplacement(memory, fullChat, coreChat, settings
     }
     if (selected.length) {
         const levels = { 0: [], 1: [], 2: [], 3: [] };
-        let farHistory;
+        const farSegments = [];
         for (const { item, rank } of selected) {
-            if (rank === 4) farHistory = memory.farHistory;
+            if (rank === 4) farSegments.push(item);
             else levels[rank].push(item);
         }
+        const farHistory = farSegments.length ? normalizeFarHistory({ segments: farSegments }) : undefined;
         const text = buildInjectedMemoryPrompt({ levels, farHistory }, [...pastDetails, ...rawDetails], primaryName, { omitLedger: true });
         events.push({ position: -1, sequence: -1, message: narrator(text, 'history', pastRound) });
     }
@@ -291,8 +325,8 @@ export function buildChatHistoryReplacement(memory, fullChat, coreChat, settings
         || scene.reunions.some(hit => hit.key === key));
     const relationshipQuery = [options.relationshipQuery, sceneQuery].filter(Boolean).join('\n');
     const placeQuery = [options.placeQuery, sceneQuery].filter(Boolean).join('\n');
-    const narrativeHits = settings.narrativeMemory === true ? recallNarrative(memory.archivePool, {
-        generationEnd: narrativeEnd, primaryName, scene: sceneEnabled
+    const narrativeHits = settings.narrativeMemory === true ? cachedRecallNarrative(memory.archivePool, {
+        generationEnd: narrativeEnd, primaryName, roleplayNames: options.roleplayNames, characters: ledger?.characters || {}, scene: sceneEnabled
             ? { ...scene, storyTime: ledger?.time, loaded: participants, presentPeople: participants,
                 ...sceneInventory(ledger, participants) }
             : { query: query || scene.query, storyTime: ledger?.time },
@@ -307,7 +341,7 @@ export function buildChatHistoryReplacement(memory, fullChat, coreChat, settings
     }
     const relationshipCharacters = options.relationshipLedger?.characters || ledger?.characters || {};
     const relationshipHits = settings.relationshipMemory === true && relationshipQuery.trim()
-        ? recallRelationships(buildRelationshipIndex(memory.archivePool, relationshipCharacters, { generationEnd: narrativeEnd }), relationshipQuery) : [];
+        ? recallRelationships(cachedBuildRelationshipIndex(memory.archivePool, relationshipCharacters, { generationEnd: narrativeEnd }), relationshipQuery) : [];
     for (const { note, roundRange, endMessageId } of relationshipHits) {
         const text = '【人物关系 · 第 ' + roundRange + ' 轮】\n' + note.from + ' → ' + note.to + ' · '
             + RELATION_KINDS[note.kind] + ' · ' + note.topic + ' · ' + (note.status === 'ended' ? '已结束' : '当时成立')
@@ -320,7 +354,7 @@ export function buildChatHistoryReplacement(memory, fullChat, coreChat, settings
         events.push({ position: -0.75, sequence: events.length, message: narrator(worldDirectorPrompt(worldMode), 'world_director', null) });
         const roundOfIndex = index => roundIndex.roundByIndex.get(index)
             ?? roundIndex.aiTurns.findLast(turn => turn.idx <= index)?.round ?? 0;
-        const records = worldStoryRecords(memory.archivePool, narrativeEnd);
+        const records = cachedWorldStoryRecords(memory.archivePool, narrativeEnd);
         for (const record of worldProgressForPrompt(records, { round: roundOfIndex(narrativeEnd), roundOfIndex,
             scene: sceneEnabled ? { ...scene, present: participants } : undefined, storyTime: ledger?.time, primaryName })) {
             const { note, roundRange } = record;
@@ -330,12 +364,13 @@ export function buildChatHistoryReplacement(memory, fullChat, coreChat, settings
                 + (note.knownBy?.length || note.knownIn?.length ? '\n仅限所列收件人或传达地区，不推定同场其他人知情。' : '')
                 + (note.knownBy?.length || note.knownIn?.length || note.kind !== 'observed' || !duplicate(roundRange, note.observable)
                     ? '\n' + note.observable : '\n同轮已述：' + note.thread)
+                + (note.effects?.ongoing ? '\n持续影响：' + note.effects.ongoing : '')
                 + '\n依照所述感知渠道呈现，人物知情范围以正文为准。后续明确变化优先。';
             events.push({ position: Math.max(record.endMessageId, record.decisionEndMessageId) + 0.4,
                 sequence: events.length, message: narrator(text, 'world', roundRange) });
         }
     }
-    const placeAtlas = settings.placeMemory === true && placeQuery.trim() ? scene.placeContext?.atlas ?? buildPlaceAtlas(memory.archivePool, narrativeEnd) : null;
+    const placeAtlas = settings.placeMemory === true && placeQuery.trim() ? scene.placeContext?.atlas ?? cachedBuildPlaceAtlas(memory.archivePool, narrativeEnd) : null;
     // Prefer the player's actual wording, including aliases, to inferred nearby locations.
     const directPlaces = placeAtlas && options.placeQuery ? recallPlaces(placeAtlas, options.placeQuery, scene.placeContext) : [];
     const placeHits = directPlaces.length || !placeAtlas ? directPlaces : recallPlaces(placeAtlas, placeQuery, scene.placeContext);
@@ -362,11 +397,17 @@ export function buildChatHistoryReplacement(memory, fullChat, coreChat, settings
     const expectsStateUpdate = resolveStateUpdateMode(settings) === "main_response" && !["quiet", "impersonate"].includes(options.generationType);
     const hasLedger = ledger && (Object.keys(ledger.characters || {}).length || ledger.todosAndPromises?.some(item => !item.completed) || (ledger.time && !/^未知/.test(ledger.time)));
     if (hasLedger) {
+        const growthContext = sceneEnabled ? raw.filter(({ message, sourceIndex }) => Number.isInteger(sourceIndex)
+            && sourceIndex <= narrativeEnd && !message.is_system && !message.extra?.suwei_history
+            && !message.extra?.tool_invocations && !message.extra?.tool_call_id
+            && (message.visibility === undefined || message.visibility === 'public')).slice(-8)
+            .map(({ message }) => publicEvidenceText(message.mes, settings).slice(-1000)).join('\n') : '';
         const text = buildInjectedMemoryPrompt({ stateLedger: ledger }, [], primaryName, { ledgerOnly: true, snapshotRound: ledgerRound, includeGrowthIdentity: expectsStateUpdate, worldSimulation: worldActive,
+            currentRound: options.currentRound ?? roundIndex.aiTurns.findLast(turn => turn.idx <= narrativeEnd)?.round ?? 0,
+            roleplayNames: options.roleplayNames,
             loadedCharacters: settings.scopedLedger ? scene.loaded : undefined,
             sceneCharacters: sceneEnabled ? participants : undefined,
-            contextText: sceneEnabled ? sceneMessages.slice(-3).map(message => cleanMessageText(message.mes,
-                settings.targetContentTags, settings.customStripTags).slice(-400)).join('\n') : '' });
+            contextText: growthContext });
         // A snapshot is inserted after its source round and before newer raw dialogue.
         const position = ledgerEnd >= 0 ? ledgerEnd + 0.5 : -0.5;
         events.push({ position, sequence: events.length, message: narrator(text, 'ledger', ledgerRound) });
@@ -375,15 +416,40 @@ export function buildChatHistoryReplacement(memory, fullChat, coreChat, settings
         const protocol = narrator(buildStateUpdateInstruction(ledgerRound, true), 'state_protocol', ledgerRound);
         events.push({ position: generationEnd + (preservesAssistantTail ? -0.1 : 1), sequence: events.length, message: protocol });
     }
+    const rawTokensBeforeBudget = estimatePromptTokens(formatHistoryPreview(raw.map(item => item.message)));
+    const injectionEvents = events.filter(event => event.message.extra?.suwei_history);
+    const memoryPlan = planMemoryInjections(injectionEvents.map((event, index) => ({
+        id: `${event.message.extra.suwei_kind}:${event.message.extra.suwei_source_round ?? 'current'}:${index}`,
+        kind: event.message.extra.suwei_kind,
+        roundRange: event.message.extra.suwei_source_round,
+        tokens: estimatePromptTokens(formatHistoryPreview([event.message])),
+        event,
+    })), { contextSize: options.contextSize, rawTokens: rawTokensBeforeBudget });
+    if (memoryPlan.historyOmitted && !options.forceRawHistory) {
+        const historyOmission = memoryPlan.omitted.find(item => item.kind === 'history');
+        return buildChatHistoryReplacement(memory, fullChat, coreChat, settings, retrieved, primaryName, {
+            ...options, forceRawHistory: true,
+            budgetOmitted: [...(options.budgetOmitted || []), historyOmission].filter(Boolean),
+        });
+    }
+    const includedMessages = new Set(memoryPlan.included.map(item => item.event.message));
+    events = events.filter(event => !event.message.extra?.suwei_history || includedMessages.has(event.message));
+    const omitted = [...(options.budgetOmitted || []), ...memoryPlan.omitted.filter(item => item.kind !== 'history')];
+    memoryPlan.budget.memoryUsedTokens = memoryPlan.included.reduce((sum, item) => sum + item.tokens, 0);
     events.sort((a, b) => a.position - b.position || a.sequence - b.sequence);
     const messages = events.map(event => event.message);
     const text = formatHistoryPreview(messages);
     const injected = messages.filter(message => message.extra?.suwei_history);
-    return { messages, text, tokens: estimatePromptTokens(text), rawStart, rawMessages: raw.length,
+    const tokens = estimatePromptTokens(text);
+    memoryPlan.budget.totalTokens = tokens;
+    memoryPlan.budget.overflowTokens = Math.max(memoryPlan.budget.overflowTokens,
+        memoryPlan.budget.source === 'unknown' ? 0 : Math.max(0, tokens - Math.floor(memoryPlan.budget.contextSize * (1 - memoryPlan.budget.reserveRatio))));
+    return { messages, text, tokens, rawStart, rawMessages: raw.length,
         rawTokens: estimatePromptTokens(formatHistoryPreview(raw.map(item => item.message))),
         memoryMessages: injected.length,
         memoryTokens: estimatePromptTokens(formatHistoryPreview(injected)),
-        coveredRounds: pastRound, generationEnd, keepRounds: coverage.keepRounds, retainedRounds: coverage.retainedRounds, fallback: coverage.fallback,
+        coveredRounds: pastRound, generationEnd, keepRounds: coverage.keepRounds, retainedRounds: coverage.retainedRounds,
+        fallback: coverage.fallback, budget: memoryPlan.budget, omitted, restoredRawIndexes: [...restoredRawIndexes],
         injections: events.filter(event => event.message.extra?.suwei_history).map(event => ({
             text: event.message.mes, kind: event.message.extra.suwei_kind,
             depth: raw.filter(item => (item.sourceIndex ?? item.order + 0.01) > event.position).length,

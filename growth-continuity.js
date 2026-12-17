@@ -13,8 +13,11 @@ export function growthSource(sourceText) {
         .filter(value => typeof value === 'string')
         .flatMap(value => value.split(/<(?:suwei_state|think|thinking|reasoning)\b[^>]*>[\s\S]*?(?:<\/(?:suwei_state|think|thinking|reasoning)\s*>|$)/gi));
     const story = parts.map(compact);
-    const publicStory = parts.flatMap(part => part.split(/<private\b[^>]*>[\s\S]*?(?:<\/private\s*>|$)/gi))
-        .flatMap(part => part.split(/[。！？\n]/)).filter(sentence => !privateText.test(sentence)).map(compact);
+    const hiddenStory = parts.flatMap(part => [...part.matchAll(/<private\b[^>]*>([\s\S]*?)(?:<\/private\s*>|$)/gi)].map(match => match[1]));
+    const sentences = parts.flatMap(part => part.split(/<private\b[^>]*>[\s\S]*?(?:<\/private\s*>|$)/gi))
+        .flatMap(part => part.split(/[。！？\n]/));
+    const privateStory = hiddenStory.concat(sentences.filter(sentence => privateText.test(sentence))).map(compact);
+    const publicStory = sentences.filter(sentence => !privateText.test(sentence)).map(compact);
     return {
         verifies(value) {
             const quote = compact(value);
@@ -22,9 +25,27 @@ export function growthSource(sourceText) {
         },
         visible(value) {
             const quote = compact(value).replace(/[。！？]+$/, '');
-            return quote.length >= 2 && publicStory.some(part => part.includes(quote));
+            return quote.length >= 2 && publicStory.some(part => part.includes(quote))
+                && !privateStory.some(part => part.includes(quote));
         },
     };
+}
+
+export const TENTATIVE_GROWTH_MAX_AGE = 30;
+
+export function isStaleGrowth(point, currentRound, maxAge = TENTATIVE_GROWTH_MAX_AGE) {
+    return point?.phase === 'tentative' && maxAge > 0 && currentRound > 0 && point.sourceRound > 0
+        && currentRound - point.sourceRound > maxAge;
+}
+
+// Public states require an attestation made while their source text is available.
+// Legacy summaries stay compatible, but private evidence always vetoes disclosure.
+export function isPublicGrowth(point, key = '') {
+    return Boolean(point?.state && point.evidence)
+        && ![key, point.state, point.evidence].some(isPrivateGrowth)
+        && (!point.phase || point.phase === 'stable' && point.publicAttested === true
+            && (!point.support || point.support.publicAttested === true
+                && !isPrivateGrowth(point.support.evidence) && !isPrivateGrowth(point.support.state)));
 }
 
 export function independentGrowth(first, second) {
@@ -36,7 +57,8 @@ export function independentGrowth(first, second) {
 export function safeGrowthCue(value, point) {
     if (typeof value !== 'string' || value.length > 120 || /[<>\x00-\x1f]/.test(value) || privateText.test(value)) return false;
     const cue = fingerprint(value);
-    return cue && ![point.state, point.evidence, point.residue].some(field => field && cue.includes(fingerprint(field)));
+    return cue && ![point.state, point.evidence, point.residue].some(field => field && cue.includes(fingerprint(field)))
+        && !(point.residue && fingerprint(point.residue).includes(cue));
 }
 
 // Inputs have already been stripped of model-supplied phase, support, signal and history.
@@ -44,11 +66,14 @@ export function safeGrowthCue(value, point) {
 // state can corroborate it. Returning to the baseline clears the counterexample.
 export function advanceGrowth(old, entry, source, pointOf) {
     if (!source.verifies(entry.evidence)) return old;
+    if (![entry.key, entry.state, entry.evidence].some(isPrivateGrowth)
+        && source.visible(entry.state) && source.visible(entry.evidence)) entry.publicAttested = true;
     for (const key of ['behavior', 'publicReason']) {
         if (entry[key] && (!safeGrowthCue(entry[key], entry) || !source.visible(entry[key]))) delete entry[key];
     }
     const baseline = old?.phase === 'tentative' ? undefined : old;
-    const signal = baseline ? baseline.signal : old;
+    const priorSignal = baseline ? baseline.signal : old;
+    const signal = isStaleGrowth(priorSignal, entry.sourceRound) ? undefined : priorSignal;
     if (baseline?.state === entry.state) {
         if (!baseline.signal) return baseline;
         const result = { ...baseline };

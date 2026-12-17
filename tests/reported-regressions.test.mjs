@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mergeStateLedger, normalizeMemoryData, createEmptyMemoryData, normalizeCharacterItems, ledgerItemIdentity, applyStateChanges,
-    sanitizeSummaryFlourish, buildInjectedMemoryPrompt, resolveStateLedgerAfterEntry, summarizeSingleTurn, backfillExistingChatHistory, DEFAULT_SETTINGS } from '../memory-engine.js';
+    sanitizeSummaryFlourish, buildInjectedMemoryPrompt, resolveStateLedgerAfterEntry, summarizeSingleTurn, extractStateChanges, backfillExistingChatHistory, DEFAULT_SETTINGS } from '../memory-engine.js';
 
 const SETTINGS = { ...DEFAULT_SETTINGS, apiUrl: 'https://example.invalid/v1', apiKey: 'test-key', model: 'test-model', mergeChunkSize: 20, useEmbeddingApi: false };
 const oldCoat = '黑色毛呢外袍（已脱下搭于门边衣架，当前未穿戴）';
@@ -707,4 +707,268 @@ test('end-to-end generate -> save -> reload preserves long summaries across L0, 
     assert.equal(reloaded.archivePool[0].text, longL0);
     assert.equal(reloaded.levels[1][0].text, longL1);
     assert.equal(reloaded.farHistory.text, longFar);
+});
+
+test('removed garments with layering prefixes, unworn parentheses and misplaced placedItems deduplicate into removedItemsLock', () => {
+    const removed = [
+        '贴身亵裤（已褪下搭于浴房木凳边缘，当前未穿）',
+        '贴身亵裤：已由阿斯塔从浴房木凳边缘收拢，与黑色丝绸常服、黑色银纹腰带整齐叠放在高背椅旁扶手与椅面上，当前未穿',
+        '内衬黑色丝绸常服：已由阿斯塔从浴房胡桃木衣架收拢，与贴身亵裤、黑色银纹腰带整齐叠放在高背椅旁扶手与椅面上，当前未穿',
+        '黑色银纹腰带：已由阿斯塔从浴房胡桃木衣架收拢，与贴身亵裤、黑色丝绸常服整齐叠放在高背椅旁扶手与椅面上，当前未系',
+    ];
+    const placed = [
+        '浸湿的深色锦褥：床尾脚踏处，被掀卷推下床尾',
+        '染污软亚麻布：床脚铜盆内，擦拭后随手掷入',
+        '贴身亵裤：与黑色丝绸常服、黑色银纹腰带一同整齐叠放在卧房高背椅旁扶手与椅面上，当前未穿',
+        '黑色丝绸常服：与贴身亵裤、黑色银纹腰带一同整齐叠放在卧房高背椅旁扶手与椅面上，当前未穿',
+        '黑色银纹腰带：与贴身亵裤、黑色丝绸常服一同整齐叠放在卧房高背椅旁扶手与椅面上，当前未系',
+    ];
+    assert.equal(ledgerItemIdentity(removed[0]), '贴身亵裤');
+    assert.equal(ledgerItemIdentity(removed[1]), '贴身亵裤');
+    assert.equal(ledgerItemIdentity(removed[2]), '黑色丝绸常服');
+    assert.equal(ledgerItemIdentity(placed[3]), '黑色丝绸常服');
+
+    const normalized = normalizeCharacterItems({
+        wear: '赤裸',
+        removedItemsLock: removed,
+        placedItems: placed,
+        inventory: ['铜钥匙', placed[2]],
+    });
+    assert.deepEqual(normalized.removedItemsLock, removed.slice(1));
+    assert.deepEqual(normalizeCharacterItems({ placedItems: [placed[2]] }).removedItemsLock, [placed[2]]);
+    assert.deepEqual(normalized.placedItems, [
+        '浸湿的深色锦褥：床尾脚踏处，被掀卷推下床尾',
+        '染污软亚麻布：床脚铜盆内，擦拭后随手掷入',
+    ]);
+    assert.deepEqual(normalized.inventory, ['铜钥匙']);
+});
+
+test('an undressing mention cannot move unrelated objects or accessories into the outfit', () => {
+    const placedItems = ['毛巾：与已脱下的外套一起放在椅子上', '领带夹：已摘下放在盒中', '备用外套：与已脱下的衬衫一起叠放'];
+    const info = { wear: '白衬衫、黑裤', placedItems };
+    const normalized = normalizeCharacterItems(info);
+    assert.deepEqual(normalized.removedItemsLock, []);
+    assert.deepEqual(normalized.placedItems, placedItems);
+    const changed = mergeStateLedger({ characters: { 阿斯塔: { ...info, ...normalized } } },
+        { characters: { 阿斯塔: { wear: '蓝色浴袍' } } }, 2);
+    assert.deepEqual(changed.characters.阿斯塔.placedItems, placedItems);
+});
+
+test('unpierced pearls and wool-lined coats keep their distinct identities', () => {
+    const inventory = ['珍珠（未穿孔的白色海水珠）', '珍珠（未穿孔的黑色淡水珠）'];
+    const removedItemsLock = ['内衬羊毛的大衣：已脱下放在椅背', '羊毛的大衣：已脱下挂在门后'];
+    const normalized = normalizeCharacterItems({ inventory, removedItemsLock });
+    assert.deepEqual(normalized.inventory, inventory);
+    assert.deepEqual(normalized.removedItemsLock, removedItemsLock);
+    assert.notEqual(ledgerItemIdentity('未穿孔珍珠'), ledgerItemIdentity('孔珍珠'));
+});
+
+test('material differences survive cross-list matching and consecutive loads', () => {
+    const memory = createEmptyMemoryData();
+    memory.stateLedger.characters.阿斯塔 = { wear: '围巾：羊绒、白色衬衫',
+        placedItems: ['围巾：真丝，已脱下放在椅背', '衬衫：已脱下放在椅子上', '围巾：羊绒'] };
+    normalizeMemoryData(memory);
+    const once = structuredClone(memory.stateLedger);
+    const info = once.characters.阿斯塔;
+    assert.equal(info.wear, '围巾：羊绒、白色衬衫');
+    assert.deepEqual(info.removedItemsLock, ['围巾：真丝，已脱下放在椅背']);
+    assert.deepEqual(info.placedItems, ['衬衫：已脱下放在椅子上']);
+    normalizeMemoryData(memory);
+    assert.deepEqual(memory.stateLedger, once);
+});
+
+test('inferred removed clothes keep the latest known placement, without displacing an explicit lock', () => {
+    const placedItems = ['黑色外套：已脱下放在卧室椅背', '黑色外套：搭在门口衣架上'];
+    const normalized = normalizeCharacterItems({ placedItems });
+    assert.deepEqual(normalized.removedItemsLock, [placedItems[1]]);
+    assert.deepEqual(normalized.placedItems, []);
+    const removedItemsLock = ['黑色外套：已由阿斯塔收好'];
+    assert.deepEqual(normalizeCharacterItems({ placedItems, removedItemsLock }).removedItemsLock, removedItemsLock);
+});
+
+test('parenthesized garment names retain colon materials through first load, removal and exact re-wear', () => {
+    const worn = '围巾（红色）：羊绒';
+    const silk = '围巾（红色）：真丝，已摘下放在椅背';
+    const blue = '围巾（蓝色）：羊绒，已摘下放在盒中';
+    const darkRed = '围巾（深红色）：羊绒，已摘下放在盒中';
+    assert.notEqual(ledgerItemIdentity(worn), ledgerItemIdentity(silk));
+    assert.notEqual(ledgerItemIdentity(worn), ledgerItemIdentity(blue));
+    assert.notEqual(ledgerItemIdentity(worn), ledgerItemIdentity(darkRed));
+    for (const equivalent of ['围巾（红色，羊绒）', '围巾（羊绒）（红色）', '围巾：红色，羊绒，戴在颈上']) {
+        assert.equal(ledgerItemIdentity(equivalent), ledgerItemIdentity(worn));
+    }
+
+    const memory = createEmptyMemoryData();
+    memory.stateLedger.characters.林舟 = { wear: '白衬衫、' + worn, removedItemsLock: [silk, blue, darkRed],
+        inventory: ['围巾（红色，羊绒）：戴在颈上', '铜钥匙'], placedItems: [silk, blue, darkRed] };
+    normalizeMemoryData(memory);
+    const once = structuredClone(memory);
+    const info = memory.stateLedger.characters.林舟;
+    assert.equal(info.wear, '白衬衫、' + worn);
+    assert.deepEqual(info.removedItemsLock, [silk, blue, darkRed]);
+    assert.deepEqual(info.inventory, ['铜钥匙']);
+    assert.deepEqual(info.placedItems, []);
+    normalizeMemoryData(memory);
+    assert.deepEqual(memory, once);
+
+    const nextWear = '白衬衫、围巾（红色）：真丝';
+    const updates = [
+        mergeStateLedger(memory.stateLedger, { characters: { 林舟: { wear: nextWear } } }, 1),
+        applyStateChanges(memory.stateLedger, { version: 1, baseRound: 0, changes: { characters: { 林舟: { wear: nextWear } } } }, 1),
+    ];
+    for (const ledger of updates) {
+        assert.equal(ledger.characters.林舟.wear, nextWear);
+        assert.deepEqual(ledger.characters.林舟.removedItemsLock, [blue, darkRed]);
+    }
+    const stripped = applyStateChanges({ characters: { 林舟: { wear: worn + '、围巾（红色）：真丝' } } },
+        { version: 1, baseRound: 0, changes: { characters: { 林舟: { removedItemsLockAdd: [silk] } } } }, 1);
+    assert.equal(stripped.characters.林舟.wear, worn);
+});
+
+test('garment colon materials preserve color and numbered differences without merging unrelated objects', () => {
+    const distinct = ['外套：黑色皮革', '外套：棕色皮革', '围巾：棉质', '围巾：涤纶',
+        '衬衫（编号1）：纯棉', '衬衫（编号2）：纯棉', '衬衫（编号1）：亚麻'];
+    assert.equal(new Set(distinct.map(ledgerItemIdentity)).size, distinct.length);
+    const objects = ['外披白色围巾的钥匙', '白色围巾的钥匙', '内搭衬衫图样徽章', '衬衫图样徽章',
+        '珍珠（未穿孔的白色海水珠）', '珍珠（未穿孔的黑色淡水珠）'];
+    const removedItemsLock = ['内衬羊毛的大衣：已脱下', '羊毛的大衣：已脱下',
+        '内衬羊毛大衣：已脱下', '羊毛大衣：已脱下', '内衬（羊毛）大衣：已脱下'];
+    const normalized = normalizeCharacterItems({ inventory: [...distinct, ...objects], removedItemsLock });
+    assert.deepEqual(normalized.inventory, [...distinct, ...objects]);
+    assert.deepEqual(normalized.removedItemsLock, removedItemsLock);
+});
+
+test('short garment and scarf layering prefixes deduplicate worn items and removed locks on first load', () => {
+    for (const [layered, bare] of [['内搭衬衫', '衬衫'], ['内穿亵裤', '亵裤'], ['内搭的衬衫', '衬衫'],
+        ['外披围巾', '围巾'], ['外披白色围巾', '白色围巾'], ['内搭衬衫（编号1，红色）', '衬衫（编号1，红色）']]) {
+        assert.equal(ledgerItemIdentity(layered), ledgerItemIdentity(bare));
+        for (const [wear, duplicate] of [[layered, bare], [bare, layered]]) {
+            const memory = createEmptyMemoryData();
+            memory.stateLedger.characters.林舟 = { wear, inventory: [duplicate, '铜钥匙'], placedItems: [duplicate + '：穿在身上'] };
+            normalizeMemoryData(memory);
+            const once = structuredClone(memory);
+            assert.equal(memory.stateLedger.characters.林舟.wear, wear);
+            assert.deepEqual(memory.stateLedger.characters.林舟.inventory, ['铜钥匙']);
+            assert.deepEqual(memory.stateLedger.characters.林舟.placedItems, []);
+            assert.deepEqual(memory.stateLedger.characters.林舟.removedItemsLock, []);
+            normalizeMemoryData(memory);
+            assert.deepEqual(memory, once);
+        }
+        const latest = bare + '：已脱下放在床尾';
+        const memory = createEmptyMemoryData();
+        memory.stateLedger.characters.林舟 = { wear: '赤裸',
+            removedItemsLock: [layered + '：已脱下放在椅背', latest], placedItems: [layered + '：当前未穿'] };
+        normalizeMemoryData(memory);
+        assert.deepEqual(memory.stateLedger.characters.林舟.removedItemsLock, [latest]);
+        assert.deepEqual(memory.stateLedger.characters.林舟.placedItems, []);
+    }
+});
+
+test('first legacy load deduplicates worn items after migrating bodily notes and remains idempotent', () => {
+    for (const field of ['inventory', 'placedItems']) {
+        const memory = createEmptyMemoryData();
+        memory.stateLedger.characters.林舟 = { wear: '白衬衫（胸口有红痕）', inventory: ['铜钥匙'], placedItems: ['黄铜提灯'] };
+        memory.stateLedger.characters.林舟[field].push('白衬衫');
+        const source = structuredClone(memory);
+        const loaded = normalizeMemoryData(JSON.parse(JSON.stringify(memory)));
+        assert.deepEqual(memory, source);
+        const info = loaded.stateLedger.characters.林舟;
+        assert.equal(info.wear, '白衬衫');
+        assert.equal(info.bodyStatus, '胸口有红痕');
+        assert.deepEqual(info.inventory, ['铜钥匙']);
+        assert.deepEqual(info.placedItems, ['黄铜提灯']);
+        assert.deepEqual(info.removedItemsLock, []);
+        const once = structuredClone(loaded);
+        normalizeMemoryData(loaded);
+        assert.deepEqual(loaded, once);
+        assert.deepEqual(normalizeMemoryData(JSON.parse(JSON.stringify(loaded))), once);
+    }
+});
+
+test('host background context injects bounded persona, card and activated world info while honoring setting and conflict guard', async t => {
+    const { collectHostBackgroundContext, recordActivatedWorldInfo, clearActivatedWorldInfo } = await import('../host-context.js');
+    const { buildStateUpdateInstruction } = await import('../state-protocol.js');
+    clearActivatedWorldInfo();
+    const ctx = {
+        name1: '维安诺',
+        name2: '阿斯塔',
+        characterId: 0,
+        characters: [{
+            name: '阿斯塔',
+            description: '{{user}}与{{char}}均为男性神职人员。初始穿着：黑袍。',
+            personality: '克制而敏锐',
+            scenario: '圣伊莱尔大修道院',
+        }],
+        powerUserSettings: { persona_description: '{{user}}是男性异端审判官，{{char}}称其为大人。' },
+    };
+    recordActivatedWorldInfo('scope-1', [
+        { uid: '1', key: ['大修道院', '告解室'], comment: '专属告解室', content: '中央大教堂内的私密告解室，平时禁止外人入内。' },
+        { uid: '2', key: ['港口码头'], comment: '无关条目', content: '遥远港口的货物清单。' },
+        { uid: '3', disable: true, key: ['告解室'], content: '已禁用条目不应注入。' },
+    ]);
+    recordActivatedWorldInfo('other-scope', [
+        { uid: '9', key: ['告解室'], content: '其他聊天的条目不应串入。' },
+    ]);
+
+    const contextText = collectHostBackgroundContext(ctx, { includeHostContext: true }, {
+        scopeKey: 'scope-1',
+        dialogueText: '维安诺与阿斯塔走进专属告解室。',
+    });
+    assert.match(contextText, /维安诺是男性异端审判官/);
+    assert.match(contextText, /均为男性神职人员/);
+    assert.match(contextText, /专属告解室/);
+    assert.doesNotMatch(contextText, /遥远港口|已禁用条目|其他聊天的条目/);
+    assert.equal(collectHostBackgroundContext(ctx, { includeHostContext: false }, { scopeKey: 'scope-1', dialogueText: '专属告解室' }), '');
+
+    const requests = [];
+    t.mock.method(globalThis, 'fetch', async (_url, options) => {
+        requests.push(JSON.parse(options.body).messages);
+        const content = requests.length === 1
+            ? {
+                l0_summary: '维安诺与阿斯塔在告解室交谈。',
+                keywords: ['告解室'],
+                stateLedger: {
+                    characters: {
+                        维安诺: { location: '专属告解室', importance: 'core', importanceReason: '用户角色入场' },
+                        阿斯塔: { location: '专属告解室', addressing: '阿斯塔称维安诺「大人」', addressingEvidence: '阿斯塔道：「大人。」' },
+                    },
+                },
+            }
+            : {
+                version: 1,
+                baseRound: 1,
+                changes: { characters: { 维安诺: { removedItemsLockAdd: ['黑色外套：搭在门边'] } } },
+            };
+        return new Response(JSON.stringify({ choices: [{ message: { content: JSON.stringify(content) } }] }));
+    });
+    const memory = createEmptyMemoryData();
+    await summarizeSingleTurn(SETTINGS, memory, {
+        roundNumber: 1,
+        startMessageId: 0,
+        endMessageId: 1,
+        userName: '维安诺',
+        charName: '阿斯塔',
+        dialogueText: '【维安诺】：我推门走进专属告解室。\n【阿斯塔】：他低声道：「大人。」',
+        hostContext: contextText,
+        shouldCommit: () => true,
+    });
+    assert.equal(requests.length, 1);
+    const [systemMsg, userMsg] = requests[0];
+    assert.match(systemMsg.content, /将该用户角色纳入 characters 账本/);
+    assert.match(systemMsg.content, /严禁写成“称主角为……”/);
+    assert.match(systemMsg.content, /严格依照背景设定或剧情原文明示的性别/);
+    assert.match(userMsg.content, /维安诺是男性异端审判官/);
+    assert.match(userMsg.content, /一律以账本和剧情原文为准/);
+    assert.match(buildStateUpdateInstruction(1), /须追踪该用户角色/);
+    assert.match(buildStateUpdateInstruction(1), /严禁使用“主角”“玩家”“对方”“他\/她”/);
+
+    await extractStateChanges(SETTINGS, memory.stateLedger, {
+        roundNumber: 2,
+        dialogueText: '维安诺脱下外套。',
+        hostContext: contextText,
+    }, { baseRound: 1 });
+    assert.equal(requests.length, 2);
+    assert.match(requests[1][1].content, /维安诺是男性异端审判官/);
+    assert.match(requests[1][1].content, /不得用设定里的初始穿着/);
+    clearActivatedWorldInfo();
 });

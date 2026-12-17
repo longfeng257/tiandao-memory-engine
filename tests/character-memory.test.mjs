@@ -388,6 +388,19 @@ test('source-backed locations and forms of address resist unsupported drift but 
     assert.match(view, /老子/);
 });
 
+test('new location and addressing claims require exact evidence from public story text', () => {
+    const initial = mergeStateLedger({}, { characters: { 苏晚: actor({ importance: 'core', importanceReason: '主线人物',
+        location: '北城', locationEvidence: '苏晚抵达北城。', addressing: '苏晚称沈舟「先生」',
+        addressingEvidence: '苏晚说：「先生，走吧。」' }) } }, 1, ['苏晚抵达北城。', '苏晚说：「先生，走吧。」']);
+    const rejected = mergeStateLedger(initial, { characters: { 苏晚: { location: '密室', locationEvidence: '苏晚进入密室。',
+        addressing: '苏晚改称沈舟「叛徒」', addressingEvidence: '苏晚低声说：「叛徒。」' } } }, 2,
+    ['公开：苏晚仍在北城。<private>苏晚进入密室。</private>', '公开：苏晚称沈舟「先生」。<think>苏晚低声说：「叛徒。」</think>']);
+    assert.equal(rejected.characters.苏晚.location, '北城');
+    assert.equal(rejected.characters.苏晚.addressing, '苏晚称沈舟「先生」');
+    assert.equal(rejected.characters.苏晚.locationRound, 1);
+    assert.equal(rejected.characters.苏晚.addressingRound, 1);
+});
+
 for (const mode of ['full', 'incremental']) test(mode + ' preserves accumulated growth beyond 100 while applying only the current command', () => {
     const apply = (previous, characters, round) => mode === 'full'
         ? mergeStateLedger(previous, { characters }, round)

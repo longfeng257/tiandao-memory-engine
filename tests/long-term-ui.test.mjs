@@ -14,7 +14,10 @@ import * as vectors from '../fact-vectors.js';
 import * as history from '../history-builder.js';
 import * as recovery from '../recovery-store.js';
 import * as persistence from '../host-persistence.js';
+import * as roleplayContext from '../roleplay-context.js';
+import * as archiveIndexCache from '../archive-index-cache.js';
 import { createSummaryTaskGate } from '../task-gate.js';
+import { createDebouncedTask } from '../debounced-task.js';
 import { createPromptTextReader } from '../host-prompt.js';
 
 const source = readFileSync(new URL('../index.js', import.meta.url), 'utf8')
@@ -36,9 +39,9 @@ function harness(count = 2) {
     const settings = { ...engine.DEFAULT_SETTINGS, enabled: true, longTermMemory: true, enableRetrieval: false,
         autoHideOldMessages: false, vectorRawMemory: false, useEmbeddingApi: false, embeddingModel: 'mock' };
     const nodes = new Map();
-    const scope = vm.createContext({ ...engine, ...facts, ...places, ...relationships, ...world, ...vectors, ...history, ...recovery, ...persistence, paginateArchive,
+    const scope = vm.createContext({ ...engine, ...facts, ...places, ...relationships, ...world, ...vectors, ...history, ...recovery, ...persistence, ...roleplayContext, ...archiveIndexCache, paginateArchive,
         renderNarrativeView, normalizeNarrativeNotes,
-        createSummaryTaskGate, createPromptTextReader, AbortController, structuredClone, setTimeout, clearTimeout, console,
+        createSummaryTaskGate, createDebouncedTask, createPromptTextReader, AbortController, structuredClone, setTimeout, clearTimeout, console,
         document: { getElementById: id => nodes.get(id) }, window: {}, SillyTavern: { getContext: () => current },
         confirm: text => { confirmations.push(text); return true; },
         clearDryRunPrompts() {}, preparePromptHistory: chat => chat.map(message => ({ ...message })),
@@ -140,6 +143,7 @@ test('脉络面板绑定分类和搜索，切换聊天后清空搜索，开关�
     assert.match(node('narrative_list').innerHTML, /漕帮/);
     node('narrative_search').value = '白鹭渡';
     listeners.get('narrative_search:input')();
+    await new Promise(resolve => setTimeout(resolve, 130));
     assert.match(node('narrative_list').innerHTML, /没有匹配/);
     h.switchTo({ ...fixture(), chatId: 'elsewhere' });
     h.api.renderNarrativeArchive();
@@ -179,6 +183,7 @@ test('the opt-in place panel, preview and generation see only saved notes from t
     assert.equal(node('places_count').textContent, '9 条 · 2/2 页');
     node('places_search').value = '不存在的地点';
     listeners.get('places_search:input')();
+    await new Promise(resolve => setTimeout(resolve, 130));
     assert.equal(node('places_list').textContent, '没有匹配的地点');
     memory.archivePool[0].placeNotes.at(-1).evidence = '尚未保存的改动';
     for (const opts of [{ allowNetwork: false }, { coreChat: ctx.chat }]) {
@@ -194,6 +199,34 @@ test('the opt-in place panel, preview and generation see only saved notes from t
     assert.equal(node('places_search').value, '');
     assert.equal(node('places_select').innerHTML, '');
     assert.equal(external.mock.callCount(), 0);
+});
+
+test('地点面板归并带中点前缀的同地点、标明当前/此前状态且不重复展示同句原文', () => {
+    const h = harness(2), ctx = h.current();
+    for (const id of ['places_panel', 'places_search', 'places_select', 'places_list', 'places_prev', 'places_count', 'places_next']) {
+        h.nodes.set('tiandao_' + id, { value: '', textContent: '', innerHTML: '', hidden: false });
+    }
+    const memory = ctx.chatMetadata.tiandao_memory;
+    memory.archivePool.push(
+        { id: 'r1', level: 0, roundRange: '1-3', startMessageId: 0, endMessageId: 3, text: '香炉翻倒。',
+            placeNotes: [{ name: '专属告解室', parent: '中央大教堂', region: '', aliases: [], kind: 'change',
+                stateKey: '香炉状态', state: '撞翻了矮脚铜烛台旁的一只银质香炉', people: ['加百列', '阿斯塔'],
+                thread: '', evidence: '撞翻了矮脚铜烛台旁的一只银质香炉', visibility: 'public' }] },
+        { id: 'r2', level: 0, roundRange: '4-6', startMessageId: 4, endMessageId: 5, text: '香炉仍倒在地上。',
+            placeNotes: [{ name: '中央大教堂·专属告解室', region: '', aliases: [], kind: 'state',
+                stateKey: '香炉状态', state: '膝盖磕在翻倒的银质香炉边缘，溅起一片灰白的香灰', people: ['阿斯塔'],
+                thread: '', evidence: '他的左臂骤然折弯，膝盖磕在翻倒的银质香炉边缘，溅起一片灰白的香灰。', visibility: 'public' }] },
+    );
+    h.api.renderPlaceArchive();
+    const selectHtml = h.nodes.get('tiandao_places_select').innerHTML;
+    const listHtml = h.nodes.get('tiandao_places_list').innerHTML;
+    assert.equal((selectHtml.match(/<option\b/g) || []).length, 1);
+    assert.match(selectHtml, /中央大教堂 \/ 专属告解室/);
+    assert.doesNotMatch(listHtml, /别名 · 中央大教堂·专属告解室/);
+    assert.match(listHtml, /第 4-6 轮 · 持续状态 · 当前状态/);
+    assert.match(listHtml, /第 1-3 轮 · 地点变迁 · 此前状态/);
+    assert.equal((listHtml.match(/撞翻了矮脚铜烛台旁的一只银质香炉/g) || []).length, 1);
+    assert.match(listHtml, /查看原文依据/);
 });
 
 function worldDOM(h) {
@@ -213,7 +246,9 @@ const worldNote = (extra = {}) => ({ id: 'w1', actor: '沈舟', thread: '修船'
 
 test('world mode selector, review buttons, saved-only preview and failed-save rollback work through the UI', async () => {
     const h = harness(3), { node, listeners } = worldDOM(h), memory = h.current().chatMetadata.tiandao_memory;
-    memory.archivePool = [{ id: 'e1', level: 0, text: '三日后。', roundRange: '1', startMessageId: 0, endMessageId: 1, worldNotes: [worldNote()] }];
+    memory.stateLedger.time = '第4天';
+    memory.archivePool = [{ id: 'e1', level: 0, text: '三日后。', roundRange: '1', startMessageId: 0, endMessageId: 1,
+        worldNotes: [worldNote({ time: '第3天' })] }];
     memory.levels[0] = memory.archivePool.slice();
     h.api.getChatMemory();
     node('world_mode').value = 'review';

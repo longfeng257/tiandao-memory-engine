@@ -9,7 +9,7 @@ allowed.add("world-story.js");
 allowed.add("widget-template.js");
 allowed.add("archive-view-ui.js");
 for (const module of ["todo-memory", "archive-cleanup", "ledger-cleanup", "memory-cleanup", "scene-memory", "narrative-memory", "narrative-view",
-    "archive-insights", "growth-continuity", "place-identity"]) {
+    "archive-insights", "growth-continuity", "place-identity", "host-context"]) {
     allowed.add(module + ".js");
 }
 allowed.add("ui-redesign-preview.html");

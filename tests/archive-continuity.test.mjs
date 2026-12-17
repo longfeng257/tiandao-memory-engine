@@ -8,6 +8,7 @@ import {
     reconcileRawVectorsAfterDeletion,
 } from "../memory-engine.js";
 import { buildChatHistoryReplacement } from "../history-builder.js";
+import { normalizeFarHistory } from "../far-history.js";
 
 const settings = { ...DEFAULT_SETTINGS, apiUrl: "https://example.invalid/v1", apiKey: "test", model: "mock", mergeChunkSize: 2 };
 function fixture(count = 10) {
@@ -270,7 +271,10 @@ test("far-history extension rechecks the existing span's L0 sources", async t =>
     assert.deepEqual(result, { status: "blocked" });
     assert.equal(memory.lastMergeError, null);
     assert.equal(prompts.length, 0);
-    assert.deepEqual(memory, before, "neither the old span nor the pending batch is consumed");
+    assert.deepEqual(memory.pendingFarHistory, before.pendingFarHistory, "the blocked batch is not consumed");
+    assert.equal(memory.farHistory.text, before.farHistory.text, "the full existing text is preserved");
+    assert.deepEqual(memory, { ...before, farHistory: normalizeFarHistory(before.farHistory) },
+        "only lossless legacy far-history migration is allowed while blocked");
 });
 
 test("far-history extension with complete sources still merges both spans", async t => {
@@ -304,7 +308,10 @@ test("complete L0 sources cannot bridge a gap between far-history inputs", async
     assert.deepEqual(result, { status: "blocked" });
     assert.equal(memory.lastMergeError, null);
     assert.equal(prompts.length, 0);
-    assert.deepEqual(memory, before);
+    assert.deepEqual(memory.pendingFarHistory, before.pendingFarHistory, "a nonadjacent batch is not consumed");
+    assert.equal(memory.farHistory.text, before.farHistory.text, "the full existing text is preserved");
+    assert.deepEqual(memory, { ...before, farHistory: normalizeFarHistory(before.farHistory) },
+        "only lossless legacy far-history migration is allowed while blocked");
 });
 
 test("far-history failure recovers its successful prefix and failed sources, then resumes without duplicates", async t => {
@@ -413,8 +420,13 @@ test("far-history source edits invalidate a recovered error diagnostic", async t
     const saved = structuredClone(memory);
     normalizeMemoryData(memory);
     assert.deepEqual(memory.lastMergeError, saved.lastMergeError);
-    memory.farHistory.text = "景和三年正月，玩家修订了已有约定。";
+    memory.farHistory.text = "仅修改兼容缓存，不应改变权威来源。";
     normalizeMemoryData(memory);
+    assert.equal(memory.farHistory.text, saved.farHistory.text, "compatibility text is derived from authoritative segments");
+    assert.deepEqual(memory.lastMergeError, saved.lastMergeError, "cache-only edits are not source changes");
+    memory.farHistory.segments[0].text = "景和三年正月，玩家修订了已有约定。";
+    normalizeMemoryData(memory);
+    assert.equal(memory.farHistory.text, memory.farHistory.segments[0].text);
     assert.equal(memory.lastMergeError, null, "a changed far-history baseline must not defer unrelated later work");
 });
 

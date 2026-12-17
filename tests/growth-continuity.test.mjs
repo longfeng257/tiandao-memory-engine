@@ -222,6 +222,167 @@ test('可见习惯随第一份依据保留或删除，确认本身不产生新�
     assert.equal(recall(), '');
 });
 
+test('公开稳定状态脱离瞬时情境仍可召回，公开标记来自原文且随备份保存', () => {
+    const declared = fact('阿岚公开说今后出门前检查行囊', { key: '行囊', dimension: 'personality',
+        state: '出门前检查行囊', turningPoint: true, situation: '远行', behavior: '清点绳索' });
+    const growth = update([], declared, 1, declared.evidence + '。她清点绳索。');
+    assert.equal(growth[0].publicAttested, true);
+    const memory = createEmptyMemoryData();
+    memory.stateLedger = changes(growth);
+    const restored = restore(memory).stateLedger.characters.阿岚;
+    assert.deepEqual(restored.growth, growth);
+    const recall = contextText => formatGrowthRecall(restored, {}, { name: '阿岚', primaryKey: '旁人',
+        sceneCharacters: ['阿岚'], contextText, currentRound: 90 });
+    assert.match(recall('茶馆闲谈'), /长期成长·性格与应对: 出门前检查行囊/);
+    assert.doesNotMatch(recall('茶馆闲谈'), /清点绳索|公开说/);
+    assert.match(recall('远行'), /清点绳索/);
+});
+
+test('删去内心措辞的概括、私密标签和混合依据均不能变成公开稳定状态', () => {
+    const state = '决定离开队伍';
+    const proposal = fact('阿岚决定离开队伍', { state, turningPoint: true, publicAttested: true });
+    for (const source of [
+        '她心中想着阿岚决定离开队伍。',
+        '<private>阿岚决定离开队伍</private>',
+        '<private>阿岚决定离开队伍</private>阿岚决定离开队伍。',
+    ]) {
+        const growth = update([], proposal, 1, source);
+        assert.equal(growth[0].phase, 'stable');
+        assert.notEqual(growth[0].publicAttested, true);
+        assert.equal(formatGrowthRecall({ growth }, {}, { name: '阿岚', primaryKey: '旁人', includeGrowthIdentity: true }), '');
+        assert.match(formatGrowthRecall({ growth }, {}, { name: '阿岚', primaryKey: '阿岚' }), /决定离开队伍/);
+    }
+    const growth = update([], proposal, 1, proposal.evidence);
+    growth[0].evidence = '她心中决定离开队伍';
+    assert.equal(formatGrowthRecall({ growth }, {}, { name: '阿岚', primaryKey: '旁人' }), '');
+    assert.equal(formatGrowthRecall({ growth: [{ ...growth[0], phase: undefined }] }, {},
+        { name: '阿岚', primaryKey: '旁人' }), '');
+});
+
+test('公开行为不为推断出的稳定内心状态背书，双重依据中任一私密都阻止公开', () => {
+    const inferred = update([], { ...first, turningPoint: true, publicAttested: true }, 1);
+    assert.equal(formatGrowthRecall({ growth: inferred }, {}, { name: '阿岚', primaryKey: '旁人' }), '');
+    const state = '先查原件';
+    const publicPoint = fact('阿岚说今后先查原件');
+    const privatePoint = fact('她心中决定先查原件');
+    for (const points of [[privatePoint, publicPoint], [publicPoint, privatePoint]]) {
+        const growth = points.reduce((old, point, index) => update(old, point, index + 1), []);
+        assert.equal(growth[0].phase, 'stable');
+        assert.equal(formatGrowthRecall({ growth }, {}, { name: '阿岚', primaryKey: '旁人' }), '');
+        assert.match(formatGrowthRecall({ growth }, {}, { name: '阿岚', primaryKey: '阿岚' }), new RegExp(state));
+    }
+    const points = [publicPoint, fact('她再次公开承诺先查原件')];
+    const growth = points.reduce((old, point, index) => update(old, point, index + 1), []);
+    assert.match(formatGrowthRecall({ growth }, {}, { name: '阿岚', primaryKey: '旁人', contextText: '闲谈' }), /先查原件/);
+    const memory = createEmptyMemoryData();
+    memory.stateLedger = changes(growth);
+    assert.deepEqual(restore(memory).stateLedger.characters.阿岚.growth, growth);
+});
+
+test('compact owner growth projection includes the transition, context, recent corroboration and current state only for its owner', () => {
+    const growth = [{ key: '求证', dimension: 'cognition', target: '', state: '先查原件',
+        evidence: '阿岚公开承诺今后先查原件。', sourceRound: 3, phase: 'stable', turningPoint: false,
+        trigger: '账目出现矛盾', situation: '核对账目', time: '第3天', publicAttested: true,
+        history: [{ state: '直接听从安排', evidence: '阿岚过去听从师父安排。', sourceRound: 1 }],
+        support: { state: '先查原件', evidence: '阿岚再次核对底稿。', sourceRound: 2, phase: 'tentative', turningPoint: false, publicAttested: true } }];
+    const owner = formatGrowthRecall({ growth }, {}, { name: '阿岚', primaryKey: '阿岚' });
+    assert.match(owner, /先查原件.*原：直接听从安排/);
+    assert.match(owner, /转折契机.*第 3 轮.*账目出现矛盾/);
+    assert.match(owner, /适用情境：核对账目/);
+    assert.match(owner, /近期有独立印证.*第 2 轮/);
+    assert.doesNotMatch(owner, /阿岚公开承诺今后先查原件|再次核对底稿/);
+    const observer = formatGrowthRecall({ growth }, {}, { name: '阿岚', primaryKey: '旁人', sceneCharacters: ['阿岚'] });
+    assert.match(observer, /先查原件/);
+    assert.doesNotMatch(observer, /公开承诺|账目出现矛盾|近期有独立印证|再次核对底稿/);
+});
+
+
+test('残留顾虑及其片段不通过第三方可见行为、公开原因或支持来源泄露', () => {
+    const proposal = fact('她说愿意重新合作', { key: '信任', dimension: 'relationship', target: '师父',
+        state: '愿意重新合作', turningPoint: true, residue: '仍怀疑账外有钱', behavior: '账外有钱', publicReason: '账外有钱' });
+    const growth = update([], proposal, 1, proposal.evidence + '。账外有钱。');
+    assert.equal(growth[0].behavior, undefined);
+    assert.equal(growth[0].publicReason, undefined);
+    const options = { name: '阿岚', primaryKey: '师父', sceneCharacters: ['阿岚', '师父'] };
+    assert.equal(formatGrowthRecall({ growth }, {}, options), '');
+    assert.match(formatGrowthRecall({ growth }, {}, { ...options, primaryKey: '阿岚' }), /仍怀疑账外有钱/);
+    const observed = update([], { ...proposal, turningPoint: false, residue: undefined, behavior: '账外有钱' }, 1,
+        proposal.evidence + '。账外有钱。');
+    const confirmed = update(observed, { ...proposal, evidence: '次日她再次同意同行', turningPoint: false,
+        behavior: undefined, publicReason: undefined }, 2);
+    assert.equal(confirmed[0].phase, 'stable');
+    assert.equal(formatGrowthRecall({ growth: confirmed }, {}, options), '');
+});
+
+test('前态只有本人或来源也已公开核验时可见，私密前态不靠无敏感词的表述泄露', () => {
+    const publicPoint = fact('阿岚公开说今后先查原件', { turningPoint: true });
+    const privateBefore = fact('她心中决定暂缓签字', { state: '暂缓签字', turningPoint: true });
+    const publicBefore = fact('阿岚公开宣布暂缓签字', { state: '暂缓签字', turningPoint: true });
+    const recall = (growth, primaryKey = '旁人') => formatGrowthRecall({ growth }, {}, { name: '阿岚', primaryKey });
+    const privateChain = update(update([], privateBefore, 1), publicPoint, 2);
+    assert.match(recall(privateChain), /先查原件/);
+    assert.doesNotMatch(recall(privateChain), /暂缓签字|原：/);
+    assert.match(recall(privateChain, '阿岚'), /原：暂缓签字/);
+    const publicChain = update(update([], publicBefore, 1), publicPoint, 2);
+    assert.match(recall(publicChain), /原：暂缓签字/);
+    const unsupportedBefore = update([], { ...publicPoint, before: '打算销毁账簿' }, 3);
+    assert.doesNotMatch(recall(unsupportedBefore), /打算销毁账簿|原：/);
+    assert.match(recall(unsupportedBefore, '阿岚'), /原：打算销毁账簿/);
+});
+
+test('roleplayKeys 只给明确选择的角色私密成长访问权，不因在场自动授权', () => {
+    const growth = update([], fact('她心中决定暂缓签字', { state: '暂缓签字', turningPoint: true }), 1);
+    const base = { name: '阿岚', primaryKey: '用户', sceneCharacters: ['阿岚'], includeGrowthIdentity: true };
+    assert.equal(formatGrowthRecall({ growth }, {}, base), '');
+    for (const roleplayKeys of [['阿岚'], new Set(['阿岚'])]) {
+        assert.match(formatGrowthRecall({ growth }, {}, { ...base, roleplayKeys }), /暂缓签字.*更新标识/);
+    }
+    assert.equal(formatGrowthRecall({ growth }, {}, { ...base, roleplayKeys: ['其他人'] }), '');
+});
+
+test('暂态及稳定基线旁的动摇按提示轮次过期，边界可配置且历史和备份不被清理', () => {
+    const tentative = update([], { ...first, behavior: '逐页核对' }, 1);
+    const wavering = update(update([], original, 1), { ...first, behavior: '逐页核对' }, 2);
+    for (const growth of [tentative, wavering]) {
+        const before = structuredClone(growth);
+        const sourceRound = growth[0].signal?.sourceRound || growth[0].sourceRound;
+        const options = { name: '阿岚', primaryKey: '阿岚', sceneCharacters: ['阿岚'], currentRound: sourceRound + 30 };
+        assert.match(formatGrowthRecall({ growth }, {}, options), /暂态迹象.*先查原件/);
+        const expired = formatGrowthRecall({ growth }, {}, { ...options, currentRound: sourceRound + 31 });
+        assert.doesNotMatch(expired, /先查原件|逐页核对/);
+        if (growth[0].signal) assert.match(expired, /直接听从安排/);
+        else assert.equal(expired, '');
+        assert.match(formatGrowthRecall({ growth }, {}, { ...options, currentRound: sourceRound + 31, tentativeMaxAge: 0 }), /先查原件/);
+        assert.doesNotMatch(formatGrowthRecall({ growth }, {}, { ...options, currentRound: sourceRound + 2, tentativeMaxAge: 1 }), /先查原件/);
+        assert.match(formatCharacterGrowth({ growth })[0].state, /暂态/);
+        assert.ok(formatGrowthTimeline({ growth }).some(row => /暂态/.test(row.state)));
+        assert.deepEqual(growth, before);
+        const memory = createEmptyMemoryData();
+        memory.stateLedger = changes(growth);
+        assert.deepEqual(restore(memory).stateLedger.characters.阿岚.growth, before);
+    }
+});
+
+test('过期迹象不能充当独立佐证，新的迹象仍可继续建立稳定状态', () => {
+    for (const baseline of [[], update([], original, 1)]) {
+        const firstRound = baseline.length ? 2 : 1;
+        const initial = update(baseline, first, firstRound);
+        assert.equal(update(initial, second, firstRound + 30)[0].phase, 'stable');
+        const lateRound = firstRound + 31;
+        const renewed = update(initial, second, lateRound);
+        const signal = renewed[0].signal || renewed[0];
+        assert.equal(signal.phase, 'tentative');
+        assert.equal(signal.sourceRound, lateRound);
+        assert.equal(signal.evidence, second.evidence);
+        assert.equal(renewed[0].support, undefined);
+        if (baseline.length) assert.equal(renewed[0].state, original.state);
+        const confirmed = update(renewed, fact('她专程向档案员索取原始凭据'), lateRound + 1);
+        assert.equal(confirmed[0].phase, 'stable');
+        assert.equal(confirmed[0].support.sourceRound, lateRound);
+        assert.deepEqual(initial, update(baseline, first, firstRound));
+    }
+});
+
 for (const mode of ['main_response', 'standalone', 'independent', 'with_summary']) test(`${mode} 仅使用本轮原文核验，跨路径延续迹象，无额外请求`, async t => {
     const memory = createEmptyMemoryData();
     const initialLedger = applyStateChanges({}, payload([first]), 1, [first.evidence]);

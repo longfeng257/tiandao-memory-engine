@@ -1,9 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { buildPlaceAtlas } from '../place-memory.js';
-import { createEmptyMemoryData, DEFAULT_SETTINGS, summarizeSingleTurn } from '../memory-engine.js';
+import { createEmptyMemoryData, DEFAULT_SETTINGS, recordStateLedger, summarizeSingleTurn } from '../memory-engine.js';
 import { compareTime, currentWorldThreads, normalizeWorldNotes, worldEvolutionDetails, worldExtractionRule,
-    worldProgressForPrompt, worldStoryHints, worldStoryRecords } from '../world-story.js';
+    worldProgressForPrompt, worldStoryBaseline, worldStoryHints, worldStoryRecords } from '../world-story.js';
 
 const goal = { target: '恢复渡运', motive: '接家人回来', resources: '一条船', obstacle: '缺木料', boundary: '不载超额乘客', status: 'blocked' };
 const effects = { confirmed: '渡口停航', ongoing: '车马仍需绕行', potential: '邻镇涨价' };
@@ -102,8 +102,26 @@ test('long jumps use story dates or elapsed narrative time, prioritizing open go
     assert.equal(worldStoryHints([], 1, { storyTime: '2026-01-31', dialogue: '2026-02-01' }), '');
     assert.match(worldStoryHints([], 1, { storyTime: '2026-01-31', dialogue: '2026-02-03' }), /长跳复查/);
     assert.equal(compareTime('2026-02-01', '2026-01-31'), 1);
+    assert.equal(compareTime('2026-02-01', '2026-01-31'), 1);
     assert.equal(compareTime('2026-02-01', '第三天'), null);
     assert.match(worldExtractionRule('review'), /goal.*底线[\s\S]*confirmed.*ongoing.*potential/);
+});
+
+test('world events and NPC goals are not treated as current when story clocks are missing or incomparable', () => {
+    const event = note('future', { time: '第8天', occurredAt: '第8天', goal });
+    const records = worldStoryRecords(archive(event));
+    const select = storyTime => worldProgressForPrompt(records, { scene: { places: ['码头'], people: ['沈舟'], present: ['沈舟'] }, storyTime });
+    assert.deepEqual(select(undefined), []);
+    assert.deepEqual(select('公历第二年'), []);
+    assert.deepEqual(select('第7天'), []);
+    assert.equal(select('第8天').length, 1);
+    const baseline = worldStoryBaseline({ 沈舟: { present: false } }, [], { records, storyTime: '公历第二年' });
+    assert.doesNotMatch(baseline, /恢复渡运/);
+
+    const mismatch = note('delivery', { time: '2026-01-01', occurredAt: '2026-01-01', knownAt: '第2天',
+        evidence: '2026-01-01发生，直到第2天才送达。' });
+    assert.deepEqual(normalizeWorldNotes([mismatch], { fromModel: true, mode: 'review', storyTime: '第2天',
+        sourceText: mismatch.evidence, characters: { 沈舟: { present: false } } }), []);
 });
 
 test('jump review shares one L0 request and never enables simulation for historical rebuilds or disabled modes', async t => {
@@ -135,12 +153,143 @@ test('jump review shares one L0 request and never enables simulation for histori
     assert.equal(requests.length, 3);
 });
 
+test('offstage baselines bound actionable goals and owned todos, and expose only public stable personality', () => {
+    const growth = (key, extra = {}) => ({ key, dimension: 'personality', state: '遇事先核实再行动',
+        evidence: '遇事先核实再行动', phase: 'stable', turningPoint: true, publicAttested: true, ...extra });
+    const characters = { 舟: { canonicalName: '沈舟', present: false, growth: [growth('谨慎'),
+        growth('私事', { evidence: '他内心仍然害怕。' }), growth('未证实', { publicAttested: false }),
+        growth('暂态', { phase: 'tentative', turningPoint: false }),
+        growth('关系', { dimension: 'relationship', target: '阿绫' }),
+        growth('旧性格', { phase: undefined, state: '守信', evidence: '守信' })] }, 阿绫: { present: true } };
+    const todosAndPromises = [
+        ...Array.from({ length: 5 }, (_, i) => ({ id: `own${i}`, text: `修船${i}`, ownerId: '舟', due: '第8天', source: '冗长依据' })),
+        { text: '私信已读但并不参与', awareIds: ['舟'], ownerId: '阿绫' },
+        { text: '已办完', ownerId: '舟', completed: true }, { text: '已取消', ownerId: '舟', status: 'cancelled' },
+        '仅在正文提到舟的无归属事项',
+    ];
+    const entries = archive(...Array.from({ length: 4 }, (_, i) => note(`g${i}`, { thread: `目标${i}`, goal })),
+        note('closed', { thread: '已达成', stage: 'resolved', goal: { ...goal, status: 'achieved' } }),
+        note('pending', { thread: '未采用', decision: 'pending', goal }),
+        note('future', { thread: '未来', time: '第9天', goal }));
+    const opts = { todosAndPromises, records: worldStoryRecords(entries), includePersonality: true, storyTime: '第3天' };
+    const before = structuredClone({ characters, todosAndPromises, entries });
+    const baseline = worldStoryBaseline(characters, ['白鹭商会', ' 白鹭商会 ', ''], opts);
+    const payload = JSON.parse(baseline.split('\n').at(-1));
+    assert.deepEqual(payload.factions, ['白鹭商会']);
+    assert.deepEqual(payload.characters, [{ name: '阿绫' }]);
+    assert.deepEqual(payload.offstage[0].goals.map(item => item.thread), ['目标2', '目标3']);
+    assert.deepEqual(payload.offstage[0].todos, [0, 1, 2].map(i => ({ text: `修船${i}`, due: '第8天' })));
+    assert.deepEqual(payload.offstage[0].personality, [
+        { dimension: 'personality', state: '遇事先核实再行动' }, { dimension: 'personality', state: '守信' },
+    ]);
+    assert.doesNotMatch(baseline, /未采用|未来|已达成|私信|无归属|冗长依据|evidence|history|未证实|暂态|内心/);
+    assert.doesNotMatch(worldStoryBaseline(characters, [], { ...opts, includePersonality: false }), /personality/);
+    assert.deepEqual({ characters, todosAndPromises, entries }, before);
+});
+
+test('summary requests wire world baseline goals, todos and public personality from the interval start, never the future ledger', async t => {
+    const memory = createEmptyMemoryData();
+    const original = { time: '第2天', characters: {
+        沈舟: { present: false, canonicalName: '沈舟', importance: 'core', importanceReason: '船工', location: '旧码头',
+            growth: [{ key: '核实', dimension: 'cognition', target: '', state: '公开核实后再动工', evidence: '公开核实后再动工',
+                phase: 'stable', turningPoint: true, publicAttested: true }],
+        }, 阿绫: { present: true, canonicalName: '阿绫', importance: 'core', importanceReason: '同伴' },
+    }, todosAndPromises: [{ id: 'repair', text: '清点旧船木料', ownerId: '沈舟', due: '第4天', completed: false }] };
+    memory.stateLedger = structuredClone(original);
+    recordStateLedger(memory, { roundNumber: 1, endMessageId: 1 }, original);
+    const future = structuredClone(original);
+    future.time = '第8天';
+    future.characters.沈舟.location = '未来船厂';
+    future.characters.沈舟.growth[0].state = '未来才有的新判断';
+    future.todosAndPromises[0].text = '未来才有的新任务';
+    recordStateLedger(memory, { roundNumber: 3, endMessageId: 5 }, future);
+    const faction = { kind: 'faction', name: '白鹭商会', topic: '船务', state: '公开经营船务', status: 'active',
+        people: [], places: [], tags: [], evidence: '白鹭商会公开经营船务。', visibility: 'public' };
+    const prior = note('prior', { goal });
+    memory.archivePool = archive(prior, note('future-goal', { goal: { target: '未来目标', status: 'active' }, time: '第8天' }));
+    memory.archivePool[0].narrativeNotes = [faction];
+    memory.archivePool[1].startMessageId = 4;
+    memory.archivePool[1].endMessageId = 5;
+    const before = structuredClone(memory.stateLedger), requests = [];
+    t.mock.method(globalThis, 'fetch', async (_url, options) => {
+        requests.push(JSON.parse(options.body));
+        return new Response(JSON.stringify({ choices: [{ message: { content: JSON.stringify({
+            l0_summary: '第三天，阿绫核对旧船账目。', keywords: ['账目'],
+        }) } }] }));
+    });
+    await summarizeSingleTurn({ ...DEFAULT_SETTINGS, apiUrl: 'https://fixture.invalid/v1', apiKey: 'fixture', model: 'test',
+        worldMode: 'review', narrativeMemory: true, stateUpdateMode: 'main_response', summaryRetryCount: 0 }, memory, {
+        roundNumber: 2, startMessageId: 2, endMessageId: 3, dialogueText: '第三天，阿绫核对旧船账目。',
+        allowWorldSimulation: true, shouldCommit: () => true,
+    });
+    assert.equal(requests.length, 1);
+    const prompt = requests[0].messages.find(message => message.role === 'user').content;
+    const payload = JSON.parse(prompt.split('【世界人物基准】\n')[1].split('\n')[0]);
+    assert.deepEqual(payload.factions, ['白鹭商会']);
+    assert.deepEqual(payload.offstage[0].goals, [{ thread: '修船', ...goal }]);
+    assert.deepEqual(payload.offstage[0].todos, [{ text: '清点旧船木料', due: '第4天' }]);
+    assert.deepEqual(payload.offstage[0].personality, [{ dimension: 'cognition', state: '公开核实后再动工' }]);
+    assert.equal(payload.offstage[0].location, '旧码头');
+    assert.doesNotMatch(JSON.stringify(payload), /未来/);
+    assert.deepEqual(memory.stateLedger, before);
+});
+
+test('private ongoing effects are rejected on extraction and omitted from legacy prompt projections', () => {
+    const secret = '秘密资助仍在继续';
+    for (const extra of [
+        { evidence: secret, effects: { ongoing: secret } },
+        { evidence: '他在内心盘算，资助仍在继续。', effects: { ongoing: '资助仍在继续' } },
+        { visibility: 'hidden', observable: '', effects: { ongoing: effects.ongoing } },
+    ]) {
+        const unsafe = note('unsafe', extra);
+        assert.throws(() => normalizeWorldNotes([unsafe], { strict: true }), /世界剧情/);
+        const output = worldProgressForPrompt(worldStoryRecords(archive(unsafe)), { scene: { places: ['码头'] }, storyTime: '第3天' });
+        assert.ok(output.every(record => !record.note.effects));
+        assert.doesNotMatch(worldStoryHints(archive(unsafe), 10), /"ongoing"/);
+    }
+    const publicNote = note('public', { effects, stage: 'resolved' });
+    const output = worldProgressForPrompt(worldStoryRecords(archive(publicNote)), { scene: { places: ['码头'] }, storyTime: '第3天' });
+    assert.deepEqual(output[0].note.effects, { ongoing: effects.ongoing });
+});
+
+test('public ongoing effects recall at established ancestors or regions without loosening delivery scope or clocks', () => {
+    const places = ['南城', '北城'].map(region => ({ name: '码头', region, parent: '港区', kind: 'event',
+        evidence: `${region}港区码头`, visibility: 'public' }));
+    const atlas = buildPlaceAtlas([{ level: 0, startMessageId: 0, endMessageId: 1, placeNotes: places }]);
+    const south = atlas.places.find(place => place.region === '南城');
+    const parent = south.ancestors.find(place => place.name === '港区');
+    const region = south.ancestors.find(place => place.name === '南城');
+    const select = (extra = {}, confirmed = [parent.id, region.id], storyTime = '第5天 10:00') =>
+        worldProgressForPrompt(worldStoryRecords(archive(note('ongoing', { effects, region: '南城', ...extra }))), {
+            scene: { places: ['港区'], placeContext: { atlas, confirmed: new Set(confirmed) } }, storyTime,
+        });
+    assert.equal(select().length, 1);
+    assert.equal(select({}, [region.id]).length, 1);
+    assert.deepEqual(select({ effects: undefined }), []);
+    assert.deepEqual(select({ region: '北城' }), []);
+    assert.deepEqual(select({ region: '' }), []);
+    assert.deepEqual(select({ knownBy: ['阿绫'], channel: '私信' }), []);
+    assert.deepEqual(select({ knownIn: ['北城'], channel: '公告' }), []);
+    assert.deepEqual(select({ knownIn: ['南城'], channel: '未知' }), []);
+    assert.equal(select({ knownIn: ['南城'], channel: '公告', knownAt: '第5天 09:00' }).length, 1);
+    for (const storyTime of [undefined, '', '第5天', '第5天 08:59', '多年后', '2026-05-05 10:00']) {
+        // Pass undefined explicitly without invoking the helper's default clock.
+        const records = worldStoryRecords(archive(note('news', { effects, region: '南城', knownAt: '第5天 09:00',
+            knownIn: ['南城'], channel: '公告' })));
+        assert.deepEqual(worldProgressForPrompt(records, { scene: { places: ['港区'],
+            placeContext: { atlas, confirmed: new Set([parent.id, region.id]) } }, storyTime }), []);
+    }
+    const rule = worldExtractionRule('review', { narrativeMemory: true });
+    assert.match(rule, /同一历法与精度/);
+    assert.match(rule, /只知同一天而不知时刻/);
+});
+
 test('local place and delivery region resolve independently, with no name fallback on a negative atlas match', () => {
     const atlas = buildPlaceAtlas([{ level: 0, startMessageId: 0, endMessageId: 1, placeNotes: ['南城', '北城'].map(region =>
         ({ name: '码头', region, kind: 'event', evidence: `${region}码头`, visibility: 'public' })) }]);
     const south = atlas.places.find(place => place.region === '南城');
     const placeContext = { atlas, confirmed: new Set([south, ...south.ancestors].map(place => place.id)) };
-    const select = (extra, scene = { places: ['码头'], placeContext }) => worldProgressForPrompt(worldStoryRecords(archive(note('local', extra))), { scene }).length;
+    const select = (extra, scene = { places: ['码头'], placeContext }) => worldProgressForPrompt(worldStoryRecords(archive(note('local', extra))), { scene, storyTime: '第3天' }).length;
     assert.equal(select({ region: '南城' }), 1);
     assert.equal(select({ region: '北城' }), 0);
     assert.equal(select({}), 0);
