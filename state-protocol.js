@@ -1,6 +1,9 @@
 import { CHARACTER_MEMORY_RULES } from "./character-memory.js";
 
+import { buildArchiveStateInstruction, enabledArchiveCategories } from './live-archive.js';
+
 // Machine state stays in the source reply for swipe/reload recovery, never in story input.
+
 export function stripStateUpdateBlocks(value) {
     return String(value ?? '')
         .replace(/<details\b[^>]*\bdata-suwei-state\s*=\s*["']?1["']?[^>]*>[\s\S]*?<\/details\s*>/gi, '')
@@ -103,8 +106,8 @@ export const CURRENT_CHARACTER_STATE_RULES = [
 export const GROWTH_TRANSITION_RULE = '沿用同一维度和 key，state 只写改变后的结果，before 只填有依据的旧状态，trigger 写转折事件，time 写原文明示的剧情时间，evidence 必须逐字摘取本段正文的连续原文短句，不用概述或旧证据。每项必填布尔 turningPoint，仅原文明示长期决定、明确转折或确立人生阶段/存在事实时为 true；单次表现填 false，只记暂态迹象。后续独立原文再次支持时沿用相同 state 和 key 并提供新引文，由插件判定稳定，不生成 phase、signal、support 或 history。可以动摇、退步或反复。单纯亲疏变化归人物关系，只有影响本人长期判断与行为的变化才记入成长。';
 export const TODO_RULES = '每件约定只写一次，ownerId 为主责人的账本键，participantIds 只列共同参与者，awareIds 只列额外知情者。counterparty 为约定对象，due 为明确期限，source 为简短依据。不默认玩家参与或知情，不用发言署名推测归属。未明确的字段用空字符串或空数组。私下约定不要写入公共摘要。';
 
-export function buildStateUpdateInstruction(baseRound = 0, mainResponse = false) {
-    const schema = JSON.stringify({ version: 1, baseRound, changes: {
+export function buildStateUpdateInstruction(baseRound = 0, mainResponse = false, archiveSettings = null, archiveOptions = {}) {
+    const payload = { version: 1, baseRound, changes: {
         time: '仅明确变化时填写', characters: { '沿用账本人物名': {
             canonicalName: '仅正文明确揭示或确认姓名时更新，键名沿用旧档', importance: 'supporting', importanceReason: '仅写值得跨轮追踪的具体剧情依据', named: true,
             present: '正文明确重返当前镜头时为 true，明确离开时为 false；仅提到场外动向时保留原值',
@@ -116,7 +119,10 @@ export function buildStateUpdateInstruction(baseRound = 0, mainResponse = false)
             removedItemsLockAdd: ['衣服名：介绍，写明脱下或摘下后的最新去向'], removedItemsLockRemove: ['明确重穿、重戴或转交的物品名'],
         } }, todosAdd: [{ text: '需要跨轮跟进的约定', ownerId: '主责人物键', participantIds: [], awareIds: [], counterparty: '', due: '', source: '剧情依据' }],
         todosComplete: ['已完成约定的原文或 id'], todosCancel: ['已取消的 id'], todosExpire: ['已失效的 id'],
-    } });
+    } };
+    const archiveRule = archiveSettings ? buildArchiveStateInstruction(archiveSettings, archiveOptions) : '';
+    if (archiveRule) payload.archive = Object.fromEntries(enabledArchiveCategories(archiveSettings).map(field => [field, []]));
+    const schema = JSON.stringify(payload);
     const rules = [
         '状态更新协议：仅记录已经发生的事实，比较提供的状态快照与本段剧情结束状态。',
         '只返回变化字段；未提及的旧人物、物品和约定全部保留。物品不限条数，不得按固定数量裁剪。',
@@ -136,9 +142,13 @@ export function buildStateUpdateInstruction(baseRound = 0, mainResponse = false)
         'todosAdd 只含值得跨轮跟进的明确约定，更新已有约定附原 id；todosComplete 沿用已有事项 id 或唯一原文。明确取消用 todosCancel，已失效用 todosExpire，均只填 id。没有变化时 changes 返回 {}。',
         'baseRound 必须为 ' + baseRound + '，示例结构中的说明文字不是剧情事实，不得照抄：' + schema,
     ];
+    if (archiveRule) rules.push(archiveRule);
     if (mainResponse) rules.push(
         '照常生成剧情正文，最后追加恰好一份以下机器区块；不要在正文解释此协议，不要写代码围栏：',
-        '<details hidden data-suwei-state="1"><summary>溯微状态</summary><suwei_state>{"version":1,"baseRound":' + baseRound + ',"changes":{}}</suwei_state></details>',
+        '<details hidden data-suwei-state="1"><summary>溯微状态</summary><suwei_state>'
+            + JSON.stringify({ version: 1, baseRound, changes: {}, ...(archiveRule
+                ? { archive: Object.fromEntries(enabledArchiveCategories(archiveSettings).map(field => [field, []])) } : {}) })
+            + '</suwei_state></details>',
         '重生成只依据当前分支。续写时，最终区块必须涵盖末条回复原有正文与本次续写的全部变化，仍与上述基准快照比较。',
     );
     else rules.push('仅返回一份合法 JSON 对象，不输出正文、Markdown 或额外说明。');

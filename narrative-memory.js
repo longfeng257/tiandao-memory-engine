@@ -151,11 +151,11 @@ function normalizeNote(raw, sourceText, { characters, fromModel = false } = {}) 
 }
 
 // Optional model data can fail per item without retrying the paid summary. Imports may request all-or-nothing validation.
-export function normalizeNarrativeNotes(value, { sourceText, strict = false, characters, fromModel = false } = {}) {
+export function normalizeNarrativeNotes(value, { sourceText, publicText, strict = false, characters, fromModel = false } = {}) {
     const invalid = () => { if (strict) throw Error('叙事档案 narrativeNotes 格式或原文依据无效'); };
     if (!Array.isArray(value) || value.length > MAX_NOTES) { invalid(); return []; }
     const notes = [], seen = new Set();
-    const publicText = typeof sourceText === 'string' ? publicBody(sourceText) : sourceText;
+    publicText = typeof sourceText === 'string' ? publicBody(publicText ?? sourceText) : sourceText;
     for (const raw of value) {
         const note = normalizeNote(raw, raw?.visibility === 'public' ? publicText : sourceText, { characters, fromModel });
         if (!note) { invalid(); continue; }

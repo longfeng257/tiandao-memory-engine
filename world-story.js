@@ -26,7 +26,7 @@ export function worldExtractionRule(mode, { narrativeMemory = false } = {}) {
     return [
         '【世界剧情追踪与离场推进】本次模式为' + WORLD_MODES[mode] + '。在根 JSON 的 worldNotes 数组返回本段已发生的支线变化及有依据的离场推演，无变化返回 []，最多 12 项。',
         '格式 {"actor":"沿用人物账本键","thread":"稳定事项名","activity":"该事项此时的具体进展","location":"进展发生的地点，未知留空","time":"正文故事时间或相对时间","stage":"active","kind":"proposed","impact":"routine","visibility":"hidden","observable":"可以在后续剧情自然呈现的外部迹象，缺少感知渠道留空","evidence":"本段触发进展的逐字原文短句"}。',
-        '先从本段找明确时间流逝、到期约定或因果触发，再推演人物如何推进已有目标。角色离开镜头后可以工作、旅行、休息、调查或处理自己的关系；只按故事经过的时间推进，现实等待和聊天轮数不能充当经过几天的依据。没有触发或动机时返回 []。',
+        '本段可以完全没有世界变化，不能为了每轮都有进展而强行推进。先从本段找明确故事时间流逝、到期约定或具体因果触发，再判断是否足以推演人物推进已有目标；角色离开镜头后可以工作、旅行、休息、调查或处理自己的关系，但只能按故事经过的时间推进，现实等待和聊天轮数不能充当经过几天的依据。没有明确触发、动机或合理行动时间时返回 []。同一触发只处理一次；历史补档、重总结、重放状态、恢复存档和预览均不得生成 proposed。',
         actorRule + 'thread 沿用同一事项名，activity 写完整最新结果。stage 取 active 或 resolved。已经完成的事项不反复发生。',
         '可选 region 写 location 所属区域，沿用正文原名。同名地点不明时不猜。',
         'NPC 长期目标有变化时附 goal:{"target":"目标","motive":"动机","obstacle":"阻碍","resources":"可用资源","boundary":"底线","status":"active"}。每项限80字，未知省略。沿用原 thread，受阻 blocked、搁置 paused 均保持 active 事项，条件未变不自动恢复。失败 failed、达成 achieved、放弃 abandoned 用 stage=resolved，勿强求成功。',
@@ -36,7 +36,7 @@ export function worldExtractionRule(mode, { narrativeMemory = false } = {}) {
             '时间锚点尽量沿用账本的同一历法与精度；本段明确承接已有日期时，可据此写完整日期与时刻，不凭相对措辞编造日期。knownAt 已有明确时刻时保留时刻；当前时间不明、只知同一天而不知时刻、或历法无法对齐时，不能判定该消息已送达。',
             '当地可见的变化只写 location 和 observable。跨地传播或限定知情时，channel、knownBy 和 knownIn 只引用 evidence 中明示的渠道、实际收信人或传达地区，获知时间不明就省略。不凭空传播，不把提及、寄出视为送达。无可感知迹象用 hidden。',
         ] : []),
-        '正文明确发生的进展用 kind=observed，evidence 引用进展原文。补充创作的幕后发展用 kind=proposed，evidence 引用时间跳跃或因果触发原文。两者分别处理，推演内容只放 worldNotes。l0_summary、stateLedger、stateUpdate、placeNotes、relationNotes 和 factChanges 只记录正文已发生的事实。',
+        '正文明确发生的进展用 kind=observed，evidence 引用进展原文。补充创作的幕后发展用 kind=proposed，evidence 引用本轮明确时间跳跃、到期约定或因果触发原文。observed 与 proposed 分开处理，推演内容只放 worldNotes。l0_summary、stateLedger、stateUpdate、placeNotes、relationNotes 和 factChanges 只记录正文已发生的事实。',
         (narrativeMemory ? 'proposed 只为场外人物或独立势力生成，' : 'proposed 只为场外人物生成，') + '人物返回当前场景须由正文成立。依据其性格、已知信息、资源和行程时长行动；未知秘密不能成为动机。不代替玩家决定行动、感情或立场。角色卡和世界设定优先。',
         'impact 取 routine 或 major。死亡、重伤、重大损失、阵营转变、关系决裂或确立、主线结局属于 major，无法判断时也标 major。日常模式只会自动采用 routine；全面模式自动采用全部；审阅模式全部等待玩家采用。',
         'visibility 取 hidden 或 observable。秘密动机、独处心理、没有传播渠道的行为用 hidden，observable 留空。observable 仅写玩家或在场角色能够通过具体渠道感知的迹象，不能泄露幕后动机。',
@@ -218,7 +218,7 @@ export function worldStoryRecords(archive = [], generationEnd = Infinity) {
         && entry.endMessageId <= generationEnd).sort((a, b) => a.endMessageId - b.endMessageId);
     for (const entry of sources) {
         for (const note of entry.worldNotes || []) {
-            const record = { note: { ...note }, endMessageId: entry.endMessageId,
+            const record = { note: { ...note }, sourceId: entry.id, endMessageId: entry.endMessageId,
                 roundRange: entry.roundRange, decisionEndMessageId: entry.endMessageId };
             records.push(record);
             if (!recordsById.has(note.id)) recordsById.set(note.id, []);

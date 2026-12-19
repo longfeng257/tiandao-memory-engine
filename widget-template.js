@@ -206,7 +206,7 @@ export function buildWidgetMarkup() {
                             <option value="autonomous">全面自动推进</option>
                             <option value="review">先审阅再采用</option>
                         </select>
-                        <p class="tiandao-field-caption">随新归档按故事时间推进。幕后内容供玩家查看，可感知进展在采用后进入后续剧情。</p>
+                        <p class="tiandao-field-caption">随状态更新，按故事时间推进。幕后内容供玩家查看，可感知进展在采用后进入后续剧情。</p>
                         <input id="tiandao_world_search" type="search" class="tiandao-input tiandao-full-width" aria-label="搜索人物、地点或支线" placeholder="搜索人物、地点或支线" />
                         <select id="tiandao_world_filter" class="tiandao-select tiandao-full-width" aria-label="筛选剧情进展">
                             <option value="current">当前进展与待审阅</option>
@@ -400,7 +400,7 @@ export function buildWidgetMarkup() {
                                 <span class="tiandao-toggle-label">剧情脉络</span>
                                 <input id="tiandao_narrative_memory" type="checkbox" class="tiandao-checkbox" />
                             </label>
-                            <p class="tiandao-field-caption">随新归档记录线索、篇章、势力和个人经历。见「档案 → 脉络」。</p>
+                            <p class="tiandao-field-caption">随状态更新记录线索、篇章、势力和个人经历。见「档案 → 脉络」。</p>
                             <label class="tiandao-toggle-row">
                                 <span class="tiandao-toggle-label">总结参考用户/角色设定与世界书</span>
                                 <input id="tiandao_include_host_context" type="checkbox" class="tiandao-checkbox" />
@@ -412,7 +412,7 @@ export function buildWidgetMarkup() {
                                 <span class="tiandao-toggle-label">启用世界档案 · 地点</span>
                                 <input id="tiandao_place_memory" type="checkbox" class="tiandao-checkbox" />
                             </label>
-                            <p class="tiandao-field-caption">随归档记录地点和约定，按地名或别名本地召回。依据见「档案 → 地点」。</p>
+                            <p class="tiandao-field-caption">随状态更新记录地点和约定，按地名或别名本地召回。依据见「档案 → 地点」。</p>
                         </div>
                         <div class="tiandao-card-panel">
                             <label class="tiandao-toggle-row">

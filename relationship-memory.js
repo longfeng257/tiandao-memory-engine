@@ -42,7 +42,7 @@ function personKey(owners, name) {
     return matches.size === 1 ? matches.values().next().value : null;
 }
 
-export function normalizeRelationNotes(value, { sourceText, characters, strict = false, fromModel = false } = {}) {
+export function normalizeRelationNotes(value, { sourceText, publicText, characters, strict = false, fromModel = false } = {}) {
     const invalid = () => { if (strict) throw Error('人物关系档案格式无效'); };
     if (!Array.isArray(value) || value.length > 32) { invalid(); return []; }
     const owners = characterNames(characters), notes = [];
@@ -54,7 +54,7 @@ export function normalizeRelationNotes(value, { sourceText, characters, strict =
         const from = raw.from.trim(), to = raw.to.trim(), evidence = raw.evidence.trim();
         const knownBy = [...new Set(raw.knownBy.map(name => name.trim()))];
         const evidenceSource = sourceText === undefined ? undefined
-            : raw.visibility === 'public' ? publicEvidenceText(sourceText) : buildEvidenceView(sourceText).text;
+            : raw.visibility === 'public' ? publicEvidenceText(publicText ?? sourceText) : buildEvidenceView(sourceText).text;
         if (sourceText !== undefined && (!evidenceSource.includes(evidence)
             || ![from, to, ...knownBy].every(name => evidenceSource.includes(name)))) continue;
         // A model supplies story names only. The plugin owns identity keys, taken from the ledger at this L0.

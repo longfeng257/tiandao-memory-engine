@@ -8,6 +8,8 @@ import { createEmptyMemoryData, normalizeMemoryData, applyStateChanges, ensureLi
 import { readMainResponseState, stripStateUpdateBlocks, parseStateUpdateJson, buildStateUpdateInstruction, stripStateUpdateMessage } from '../state-protocol.js';
 import { preparePromptHistory } from '../host-prompt.js';
 import { buildChatHistoryReplacement } from '../history-builder.js';
+import { getArchiveReadView } from '../live-archive.js';
+import { createMemoryBackup, parseMemoryBackup } from '../memory-backup.js';
 const SETTINGS = { ...DEFAULT_SETTINGS, apiUrl: 'https://example.invalid/v1', apiKey: 'test', model: 'test', enableRetrieval: false, useEmbeddingApi: false, summaryRetryCount: 0 };
 const patch = (changes = {}, baseRound = 0) => ({ version: 1, baseRound, changes });
 const block = value => '<details data-suwei-state="1"><summary>溯微状态</summary><suwei_state>' + JSON.stringify(value) + '</suwei_state></details>';
@@ -252,6 +254,81 @@ test('state snapshots and deltas survive reloads independently of the L0 archive
     assert.equal(loaded.stateLedger.characters.甲.inventory.length, 250);
     assert.equal(loaded.stateSync.entries[19].postStateSnapshot.characters.甲.inventory.length, 250);
     assert.equal(loaded.stateSync.entries[20].postStateSnapshot, undefined);
+});
+
+test('local optional archive errors never repeat a paid catch-up or discard valid state', async t => {
+    const settings = { ...SETTINGS, stateUpdateMode: 'independent', placeMemory: true, summaryRetryCount: 2 };
+    const content = JSON.stringify({ ...patch({ time: '午后' }), archive: { placeNotes: [] } });
+    const requests = t.mock.method(globalThis, 'fetch', async () => new Response(JSON.stringify({ choices: [{ message: { content } }] })));
+    const turn = { startRound: 1, endRound: 12, roundNumber: 12, startMessageId: 0, endMessageId: 23,
+        sourceFingerprint: '模拟对话'.repeat(500), dialogueText: '旅人午后出城。' };
+    const run = input => extractStateChanges(settings, fixture().stateLedger, input, { includeArchive: true });
+    const valid = await run(turn);
+    assert.equal(valid.ledger.time, '午后');
+    assert.equal(valid.archiveSource.roundRange, '1-12');
+    assert.ok(valid.archiveSource.signature.length < 20);
+    const bad = await run({ ...turn, startMessageId: -1 });
+    assert.equal(bad.ledger.time, '午后');
+    assert.equal(bad.archiveSource, null);
+    assert.equal(requests.mock.callCount(), 2);
+});
+
+test('combined L0 uses only the missing round as archive evidence even when the whole summary is sent', async t => {
+    const memory = fixture();
+    const old = { name: '白鹭渡', kind: 'event', evidence: '白鹭渡停航。', visibility: 'public' };
+    const fresh = { ...old, name: '东港', evidence: '东港复航。' };
+    recordStateLedger(memory, { endMessageId: 1, roundNumber: 1, archiveSource: { version: 1, startMessageId: 0,
+        endMessageId: 1, roundRange: '1', signature: 'one', processed: ['placeNotes'], placeNotes: [old] } }, memory.stateLedger);
+    let messages;
+    t.mock.method(globalThis, 'fetch', async (_url, options) => {
+        messages = JSON.parse(options.body).messages;
+        const content = JSON.stringify({ l0_summary: '白鹭渡停航，东港复航。', keywords: [], stateUpdate: patch({}, 1),
+            placeNotes: [{ ...old, evidence: '白鹭渡停航' }, fresh] });
+        return new Response(JSON.stringify({ choices: [{ message: { content } }] }));
+    });
+    const entry = await summarizeSingleTurn({ ...SETTINGS, stateUpdateMode: 'independent', placeMemory: true }, memory, {
+        startMessageId: 0, endMessageId: 3, startRound: 1, endRound: 2, roundNumber: 2, shouldCommit: () => true,
+        dialogueText: old.evidence + fresh.evidence, archiveRounds: [{ round: 1, sources: [old.evidence] }, { round: 2, sources: [fresh.evidence] }],
+    });
+    assert.match(messages[0].content, /placeNotes 仅提取第 2 轮/);
+    assert.match(messages[1].content, /白鹭渡停航。东港复航。/);
+    assert.deepEqual(entry.placeNotes.map(note => note.name), ['东港']);
+    assert.deepEqual(entry.archiveIssues, ['placeNotes']);
+    assert.deepEqual(getArchiveReadView(memory).flatMap(item => item.placeNotes || []).map(note => note.name), ['白鹭渡', '东港']);
+});
+
+test('partially invalid live records retain valid notes without advancing successful coverage', () => {
+    const memory = fixture();
+    const note = { name: '东港', kind: 'event', evidence: '东港复航。', visibility: 'public' };
+    const archiveSource = { version: 1, startMessageId: 0, endMessageId: 1, roundRange: '1', signature: 'one',
+        processed: [], archiveIssues: ['placeNotes'], placeNotes: [note] };
+    recordStateLedger(memory, { endMessageId: 1, roundNumber: 1, archiveSource }, memory.stateLedger);
+    const restored = parseMemoryBackup(JSON.stringify(createMemoryBackup(memory, 'chat')), 'chat').memory;
+    const [entry] = getArchiveReadView(restored);
+    assert.equal(entry.placeNotes[0].name, '东港');
+    assert.deepEqual(entry.archiveProcessed, []);
+    assert.deepEqual(restored.stateSync.archives[0].archiveIssues, ['placeNotes']);
+});
+
+test('state-linked archive sources survive reload, merge with L0, and roll back independently', () => {
+    const memory = fixture();
+    const source = {
+        version: 1, startMessageId: 0, endMessageId: 1, roundRange: '1', signature: 'reply-1',
+        processed: ['placeNotes'], placeNotes: [{ name: '白鹭渡', region: '', aliases: [], people: ['甲'], kind: 'seen',
+            thread: '', state: '', stateKey: '', evidence: '甲在白鹭渡。', visibility: 'public' }],
+    };
+    const ledger = applyStateChanges(memory.stateLedger, patch({ characters: { 甲: { location: '白鹭渡', locationEvidence: '甲在白鹭渡。' } } }), 1);
+    recordStateLedger(memory, { endMessageId: 1, roundNumber: 1, archiveSource: source }, ledger);
+    const l0 = { id: 'l0-2', level: 0, text: '第二轮摘要', roundRange: '2', startMessageId: 2, endMessageId: 3,
+        placeNotes: source.placeNotes };
+    memory.archivePool = [l0]; memory.levels[0] = [l0];
+    const view = getArchiveReadView(memory);
+    assert.equal(view.filter(item => item.placeNotes?.length).length, 2, 'same-category duplicate uses source identity and remains one per source');
+    const restored = parseMemoryBackup(JSON.stringify(createMemoryBackup(memory, 'chat')), 'chat').memory;
+    assert.equal(getArchiveReadView(restored)[0].placeNotes[0].name, '白鹭渡');
+    rollbackMemoryFromMessageIndex(restored, 2);
+    assert.equal(getArchiveReadView(restored).some(item => item.endMessageId === 1), true);
+    assert.equal(getArchiveReadView(restored).some(item => item.endMessageId === 3), false);
 });
 
 test('swiping a state-only round rolls state back even before the first grouped L0 exists', () => {

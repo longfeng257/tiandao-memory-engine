@@ -16,6 +16,8 @@ import * as recovery from '../recovery-store.js';
 import * as persistence from '../host-persistence.js';
 import * as roleplayContext from '../roleplay-context.js';
 import * as archiveIndexCache from '../archive-index-cache.js';
+import * as liveArchive from '../live-archive.js';
+import * as evidence from '../evidence-view.js';
 import { createSummaryTaskGate } from '../task-gate.js';
 import { createDebouncedTask } from '../debounced-task.js';
 import { createPromptTextReader } from '../host-prompt.js';
@@ -39,7 +41,7 @@ function harness(count = 2) {
     const settings = { ...engine.DEFAULT_SETTINGS, enabled: true, longTermMemory: true, enableRetrieval: false,
         autoHideOldMessages: false, vectorRawMemory: false, useEmbeddingApi: false, embeddingModel: 'mock' };
     const nodes = new Map();
-    const scope = vm.createContext({ ...engine, ...facts, ...places, ...relationships, ...world, ...vectors, ...history, ...recovery, ...persistence, ...roleplayContext, ...archiveIndexCache, paginateArchive,
+    const scope = vm.createContext({ ...engine, ...facts, ...places, ...relationships, ...world, ...vectors, ...history, ...recovery, ...persistence, ...roleplayContext, ...archiveIndexCache, ...liveArchive, ...evidence, paginateArchive,
         renderNarrativeView, normalizeNarrativeNotes,
         createSummaryTaskGate, createDebouncedTask, createPromptTextReader, AbortController, structuredClone, setTimeout, clearTimeout, console,
         document: { getElementById: id => nodes.get(id) }, window: {}, SillyTavern: { getContext: () => current },
@@ -243,6 +245,24 @@ function worldDOM(h) {
 
 const worldNote = (extra = {}) => ({ id: 'w1', actor: '沈舟', thread: '修船', activity: '沈舟修好了渡船', location: '北城', time: '三日后',
     stage: 'resolved', kind: 'proposed', impact: 'major', visibility: 'observable', observable: '船匠寄来完工通知', evidence: '三日后。', decision: 'pending', ...extra });
+
+test('a live proposal can be reviewed before L0 and a later decision rewinds even when the state cursor lags', async () => {
+    const h = harness(2), memory = h.current().chatMetadata.tiandao_memory;
+    h.settings.worldMode = 'review';
+    engine.recordStateLedger(memory, { roundNumber: 1, endMessageId: 1,
+        archiveSource: { version: 1, startMessageId: 0, endMessageId: 1, roundRange: '1', signature: 'sample',
+            processed: ['worldNotes'], worldNotes: [worldNote()] } }, memory.stateLedger);
+    h.api.confirm();
+    const decision = end => world.worldStoryRecords(liveArchive.getArchiveReadView(memory, end), end)[0].note.decision;
+    assert.equal(await h.api.changeWorldDecision('w1', 'accepted'), true);
+    assert.equal(memory.archivePool.length, 0);
+    assert.equal(decision(1), 'pending');
+    assert.equal(decision(3), 'accepted');
+    assert.equal(await h.api.changeWorldDecision('w1', 'rejected'), true);
+    assert.equal(decision(3), 'rejected');
+    assert.equal(engine.rollbackMemoryFromMessageIndex(memory, 2), true);
+    assert.equal(decision(3), 'pending');
+});
 
 test('world mode selector, review buttons, saved-only preview and failed-save rollback work through the UI', async () => {
     const h = harness(3), { node, listeners } = worldDOM(h), memory = h.current().chatMetadata.tiandao_memory;

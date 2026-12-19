@@ -204,6 +204,18 @@ test('offline facts search includes unindexed facts and does not fetch for previ
     assert.equal(mock.mock.callCount(), 0);
 });
 
+test('a character name alone does not retrieve unrelated facts during small talk', async t => {
+    const { settings, memory } = fixture('small-talk');
+    applyFactChanges(memory, [{ op: 'add', text: '阿岚继承了母亲留下的青铜信物。', subjects: ['阿岚'] }], source(2));
+    assert.deepEqual(await retrieveLongTermFacts({ ...settings, useEmbeddingApi: false }, memory, '阿岚，晚餐吃面吗？'), []);
+    mockVectors(t);
+    await embedLongTermFactVectors(settings, memory);
+    assert.deepEqual(await retrieveLongTermFacts(settings, memory, '阿岚，晚餐吃面吗？', { allowEmbedding: true }), []);
+    const relevant = await retrieveLongTermFacts({ ...settings, useEmbeddingApi: false }, memory, '阿岚的继承信物是什么？');
+    assert.equal(relevant.length, 1);
+    assert.match(relevant[0].text, /青铜信物/);
+});
+
 test('failed embeddings preserve facts and fall back to lexical search', async t => {
     const { settings, memory } = fixture('failed');
     const before = JSON.stringify(memory.longTermFacts);

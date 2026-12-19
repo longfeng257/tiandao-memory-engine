@@ -16,7 +16,7 @@ const summary = factChanges => ({ l0_summary: '十月，甲答应长期守护城
 
 test('fact extraction instruction is conservative about certainty and changing attitudes', () => {
     const instruction = buildFactExtractionInstruction();
-    for (const phrase of ['确定无疑', '必须返回 []', '好感、厌恶、信任、敌意', '传闻', '未经证实', '证据不足', '不得把它推成永远有效的承诺']) {
+    for (const phrase of ['确定无疑', '没有符合项时返回 []', '好感、厌恶、信任、敌意', '传闻', '未经证实', '证据不足', '不得把它推成永远有效的承诺']) {
         assert.ok(instruction.includes(phrase), `instruction should include: ${phrase}`);
     }
 });
@@ -95,6 +95,50 @@ test('private saved facts are excluded from both summary and historical extracti
 });
 
 for (const restriction of ['private', 'delete']) {
+    test(`manual ${restriction} survives a real story rollback and re-extraction`, () => {
+        const memory = createEmptyMemoryData();
+        applyFactChanges(memory, [addition('故事原文里的旧事实')], source(1));
+        const id = getActiveFacts(memory)[0].id;
+        const manual = source(3, 'manual');
+        if (restriction === 'private') editFact(memory, id, { visibility: 'private' }, manual);
+        else deleteFact(memory, id, manual);
+
+        assert.equal(rollbackMemoryFromMessageIndex(memory, 0), true);
+        const visibleAfterRollback = getActiveFacts(memory);
+        assert.deepEqual(visibleAfterRollback, [], 'story evidence removed by rollback must not keep fact content active');
+        assert.equal(memory.longTermFacts.controls.some(control => control.id === id
+            && (restriction === 'delete' ? control.kind === 'delete' : control.visibility === 'private')), true);
+
+        applyFactChanges(memory, [addition('故事原文里的旧事实')], source(1));
+        const afterExtraction = getActiveFacts(memory);
+        assert.equal(afterExtraction.length, restriction === 'private' ? 1 : 0);
+        if (restriction === 'private') assert.equal(afterExtraction[0].visibility, 'private');
+        if (restriction === 'private') {
+            assert.equal(getActiveFacts(memory, { generationEnd: 5 })[0].visibility, 'private');
+            editFact(memory, id, { visibility: 'public' }, source(4, 'manual'));
+            assert.equal(getActiveFacts(memory)[0].visibility, 'public');
+        }
+    });
+
+    test(`manual ${restriction} survives deletion of its original message span`, () => {
+        const memory = createEmptyMemoryData();
+        const chat = Array.from({ length: 6 }, (_, index) => ({ is_user: index % 2 === 0, mes: '原文' + index }));
+        const previous = buildChatMessageFingerprint(chat);
+        applyFactChanges(memory, [addition('待保护的旧事实')], source(1));
+        const id = getActiveFacts(memory)[0].id;
+        const manual = source(3, 'manual');
+        if (restriction === 'private') editFact(memory, id, { visibility: 'private' }, manual);
+        else deleteFact(memory, id, manual);
+        chat.splice(0, 6);
+
+        assert.equal(reconcileMemoryAfterMessageDeletion(memory, chat, previous), true);
+        assert.deepEqual(getActiveFacts(memory), [], 'deleted story evidence must not leave a future fact body active');
+        applyFactChanges(memory, [addition('待保护的旧事实')], source(1));
+        const afterExtraction = getActiveFacts(memory);
+        assert.equal(afterExtraction.length, restriction === 'private' ? 1 : 0);
+        if (restriction === 'private') assert.equal(afterExtraction[0].visibility, 'private');
+    });
+
     test(`current manual ${restriction} survives historical cutoffs, backup and recovery until revoked`, () => {
         const memory = createEmptyMemoryData();
         applyFactChanges(memory, [addition('人工限制的旧事实')], source(1));

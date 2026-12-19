@@ -136,19 +136,25 @@ export async function retrieveLongTermFacts(settings, memory, query, {
     const cached = new Map((memory.factVectors || []).filter(entry => entry?.model === model)
         .map(entry => [entry.factId, entry]));
     const ranked = [];
+    const factIntent = /身世|身份|出生|出身|家人|亲属|关系|过往|经历|来历|曾经|以前|过去|真相|原因|因果|约定|承诺|信物|继承|规则|事实|发生过|做过什么|记得|还记得|什么时候|哪一年|为什么/u.test(query);
     // Read live revisions after the query request; an edit during that request invalidates its old index.
     for (const fact of getActiveFacts(memory, { generationEnd })) {
         if (fact.visibility === 'private') continue;
         const words = extractBigramsAndTokens(embeddingText(fact).toLowerCase());
+        const subjectTokens = new Set((fact.subjects || []).flatMap(subject => [...extractBigramsAndTokens(subject.toLowerCase())]));
+        const queryContent = [...tokens].filter(token => !subjectTokens.has(token));
+        const wordContent = [...words].filter(token => !subjectTokens.has(token));
         let shared = 0;
-        for (const token of tokens) if (words.has(token)) shared++;
-        const lexical = shared / Math.sqrt(Math.max(1, tokens.size * words.size));
+        for (const token of queryContent) if (words.has(token) && !subjectTokens.has(token)) shared++;
+        const lexical = shared / Math.sqrt(Math.max(1, queryContent.length * wordContent.length));
         const entry = cached.get(fact.id);
         const similarity = vector && vectorMatches(entry, fact, model) && entry.dim === vector.length
             ? cosineSimilarity(vector, entry.embedding) : 0;
         const subjectHit = (fact.subjects || []).some(subject => subject.trim() && query.toLowerCase().includes(subject.toLowerCase()));
-        const score = lexical * 0.6 + Math.max(0, similarity - 0.35) * 1.2 + (subjectHit ? 0.25 : 0);
-        if (score > 0) ranked.push({ ...fact, score });
+        const subjectOnlyChatter = subjectHit && !factIntent && lexical === 0;
+        const score = subjectOnlyChatter ? 0 : lexical * 0.6 + Math.max(0, similarity - 0.42) * 1.2
+            + (subjectHit && factIntent && (lexical > 0 || similarity >= 0.5) ? 0.12 : 0);
+        if (score >= 0.08) ranked.push({ ...fact, score });
     }
     const limit = Number.isFinite(maxResults) ? Math.max(0, Math.min(100, Math.floor(maxResults))) : 6;
     return ranked.sort((a, b) => b.score - a.score || b.source.endMessageId - a.source.endMessageId).slice(0, limit);

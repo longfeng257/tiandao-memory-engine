@@ -4,6 +4,7 @@ import { normalizePlaceNotes } from './place-memory.js';
 import { placeMentions, resolvePlace } from './place-identity.js';
 import { RELATION_KINDS } from './relationship-memory.js';
 import { cachedBuildPlaceAtlas, cachedBuildRelationshipIndex } from './archive-index-cache.js';
+import { getArchiveReadView } from './live-archive.js';
 
 const list = value => Array.isArray(value) ? value : [];
 const fold = value => typeof value === 'string' ? value.trim().normalize('NFKC').toLowerCase() : '';
@@ -342,7 +343,7 @@ export function buildSceneContext({ memory, ledger, primaryName, messages, query
     if (primary) partners.add(primary);
     const enabled = settings.sceneMemory !== false, scoped = settings.scopedLedger === true;
     if (enabled || scoped) {
-        const archive = list(memory?.archivePool).filter(entry => publicRecord(entry) && entry.level === 0
+        const archive = getArchiveReadView(memory, end).filter(entry => publicRecord(entry) && entry.level === 0
             && Number.isSafeInteger(entry.startMessageId) && entry.startMessageId >= 0 && Number.isSafeInteger(entry.endMessageId)
             && entry.endMessageId >= entry.startMessageId && entry.endMessageId <= end
             && (entry.stateMessageId === undefined || (Number.isSafeInteger(entry.stateMessageId) && entry.stateMessageId <= end)));

@@ -42,7 +42,7 @@ function sourceTokens(archive, end, kind) {
         const data = [entry.startMessageId, entry.endMessageId, entry.roundRange, entry[field]];
         if (kind === 'place' || kind === 'narrative' || kind === 'relationship') data.push(entry.visibility);
         if (kind === 'place' || kind === 'narrative') data.push(entry.stateMessageId);
-        if (kind === 'world') data.push(entry.worldDecisions);
+        if (kind === 'world') data.push(entry.id, entry.worldDecisions);
         const next = signature(data), previous = entries[kind].get(entry);
         if (previous?.signature === next) tokens.push(previous);
         else {
@@ -126,7 +126,7 @@ export function cachedNarrativeGroups(archive = emptyArchive, generationEnd = In
 
 export function cachedRecallNarrative(archive, options = {}) {
     return recallNarrative(archive, { ...options, groups: cachedNarrativeGroups(archive,
-        options.generationEnd ?? Infinity, archive, options.characters) });
+        options.generationEnd ?? Infinity, options.cacheOwner ?? archive, options.characters) });
 }
 
 export function cachedBuildRelationshipIndex(archive = emptyArchive, characters = {}, options = {}, cacheOwner = archive) {

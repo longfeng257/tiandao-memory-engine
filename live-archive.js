@@ -1,0 +1,186 @@
+import { buildEvidenceView } from './evidence-view.js';
+import { NARRATIVE_EXTRACTION_RULE, normalizeNarrativeNotes } from './narrative-memory.js';
+import { PLACE_EXTRACTION_RULE, normalizePlaceNotes } from './place-memory.js';
+import { RELATION_EXTRACTION_RULE, normalizeRelationNotes } from './relationship-memory.js';
+import { resolveWorldMode, worldExtractionRule, normalizeWorldNotes, normalizeWorldDecisions } from './world-story.js';
+
+const categories = ['placeNotes', 'relationNotes', 'narrativeNotes', 'worldNotes'];
+const isRecord = value => value !== null && typeof value === 'object' && !Array.isArray(value);
+const sourceFields = new Set(['version', 'startMessageId', 'endMessageId', 'roundRange', 'signature', 'processed', 'archiveIssues',
+    'placeNotes', 'relationNotes', 'narrativeNotes', 'worldNotes', 'worldDecisions']);
+function hashText(value) {
+    let hash = 2166136261;
+    for (let index = 0; index < value.length; index++) { hash ^= value.charCodeAt(index); hash = Math.imul(hash, 16777619); }
+    return (hash >>> 0).toString(36);
+}
+
+export function enabledArchiveCategories(settings = {}) {
+    return categories.filter(field => field === 'placeNotes' ? settings.placeMemory === true
+        : field === 'relationNotes' ? settings.relationshipMemory === true
+        : field === 'narrativeNotes' ? settings.narrativeMemory === true
+        : resolveWorldMode(settings) !== 'off');
+}
+
+export function buildArchiveStateInstruction(settings = {}, { allowWorldSimulation = false } = {}) {
+    const enabled = enabledArchiveCategories(settings);
+    if (!enabled.length) return '';
+    const rules = [];
+    if (enabled.includes('placeNotes')) rules.push(PLACE_EXTRACTION_RULE);
+    if (enabled.includes('relationNotes')) rules.push(RELATION_EXTRACTION_RULE);
+    if (enabled.includes('narrativeNotes')) rules.push(NARRATIVE_EXTRACTION_RULE);
+    if (enabled.includes('worldNotes')) {
+        rules.push(worldExtractionRule(resolveWorldMode(settings), { narrativeMemory: settings.narrativeMemory === true }));
+        if (!allowWorldSimulation) rules.push('本次只读取已发生的正文变化，worldNotes 仅返回 kind=observed，不生成 kind=proposed。');
+    }
+    const shape = Object.fromEntries(enabled.map(field => [field, []]));
+    rules.push('这些类别跟随本次状态请求检查，结果统一放入状态对象的 archive 字段，不放在 changes 内。每个启用字段都必须返回数组；检查后无变化返回空数组。证据必须来自本次剧情原文，不能用状态输出、旧档案或设定补造依据。人物知情范围、私密性和方向性沿用各类别规则。' + JSON.stringify(shape));
+    return rules.join('\n');
+}
+
+function normalizeNotes(field, value, context) {
+    if (field === 'placeNotes') return normalizePlaceNotes(value, { sourceText: context.publicText });
+    if (field === 'relationNotes') return normalizeRelationNotes(value, { sourceText: context.text, publicText: context.publicText,
+        characters: context.characters || {}, fromModel: true });
+    if (field === 'narrativeNotes') return normalizeNarrativeNotes(value, { sourceText: context.text, publicText: context.publicText,
+        characters: context.characters || {}, fromModel: true });
+    return normalizeWorldNotes(value, { sourceText: context.publicText, characters: context.characters || {},
+        factions: context.factions || [], storyTime: context.storyTime || '',
+        mode: resolveWorldMode(context.settings), fromModel: true })
+        .filter(note => note.kind === 'observed' || context.allowWorldSimulation === true);
+}
+
+// A grouped summary can read the whole dialogue, but each archive category owns only its gaps.
+export function planArchiveExtraction(settings, archives, start, end, roundSources, dialogueText) {
+    const plan = {};
+    const rows = Array.from({ length: end - start + 1 }, (_, i) => start + i);
+    for (const field of enabledArchiveCategories(settings)) {
+        const covered = new Set();
+        for (const source of archives || []) {
+            if (!source.processed.includes(field)) continue;
+            const [first, last = first] = source.roundRange.split('-').map(Number);
+            for (let n = Math.max(first, start); n <= Math.min(last, end); n++) covered.add(n);
+        }
+        const missing = rows.filter(n => !covered.has(n));
+        if (!missing.length) continue;
+        const selected = roundSources?.filter(row => !covered.has(row.round));
+        // Without per-round evidence a partial overlap cannot safely be attributed.
+        if (covered.size && !selected?.length) continue;
+        const evidence = buildEvidenceView(selected ? selected.flatMap(row => row.sources) : dialogueText, settings);
+        plan[field] = { ...evidence, missing, partial: covered.size > 0 };
+    }
+    return plan;
+}
+
+export function checkArchiveFields(payload, settings, plan, context) {
+    const result = {}, processed = [], issues = [];
+    for (const [field, evidence] of Object.entries(plan)) {
+        const raw = payload?.[field];
+        if (raw === undefined) continue;
+        if (!Array.isArray(raw)) { issues.push(field); continue; }
+        try {
+            const factions = [...(context.factions || []), ...(result.narrativeNotes || [])
+                .filter(note => note.kind === 'faction' && note.visibility === 'public').map(note => note.name)];
+            const notes = normalizeNotes(field, raw, { ...context, ...evidence, settings, factions });
+            if (notes.length) result[field] = notes;
+            if (!raw.length || notes.length === raw.length) processed.push(field);
+            else issues.push(field);
+        } catch { issues.push(field); }
+    }
+    if (issues.length) result.archiveIssues = issues;
+    return { ...result, processed };
+}
+
+export function buildLiveArchiveSource(payload, settings, context = {}) {
+    if (!isRecord(payload?.archive)) return null;
+    const sourceText = String(context.sourceText || '');
+    const evidence = { text: sourceText, publicText: context.publicText ?? sourceText };
+    const plan = Object.fromEntries(enabledArchiveCategories(settings).map(field => [field, evidence]));
+    const checked = checkArchiveFields(payload.archive, settings, plan, context);
+    if (!checked.processed.length && !checked.archiveIssues) return null;
+    try {
+        return normalizeLiveArchiveSource({ version: 1, startMessageId: context.startMessageId,
+            endMessageId: context.endMessageId, roundRange: String(context.roundRange || ''),
+            signature: hashText(String(context.signature || sourceText)), ...checked });
+    } catch { return null; } // An unusable optional source must not invalidate a paid state update.
+}
+
+export function normalizeLiveArchiveSource(value) {
+    if (value === undefined) return undefined;
+    if (!isRecord(value) || Object.keys(value).some(key => !sourceFields.has(key)) || value.version !== 1
+        || !Number.isSafeInteger(value.startMessageId) || value.startMessageId < 0
+        || !Number.isSafeInteger(value.endMessageId) || value.endMessageId < value.startMessageId
+        || typeof value.roundRange !== 'string' || !/^\d+(?:-\d+)?$/.test(value.roundRange)
+        || typeof value.signature !== 'string' || !value.signature || value.signature.length > 500
+        || !Array.isArray(value.processed) || value.processed.length > categories.length
+        || value.processed.some(field => !categories.includes(field))
+        || new Set(value.processed).size !== value.processed.length) throw new TypeError('逐轮档案来源格式无效');
+    const result = { version: 1, startMessageId: value.startMessageId, endMessageId: value.endMessageId,
+        roundRange: value.roundRange, signature: value.signature, processed: [...value.processed] };
+    if (value.archiveIssues !== undefined) {
+        if (!Array.isArray(value.archiveIssues) || value.archiveIssues.length > categories.length
+            || value.archiveIssues.some(field => !categories.includes(field) || value.processed.includes(field))) {
+            throw new TypeError('逐轮档案校验状态无效');
+        }
+        result.archiveIssues = [...new Set(value.archiveIssues)];
+    }
+    for (const field of categories) {
+        if (Object.hasOwn(value, field)) {
+            if (!Array.isArray(value[field]) || !(value.processed.includes(field) || result.archiveIssues?.includes(field))) throw new TypeError('逐轮档案类别格式无效');
+            const normalize = field === 'placeNotes' ? normalizePlaceNotes : field === 'relationNotes' ? normalizeRelationNotes
+                : field === 'narrativeNotes' ? normalizeNarrativeNotes : normalizeWorldNotes;
+            result[field] = normalize(value[field]);
+        }
+    }
+    if (value.worldDecisions !== undefined) result.worldDecisions = normalizeWorldDecisions(value.worldDecisions);
+    return result;
+}
+
+export function liveArchiveId(source) {
+    return `state-archive:${source?.startMessageId ?? ''}:${source?.endMessageId ?? ''}:${source?.signature ?? ''}`;
+}
+
+function noteIdentity(field, note) {
+    if (field === 'placeNotes') return [note.kind, note.name, note.region, note.thread, note.state, note.evidence];
+    if (field === 'relationNotes') return [note.fromKey || note.from, note.toKey || note.to, note.kind, note.topic, note.status, note.evidence];
+    if (field === 'narrativeNotes') return [note.kind, note.name, note.topic, note.state, note.status, note.evidence];
+    return [note.actorType, note.actor, note.thread, note.kind, note.activity, note.evidence];
+}
+
+/** Read-only projection shared by archive consumers. It never participates in L0 coverage or merges. */
+export function getArchiveReadView(memory, generationEnd = Infinity) {
+    const entries = (memory?.archivePool || []).filter(item => item?.level === 0
+        && Number.isSafeInteger(item.endMessageId) && item.endMessageId <= generationEnd);
+    const stateArchives = [...(memory?.stateSync?.archives || []), ...(memory?.stateSync?.entries || []).flatMap(state => state.archiveSource ? [state.archiveSource] : [])];
+    if (!stateArchives.length) return entries;
+    // Both collections are normally chronological. Only compare with real overlapping L0s,
+    // never scan every earlier state record for every turn in a long chat.
+    const summaries = entries.slice().sort((a, b) => a.endMessageId - b.endMessageId);
+    stateArchives.sort((a, b) => a.startMessageId - b.startMessageId);
+    let first = 0;
+    const seenSources = new Set();
+    for (const source of stateArchives) {
+        if (!source || source.endMessageId > generationEnd) continue;
+        const sourceKey = JSON.stringify([source.startMessageId, source.endMessageId, source.signature]);
+        if (seenSources.has(sourceKey)) continue;
+        seenSources.add(sourceKey);
+        while (first < summaries.length && summaries[first].endMessageId < source.startMessageId) first++;
+        const filtered = {};
+        for (const field of [...source.processed, ...(source.archiveIssues || [])]) {
+            if (!source[field]?.length) continue;
+            const identities = new Set();
+            for (let i = first; i < summaries.length && summaries[i].startMessageId <= source.startMessageId; i++) {
+                const item = summaries[i];
+                if (item.endMessageId < source.endMessageId) continue;
+                for (const note of item[field] || []) identities.add(JSON.stringify(noteIdentity(field, note)));
+            }
+            const notes = source[field].filter(note => !identities.has(JSON.stringify(noteIdentity(field, note))));
+            if (notes.length) filtered[field] = notes;
+        }
+        if (!Object.keys(filtered).length && !source.worldDecisions?.length) continue;
+        entries.push({ id: liveArchiveId(source), level: 0, roundRange: source.roundRange,
+            startMessageId: source.startMessageId, endMessageId: source.endMessageId, text: '',
+            archiveProcessed: source.processed, ...filtered, worldDecisions: source.worldDecisions,
+            stateArchiveSource: source });
+    }
+    return entries.sort((a, b) => a.endMessageId - b.endMessageId || a.startMessageId - b.startMessageId);
+}

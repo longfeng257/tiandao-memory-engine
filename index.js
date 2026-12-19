@@ -71,6 +71,8 @@ import { hostRoleplayNames } from './roleplay-context.js';
 import { clearDryRunPrompts, publishDryRunPrompts } from "./prompt-bridge.js";
 import { buildWidgetMarkup } from "./widget-template.js";
 import { normalizeNarrativeNotes } from './narrative-memory.js';
+import { buildLiveArchiveSource, getArchiveReadView, liveArchiveId } from './live-archive.js';
+import { buildEvidenceView } from './evidence-view.js';
 import { renderNarrativeView } from './narrative-view.js';
 import { paginateArchive } from "./archive-view-ui.js";
 import { cleanupPages, scanMemoryCleanup, reviewMemoryCleanup, applyMemoryCleanup } from './memory-cleanup.js';
@@ -1535,15 +1537,21 @@ async function buildL0GroupSummaryInput(chat, turns, settings, ctx) {
 
     const userName = ctx.name1 || "User";
     const charName = validTurns.at(-1)?.msg?.name || ctx.name2 || "Character";
-    const blocks = [], evidenceTexts = [];
+    const blocks = [], evidenceTexts = [], archiveRounds = [];
     for (const turn of validTurns) {
         const roundWindow = turn.window
             || getRoundMessageWindow(chat, turn.idx, settings.includeNativeHidden);
         if (!roundWindow) continue;
-        const lines = [];
+        const lines = [], sources = [];
+        archiveRounds.push({ round: turn.round, sources });
+        const read = index => {
+            const raw = readPromptText(index);
+            sources.push(raw);
+            return cleanMessageText(raw, settings.targetContentTags, settings.customStripTags);
+        };
         if (roundWindow.openingMessageIndex >= 0) {
             const openingMsg = chat[roundWindow.openingMessageIndex];
-            const openingText = cleanMessageText(readPromptText(roundWindow.openingMessageIndex), settings.targetContentTags, settings.customStripTags);
+            const openingText = read(roundWindow.openingMessageIndex);
             if (openingText) {
                 evidenceTexts.push(openingText);
                 lines.push(`【开场白·${openingMsg.name || charName}】：\n${openingText}`);
@@ -1551,13 +1559,13 @@ async function buildL0GroupSummaryInput(chat, turns, settings, ctx) {
         }
         for (let index = roundWindow.userMessageIndex; index >= 0 && index < turn.idx; index++) {
             if (!chat[index]?.is_user) continue;
-            const userText = cleanMessageText(readPromptText(index), settings.targetContentTags, settings.customStripTags);
+            const userText = read(index);
             if (userText) {
                 evidenceTexts.push(userText);
                 lines.push(`【${chat[index].name || userName}】：\n${userText}`);
             }
         }
-        const aiText = cleanMessageText(readPromptText(turn.idx), settings.targetContentTags, settings.customStripTags);
+        const aiText = read(turn.idx);
         const aiName = chat[turn.idx].name || charName;
         if (aiText) {
             evidenceTexts.push(aiText);
@@ -1576,11 +1584,12 @@ async function buildL0GroupSummaryInput(chat, turns, settings, ctx) {
         roundNumber: last.round,
         startRound: first.round,
         endRound: last.round,
+        sourceFingerprint: recoveryChatSignature(chat.slice(firstWindow?.startMessageId ?? first.idx, last.idx + 1)),
         startMessageId: firstWindow?.startMessageId ?? first.idx,
         endMessageId: last.idx,
         userName,
         charName,
-        evidenceTexts,
+        evidenceTexts, archiveRounds,
         dialogueText,
         hostContext: buildSummaryHostContext(ctx, settings, currentMemoryReference(ctx), dialogueText, charName),
     };
@@ -1983,8 +1992,9 @@ function getPlanningMemory(ctx, memory) {
         const signatures = new Set((saved.levels?.[level] || []).map(planningMemoryEntryKey));
         levels[level] = (memory.levels?.[level] || []).filter(item => signatures.has(planningMemoryEntryKey(item)));
     }
-    return { ...memory, longTermFacts: saved.longTermFacts || { version: 1, revisions: [] },
+    const planning = { ...memory, longTermFacts: saved.longTermFacts || { version: 1, revisions: [] },
         factVectors: memory.factVectors || [],
+        stateSync: saved.stateSync || null,
         archivePool: (memory.archivePool || []).flatMap(item => {
             const confirmed = archive.get(planningMemoryEntryKey(item));
             if (!confirmed) return [];
@@ -1992,6 +2002,7 @@ function getPlanningMemory(ctx, memory) {
                 narrativeNotes: confirmed.narrativeNotes, worldNotes: confirmed.worldNotes, worldDecisions: confirmed.worldDecisions }];
         }), levels,
         farHistory: sameFarHistory(saved.farHistory, memory.farHistory) ? memory.farHistory : {} };
+    return planning;
 }
 
 function updateVisibilityDom(chat, changes, rollback = false) {
@@ -2343,7 +2354,7 @@ function enqueueLiveStateUpdates(chat, upToIndex, options = {}) {
         const task = await acquireSummaryTask({ label: mode === "independent" ? "逐轮同步状态" : "读取正文状态", total: 1, canCancel: true }, valid);
         if (!task) return;
         const signal = task.controller.signal;
-        let before = null, sourceSignature = '', target = pending.at(-1), saving = false, stateChatToken = null;
+        let before = null, sourceSignature = '', target = pending.at(-1), saving = false, stateChatToken = null, archiveSource = null;
         try {
             // When both are due after a reply, one normal summary request returns story and state.
             const settings = getSettings();
@@ -2364,6 +2375,9 @@ function enqueueLiveStateUpdates(chat, upToIndex, options = {}) {
             sourceSignature = recoveryChatSignature(chat.slice(0, target.idx + 1));
             stateChatToken = markSummaryChat(chatKey);
             let next;
+            const priorArchive = getArchiveReadView(memory, cursor.endMessageId);
+            const registeredFactions = [...new Set(priorArchive.flatMap(entry => entry.narrativeNotes || [])
+                .filter(note => note.kind === 'faction' && note.visibility === 'public').map(note => note.name))];
             if (mode === "main_response") {
                 const payload = readMainResponseState(chat[target.idx]?.mes);
                 if (payload.baseRound !== cursor.round) throw Error("正文状态的基准轮次与当前快照不匹配，保留原状态；不自动调用独立 API");
@@ -2372,21 +2386,37 @@ function enqueueLiveStateUpdates(chat, upToIndex, options = {}) {
                 if (!Number.isInteger(baseIndex) || baseIndex >= target.idx) throw Error("正文状态的基准轮次超出当前回复，未应用");
                 const base = getStateLedgerAtMessage(memory, baseIndex);
                 if (base.round !== payload.baseRound) throw Error("找不到正文状态对应的基准快照，未应用；不自动调用独立 API");
-                const sources = chat.slice(baseIndex + 1, target.idx + 1)
+                const raw = chat.slice(baseIndex + 1, target.idx + 1)
                     .filter(message => message && !message.is_system && !message.extra?.tool_invocations)
-                    .map(message => cleanMessageText(stripStateUpdateMessage(message).mes, settings.targetContentTags, settings.customStripTags));
-                next = applyStateChanges(base.ledger, payload, target.round, sources);
+                    .map(message => stripStateUpdateMessage(message).mes);
+                const evidence = buildEvidenceView(raw, settings);
+                next = applyStateChanges(base.ledger, payload, target.round, evidence.sources);
+                const startRound = pending[0].round, endRound = target.round;
+                archiveSource = buildLiveArchiveSource(payload, settings, { sourceText: evidence.text, publicText: evidence.publicText,
+                    characters: next.characters, startMessageId: cursor.endMessageId + 1, endMessageId: target.idx,
+                    roundRange: startRound === endRound ? String(endRound) : `${startRound}-${endRound}`,
+                    signature: recoveryChatSignature(chat.slice(baseIndex + 1, target.idx + 1)),
+                    allowWorldSimulation: target.idx === getCachedRoundIndex(chat, settings.includeNativeHidden).aiTurns.at(-1)?.idx
+                        && upToIndex === chat.length - 1,
+                    factions: registeredFactions, storyTime: next.time });
             } else {
                 const input = await buildL0GroupSummaryInput(chat, pending, settings, ctx);
                 if (!input) return;
-                next = await extractStateChanges(settings, memory.stateLedger, { ...input, roundNumber: target.round }, { baseRound: cursor.round, signal });
+                const extraction = await extractStateChanges(settings, memory.stateLedger, { ...input, roundNumber: target.round }, {
+                    baseRound: cursor.round, signal, includeArchive: true,
+                    allowWorldSimulation: target.idx === getCachedRoundIndex(chat, settings.includeNativeHidden).aiTurns.at(-1)?.idx
+                        && upToIndex === chat.length - 1,
+                    factions: registeredFactions,
+                });
+                next = extraction.ledger;
+                archiveSource = extraction.archiveSource;
             }
             if (!valid() || signal.aborted || currentMemoryReference() !== memory
                 || recoveryChatSignature(chat.slice(0, target.idx + 1)) !== sourceSignature) return;
             const baseCursor = getStateLedgerCursor(memory);
             before = { ...clonePlainData(savedStateFields(memory)), baseCursor };
             if (!recordStateLedger(memory, { endMessageId: target.idx, roundNumber: target.round,
-                sourceFingerprint: buildChatMessageFingerprint([chat[target.idx]])[0] }, next)) return;
+                sourceFingerprint: buildChatMessageFingerprint([chat[target.idx]])[0], archiveSource }, next)) return;
             saving = true;
             await saveChatMemory();
             saving = false;
@@ -2682,6 +2712,7 @@ async function processSingleAiTurn(targetMessageId, isManual = false, options = 
             dialogueText: summaryInput.dialogueText,
             hostContext: summaryInput.hostContext,
             evidenceTexts: summaryInput.evidenceTexts,
+            archiveRounds: summaryInput.archiveRounds,
             onMergeProgress: progress => {
                 const target = progress.level === 4 ? '远史' : 'L' + progress.level;
                 updateSummaryTask(task, {
@@ -4536,7 +4567,7 @@ function renderFloatingWidgetUI({ forceLedger = false } = {}) {
         const scope = getStateSaveKey(ctx);
         const ledgerRenderKey = `${scope}|${JSON.stringify(ledgerUserNames(ctx))}|${memoryBusy}|${JSON.stringify(ledgerFreshness)}|${JSON.stringify(memoryData.stateLedger || {})}`;
         const worldRenderKey = JSON.stringify([settings.worldMode, settings.relationshipMemory, settings.enabled, isHostGenerating(),
-            needsWorldLedger ? cachedWorldStoryRecords(planningMemory.archivePool).filter(({ note }) => note.decision !== 'rejected') : [],
+            needsWorldLedger ? cachedWorldStoryRecords(getArchiveReadView(planningMemory), Infinity, planningMemory.archivePool).filter(({ note }) => note.decision !== 'rejected') : [],
             ledgerFactCandidates(ctx, memoryData)]);
         if (forceLedger || ledgerRenderKey !== lastLedgerRenderKey || worldRenderKey !== lastWorldRenderKey) {
             const restore = captureLedgerDisclosureState(bodyInner, scope);
@@ -4582,7 +4613,7 @@ function renderNarrativeArchive(planningMemory = null, resetPage = false) {
         person = '';
     }
     const memory = planningMemory || getPlanningMemory(ctx, getChatMemory());
-    const html = renderNarrativeView(memory, { person, query: search.value, category: resetPage ? category.split(':')[0] : category,
+    const html = renderNarrativeView({ ...memory, archivePool: getArchiveReadView(memory) }, { person, query: search.value, category: resetPage ? category.split(':')[0] : category,
         enabled: getSettings().narrativeMemory === true });
     if (list.innerHTML !== html) list.innerHTML = html;
 }
@@ -4601,7 +4632,8 @@ function renderPlaceArchive(planningMemory = null) {
         search.value = '';
         select.value = '';
     }
-    const archivePool = planningMemory?.archivePool || getPlanningMemory(ctx, getChatMemory()).archivePool;
+    const archiveMemory = planningMemory || getPlanningMemory(ctx, getChatMemory());
+    const archivePool = getArchiveReadView(archiveMemory);
     const atlas = cachedBuildPlaceAtlas(archivePool);
     const places = atlas.places;
     const query = search.value.trim().toLowerCase();
@@ -4713,7 +4745,7 @@ function renderRelationshipArchive(planningMemory = null) {
     }
     const memory = planningMemory || getPlanningMemory(ctx, getChatMemory());
     const saved = confirmedMemories.get(ctx.chatMetadata || window.chat_metadata) || memory;
-    const index = cachedBuildRelationshipIndex(memory.archivePool, saved.stateLedger.characters, { includeGrowth: true });
+    const index = cachedBuildRelationshipIndex(getArchiveReadView(memory), saved.stateLedger.characters, { includeGrowth: true }, memory.archivePool);
     const query = search.value.trim().toLowerCase();
     const edgeMatches = edge => {
         const note = edge.latest.note;
@@ -4769,7 +4801,8 @@ function renderWorldStory(planningMemory = null) {
     const ctx = getSTContext(), scope = getStateSaveKey(ctx);
     if (scope !== worldViewScope) { worldViewScope = scope; worldPage = 0; search.value = ''; filter.value = 'current'; }
     document.getElementById('tiandao_world_mode').value = resolveWorldMode(getSettings());
-    const archivePool = planningMemory?.archivePool || getPlanningMemory(ctx, getChatMemory()).archivePool;
+    const archiveMemory = planningMemory || getPlanningMemory(ctx, getChatMemory());
+    const archivePool = getArchiveReadView(archiveMemory);
     const all = cachedWorldStoryRecords(archivePool);
     const idCounts = new Map();
     for (const { note } of all) if (note.id) idCounts.set(note.id, (idCounts.get(note.id) || 0) + 1);
@@ -4810,7 +4843,8 @@ function renderWorldStory(planningMemory = null) {
 async function changeWorldDecision(id, decision) {
     if (!['accepted', 'rejected'].includes(decision) || memoryOperationBusy() || isHostGenerating()) return false;
     const ctx = getSTContext(), memory = getChatMemory();
-    const matches = cachedWorldStoryRecords(getPlanningMemory(ctx, memory).archivePool).filter(item => item.note.id === id);
+    const planning = getPlanningMemory(ctx, memory);
+    const matches = cachedWorldStoryRecords(getArchiveReadView(planning), Infinity, planning.archivePool).filter(item => item.note.id === id);
     if (matches.length !== 1) return false;
     const [record] = matches;
     if (record.note.kind !== 'proposed' || record.note.decision === decision) return false;
@@ -4818,10 +4852,14 @@ async function changeWorldDecision(id, decision) {
     if (!checkpoint) return false;
     const isActive = captureChatSaveIdentity(ctx, ctx.chatMetadata || window.chat_metadata);
     const before = clonePlainData(memory), draft = clonePlainData(memory);
-    const latest = draft.archivePool.filter(entry => entry.level === 0).sort((a, b) => a.endMessageId - b.endMessageId).at(-1);
+    const sourceEntry = draft.archivePool.find(entry => entry.level === 0 && entry.id === record.sourceId
+        && entry.endMessageId === record.endMessageId && entry.worldNotes?.some(note => note.id === id));
+    const liveEntry = [...(draft.stateSync?.archives || []), ...(draft.stateSync?.entries || []).flatMap(entry => entry.archiveSource ? [entry.archiveSource] : [])]
+        .find(source => liveArchiveId(source) === record.sourceId);
+    const owner = sourceEntry || liveEntry;
+    if (!owner) return false;
     const atMessageId = ctx.chat.length - 1;
-    const decisions = [...(latest.worldDecisions || []).filter(item => item.id !== id || item.atMessageId !== atMessageId), { id, decision, atMessageId }];
-    for (const entry of [...draft.archivePool, ...(draft.levels[0] || [])]) if (entry.id === latest.id) entry.worldDecisions = decisions;
+    owner.worldDecisions = [...(owner.worldDecisions || []).filter(item => item.id !== id || item.atMessageId !== atMessageId), { id, decision, atMessageId }];
     try {
         await saveCheckpointedEdit(checkpoint, () => overwriteMemoryData(memory, draft), () => overwriteMemoryData(memory, before));
     } catch (error) {
@@ -5413,10 +5451,42 @@ function getLedgerFreshness(memoryData) {
         detail = "已同步至该轮结束；后续变化将在下一次 L0 总结成功并保存后更新。";
     }
     const mode = resolveStateUpdateMode(getSettings());
+    const archiveProgress = getArchiveSyncProgress(memoryData, getSettings(), stateCursor.round);
     if (mode !== "with_summary") detail = detail.replace("账本将在 L0 总结成功并保存后更新", "账本将在回复完成后的状态同步成功并保存后更新")
         .replace("后续变化将在下一次 L0 总结成功并保存后更新", "后续变化将在下一次回复完成并同步成功后更新");
     if (memoryData.stateSync?.lastError) detail += " 同步失败：" + memoryData.stateSync.lastError.message;
-    return { snapshotRound, latestRound, pendingRounds, stale: stale || Boolean(memoryData.stateSync?.lastError), title, detail, mode };
+    return { snapshotRound, latestRound, pendingRounds, stale: stale || Boolean(memoryData.stateSync?.lastError), title, detail, mode, archiveProgress };
+}
+
+function getArchiveSyncProgress(memoryData, settings, throughRound) {
+    const labels = { placeNotes: '地点', relationNotes: '关系', narrativeNotes: '剧情', worldNotes: '世界' };
+    const enabled = [settings.placeMemory === true && 'placeNotes', settings.relationshipMemory === true && 'relationNotes',
+        settings.narrativeMemory === true && 'narrativeNotes', settings.worldMode && settings.worldMode !== 'off' && 'worldNotes']
+        .filter(Boolean);
+    if (!enabled.length) return '';
+    const records = [...(memoryData.archivePool || []), ...(memoryData.stateSync?.archives || [])];
+    const descriptions = enabled.map(field => {
+        const ranges = records.filter(record => !record.archiveIssues?.includes(field)
+            && (record.processed?.includes(field) || record.archiveProcessed?.includes(field) || record[field]?.length))
+            .map(record => parseRoundRange(record.roundRange)).filter(range => range.start > 0)
+            .sort((left, right) => left.start - right.start);
+        let covered = 0, missing = null;
+        for (const range of ranges) {
+            if (range.start > covered + 1) { missing = covered + 1; break; }
+            covered = Math.max(covered, range.end);
+        }
+        if (!missing && covered < throughRound) missing = covered + 1;
+        const problem = missing && records.find(record => {
+            if (!record.archiveIssues?.includes(field)) return false;
+            const range = parseRoundRange(record.roundRange);
+            return range.start <= missing && range.end >= missing;
+        });
+        const reason = problem ? (problem[field]?.length ? '部分无效' : '校验失败') : '待同步';
+        return labels[field] + '至 ' + covered + ' 轮' + (missing && missing <= throughRound ? '（第 ' + missing + ' 轮' + reason + '）' : '');
+    });
+    const cadence = resolveStateUpdateMode(settings) === 'with_summary'
+        ? ' · 随 L0 分组更新' : ' · 随状态同步';
+    return descriptions.join('，') + cadence;
 }
 
 /**
@@ -5428,6 +5498,7 @@ function buildLedgerFreshnessHtml(freshness, memoryBusy = false, showReorganize 
     return `<div class="tiandao-ledger-freshness${freshness.stale ? " is-stale" : ""}" role="status">
         <strong>${escapeHTML(freshness.title)}</strong>
         <span>${escapeHTML(freshness.detail)}</span>
+        ${freshness.archiveProgress ? `<span>档案同步：${escapeHTML(freshness.archiveProgress)}</span>` : ''}
         <div class="sw-ledger-actions">
             ${canRetry ? `<button type="button" data-retry-state class="tiandao-btn tiandao-btn-sm" ${memoryBusy ? "disabled" : ""}>${freshness.mode === "main_response" ? "重新读取正文状态（不调用 API）" : "同步状态（调用 API）"}</button>` : ""}
             ${canReorganize ? `<button type="button" data-reorganize-round-state class="tiandao-btn tiandao-btn-sm" ${memoryBusy ? "disabled" : ""} title="${freshness.mode === "main_response" ? "重新解析本轮回复中的状态区块，不改动剧情总结" : "基于上一轮状态快照重新提取本轮状态账本，不改动剧情总结"}">重新整理本轮状态</button>` : ""}
@@ -5698,7 +5769,7 @@ function buildLedgerHtml(memoryData, freshness = getLedgerFreshness(memoryData),
     const ctx = getSTContext();
     const settings = getSettings();
     const records = settings.worldMode && settings.worldMode !== 'off'
-        ? cachedWorldStoryRecords(getPlanningMemory(ctx, memoryData).archivePool) : [];
+        ? cachedWorldStoryRecords(getArchiveReadView(getPlanningMemory(ctx, memoryData))) : [];
     const worldThreads = records.length ? currentWorldThreads(records) : [];
     const chatKey = getChatKey();
     const scope = getStateSaveKey(ctx);

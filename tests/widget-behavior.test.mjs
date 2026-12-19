@@ -16,6 +16,8 @@ import * as longTermMemory from "../long-term-memory.js";
 import * as factVectors from "../fact-vectors.js";
 import * as roleplayContext from "../roleplay-context.js";
 import * as archiveIndexCache from '../archive-index-cache.js';
+import * as liveArchive from '../live-archive.js';
+import * as evidence from '../evidence-view.js';
 import { createSummaryTaskGate } from "../task-gate.js";
 import { createDebouncedTask } from '../debounced-task.js';
 
@@ -83,7 +85,7 @@ function harness({ renderTimeline = false, nativeSync = false, events = false } 
     };
     installStorage(current);
     const scope = vm.createContext({
-        ...cleanup, ...engine, ...recovery, ...history, ...hostPrompt, ...stateProtocol, ...hostPersistence, ...visibility, ...bridge, ...memoryBackup, ...longTermMemory, ...factVectors, ...roleplayContext, ...archiveIndexCache, createSummaryTaskGate, createDebouncedTask,
+        ...cleanup, ...engine, ...recovery, ...history, ...hostPrompt, ...stateProtocol, ...hostPersistence, ...visibility, ...bridge, ...memoryBackup, ...longTermMemory, ...factVectors, ...roleplayContext, ...archiveIndexCache, ...liveArchive, ...evidence, createSummaryTaskGate, createDebouncedTask,
         window: {}, SillyTavern: { getContext: () => current },
         document: { getElementById: id => nodes.get(id) || null },
         FileReader: Reader, confirm: (...args) => confirmFn(...args), console,
@@ -1472,6 +1474,44 @@ function stateResponse(changes, baseRound = 0, locationEvidence = '') {
     }
     return new Response(JSON.stringify({ choices: [{ message: { content: JSON.stringify({ version: 1, baseRound, changes: payload }) } }] }), { headers: { 'Content-Type': 'application/json' } });
 }
+
+test('long main-response chats save bounded per-turn signatures and L0 does not extract covered places again', async t => {
+    const { h, ctx, memory } = liveModeHarness('main_response', { placeMemory: true, l0RoundsPerSummary: 10 });
+    const note = { name: '白鹭渡', kind: 'event', evidence: '白鹭渡今日起停航。', visibility: 'public' };
+    const requests = [];
+    t.mock.method(globalThis, 'fetch', async (_url, options) => {
+        requests.push(JSON.parse(options.body));
+        const content = JSON.stringify({ l0_summary: '白鹭渡停航。', keywords: [], placeNotes: [{ ...note, evidence: '白鹭渡今日起停航' }] });
+        return new Response(JSON.stringify({ choices: [{ message: { content } }] }));
+    });
+    for (let i = 1; i <= 10; i++) {
+        appendLiveRound(h, ctx, i, { version: 1, baseRound: i - 1, changes: { time: '第' + i + '天' },
+            archive: { placeNotes: i === 1 ? [note] : [] } }, (i === 1 ? note.evidence : '') + '旅人沿路前行。'.repeat(25));
+        await h.api.enqueueLiveStateUpdates(ctx.chat, ctx.chat.length - 1);
+        assert.equal(engine.getStateLedgerCursor(memory).round, i);
+        assert.match(memory.stateSync.archives.at(-1).signature, /^[a-z0-9]{1,8}$/);
+    }
+    assert.equal(requests.length, 0);
+    assert.equal(memory.stateSync.archives.length, 10);
+    assert.equal(await h.api.processSingleAiTurn(19, false, { groupTurns: Array.from({ length: 10 }, (_, i) => ({ idx: i * 2 + 1 })) }), true);
+    assert.equal(requests.length, 1);
+    assert.doesNotMatch(requests[0].messages[0].content, /placeNotes/);
+    assert.equal(memory.archivePool[0].placeNotes, undefined);
+    assert.deepEqual(liveArchive.getArchiveReadView(memory).flatMap(entry => entry.placeNotes || []).map(item => item.evidence), [note.evidence]);
+});
+
+test('private nested allow-listed content is not public evidence and invalid archives are not successful empty checks', async () => {
+    const { h, ctx, memory } = liveModeHarness('main_response', { placeMemory: true, narrativeMemory: true, targetContentTags: 'story' });
+    const place = { name: '北城', kind: 'event', evidence: '北城已封闭。', visibility: 'public' };
+    appendLiveRound(h, ctx, 1, { version: 1, baseRound: 0, changes: { time: '午后' }, archive: { placeNotes: [place], narrativeNotes: [] } },
+        '<private><story>北城已封闭。</story></private>院子里一切如常。');
+    await h.api.enqueueLiveStateUpdates(ctx.chat, 1);
+    assert.equal(memory.stateLedger.time, '午后');
+    assert.equal(memory.stateSync.archives[0].placeNotes, undefined);
+    const progress = h.api.getLedgerFreshness(memory).archiveProgress;
+    assert.match(progress, /地点至 0 轮（第 1 轮校验失败）/);
+    assert.match(progress, /剧情至 1 轮/);
+});
 
 test('independent state updates combine the fifth reply with a five-round L0 into five requests', async t => {
     const { h, ctx, memory } = liveModeHarness('independent');

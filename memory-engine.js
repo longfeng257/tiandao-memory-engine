@@ -1,6 +1,7 @@
 import { normalizeFarHistory, trimFarHistoryFromRound, invalidateFarHistoryRange, mapFarHistoryAfterDeletion, chooseFarHistorySegmentBaseline, buildFarHistoryCommit } from './far-history.js';
 import { buildEvidenceView, containsPublicEvidence } from './evidence-view.js';
 import { buildSourceProvenance } from './source-provenance.js';
+import { buildLiveArchiveSource, normalizeLiveArchiveSource, getArchiveReadView, planArchiveExtraction, checkArchiveFields } from './live-archive.js';
 import { selectLexicalArchiveCandidates } from './archive-retrieval-index.js';
 import { cachedNarrativeGroups, cachedRecallNarrative, cachedBuildPlaceAtlas, cachedBuildRelationshipIndex } from './archive-index-cache.js';
 import { recallPlaces } from './place-memory.js';
@@ -505,7 +506,7 @@ function normalizeLiveStateStorage(value) {
     if (!Number.isInteger(baseEnd) || baseEnd < -1 || !Number.isInteger(baseRound) || baseRound < 0) return null;
     // Legacy keyframes must retain mixed text until their legacy deltas have been replayed.
     const base = { endMessageId: baseEnd, round: baseRound, ledger: normalizeStateLedger(value.base.ledger, { preserveLegacyAppearance: true }), sourceFingerprint: String(value.base.sourceFingerprint || "").slice(0, 500) };
-    const entries = [];
+    const entries = [], archives = [];
     let end = baseEnd, round = baseRound;
     for (const item of Array.isArray(value.entries) ? value.entries : []) {
         if (!isPlainObject(item) || !Number.isInteger(item.endMessageId) || item.endMessageId <= end
@@ -516,10 +517,20 @@ function normalizeLiveStateStorage(value) {
             record.postStateDelta = sanitizeStateDelta(item.postStateDelta);
             if (!record.postStateDelta) break;
         } else break;
+        if (item.archiveSource) {
+            try { archives.push(normalizeLiveArchiveSource(item.archiveSource)); }
+            catch { /* A bad optional archive category must not invalidate the state snapshot. */ }
+        }
         entries.push(record); end = record.endMessageId; round = record.round;
     }
+    for (const item of Array.isArray(value.archives) ? value.archives : []) {
+        try { archives.push(normalizeLiveArchiveSource(item)); }
+        catch { /* Ignore only the invalid optional archive source. */ }
+    }
+    const uniqueArchives = [...new Map(archives.map(source => [JSON.stringify([source.startMessageId, source.endMessageId, source.signature]), source])).values()]
+        .sort((left, right) => left.endMessageId - right.endMessageId || left.startMessageId - right.startMessageId);
     const error = isPlainObject(value.lastError) ? { message: String(value.lastError.message || '').slice(0, 300), at: numOr(value.lastError.at, 0), round: numOr(value.lastError.round, 0) } : null;
-    return { version: 1, base, entries, lastError: error };
+    return { version: 1, base, entries, archives: uniqueArchives, lastError: error };
 }
 
 export function getStateLedgerCursor(memory) {
@@ -535,8 +546,9 @@ export function ensureLiveStateStorage(memory) {
     if (!memory.stateSync) memory.stateSync = {
         version: 1,
         base: { ...getStateLedgerCursor(memory), ledger: deepClone(memory.stateLedger) },
-        entries: [], lastError: null,
+        entries: [], archives: [], lastError: null,
     };
+    if (!Array.isArray(memory.stateSync.archives)) memory.stateSync.archives = [];
     return memory.stateSync;
 }
 
@@ -574,9 +586,20 @@ export function recordStateLedger(memory, turn, ledger) {
     if (turn.endMessageId <= cursor.endMessageId || turn.roundNumber <= cursor.round) return false;
     const next = normalizeStateLedger(ledger);
     const record = { endMessageId: turn.endMessageId, round: turn.roundNumber, sourceFingerprint: String(turn.sourceFingerprint || "").slice(0, 500) };
+    let archiveSource = null;
+    if (turn.archiveSource) {
+        archiveSource = normalizeLiveArchiveSource(turn.archiveSource);
+        if (archiveSource.endMessageId !== turn.endMessageId || archiveSource.startMessageId <= cursor.endMessageId) {
+            throw new Error('逐轮档案来源与状态更新范围不匹配');
+        }
+    }
     if (turn.roundNumber % STATE_KEYFRAME_INTERVAL === 0) record.postStateSnapshot = deepClone(next);
     else record.postStateDelta = buildCurrentStateDelta(memory.stateLedger, next);
     sync.entries.push(record);
+    if (archiveSource && !sync.archives.some(item => item.startMessageId === archiveSource.startMessageId
+        && item.endMessageId === archiveSource.endMessageId && item.signature === archiveSource.signature)) {
+        sync.archives.push(archiveSource);
+    }
     sync.lastError = null;
     memory.stateLedger = next;
     return true;
@@ -585,10 +608,19 @@ export function recordStateLedger(memory, turn, ledger) {
 export function rollbackLiveState(memory, cutoffMessageId) {
     const sync = memory?.stateSync;
     if (!sync) return false;
-    if (getStateLedgerCursor(memory).endMessageId < cutoffMessageId) return false;
+    const rewind = getStateLedgerCursor(memory).endMessageId >= cutoffMessageId;
+    let changed = false;
+    sync.archives = (sync.archives || []).flatMap(source => {
+        if (source.endMessageId >= cutoffMessageId) { changed = true; return []; }
+        if (!source.worldDecisions?.some(item => item.atMessageId >= cutoffMessageId)) return [source];
+        changed = true;
+        return [{ ...source, worldDecisions: source.worldDecisions.filter(item => item.atMessageId < cutoffMessageId) }];
+    });
+    if (!rewind) return changed;
     const retained = getStateLedgerAtMessage(memory, cutoffMessageId - 1);
     if (sync.base.endMessageId >= cutoffMessageId) {
-        memory.stateSync = { version: 1, base: { ...retained, ledger: deepClone(retained.ledger) }, entries: [], lastError: null };
+        memory.stateSync = { version: 1, base: { ...retained, ledger: deepClone(retained.ledger) }, entries: [],
+            archives: sync.archives || [], lastError: null };
     } else {
         sync.entries = sync.entries.filter(item => item.endMessageId < cutoffMessageId);
         sync.lastError = null;
@@ -707,19 +739,22 @@ function promptLedgerField(key, value) {
 
 export async function extractStateChanges(settings, ledger, turn, options = {}) {
     const baseRound = options.baseRound ?? 0;
-    const context = extractionContext(settings, ledger, stripStateUpdateBlocks(turn.dialogueText), turn.userName);
+    const dialogueText = stripStateUpdateBlocks(turn.dialogueText);
+    const context = extractionContext(settings, ledger, dialogueText, turn.userName);
     const attempts = Math.min(5, Math.max(0, numOr(settings.summaryRetryCount, 2))) + 1;
-    let lastError;
+    let lastError, payload, next;
     for (let i = 0; i < attempts; i++) {
         throwIfAborted(options.signal);
         try {
             const output = await callIndependentLLM(settings, [
-                { role: 'system', content: buildStateUpdateInstruction(baseRound) + (settings.scopedLedger ? EXTRACTION_SCOPE_RULE : '') },
-                { role: 'user', content: (turn.hostContext ? `${turn.hostContext}\n（以上设定与世界书仅用于人物身份、人称性别与专有名词消歧；凡与当前【状态快照】或【本次剧情原文】冲突的初始设定，一律以状态快照和剧情原文为准，不得用设定里的初始穿着/物品/关系覆盖当前状态。）\n\n` : '') + '【状态快照】\n' + JSON.stringify(context.ledger, promptLedgerField) + '\n【本次剧情原文】\n' + stripStateUpdateBlocks(turn.dialogueText) },
+                { role: 'system', content: buildStateUpdateInstruction(baseRound, false, settings,
+                    { allowWorldSimulation: options.allowWorldSimulation === true }) + (settings.scopedLedger ? EXTRACTION_SCOPE_RULE : '') },
+                { role: 'user', content: (turn.hostContext ? `${turn.hostContext}\n（以上设定与世界书仅用于人物身份、人称性别与专有名词消歧；凡与当前【状态快照】或【本次剧情原文】冲突的初始设定，一律以状态快照和剧情原文为准，不得用设定里的初始穿着/物品/关系覆盖当前状态。）\n\n` : '') + '【状态快照】\n' + JSON.stringify(context.ledger, promptLedgerField) + '\n【本次剧情原文】\n' + dialogueText },
             ], { signal: options.signal });
-            const payload = parseStateUpdateJson(output);
+            payload = parseStateUpdateJson(output);
             if (payload.baseRound !== baseRound) throw Error('状态基准轮次不匹配');
-            return applyStateChanges(ledger, payload, turn.roundNumber, growthSource(turn));
+            next = applyStateChanges(ledger, payload, turn.roundNumber, growthSource(turn));
+            break;
         } catch (error) {
             if (options.signal?.aborted || error?.name === 'AbortError') throw error;
             lastError = error;
@@ -733,7 +768,20 @@ export async function extractStateChanges(settings, ledger, turn, options = {}) 
             if (i + 1 < attempts) await sleepWithAbort(Math.min(4000, 500 * 2 ** i), options.signal);
         }
     }
-    throw lastError;
+    if (!next) throw lastError;
+    // Local archive validation must not repeat a paid state request.
+    if (!options.includeArchive) return next;
+    const evidence = buildEvidenceView(turn.archiveRounds?.flatMap(row => row.sources) ?? dialogueText, settings);
+    const startRound = turn.startRound ?? turn.roundNumber;
+    const endRound = turn.endRound ?? turn.roundNumber;
+    const archiveSource = buildLiveArchiveSource(payload, settings, {
+        sourceText: evidence.text, publicText: evidence.publicText, characters: next.characters,
+        startMessageId: turn.startMessageId, endMessageId: turn.endMessageId,
+        roundRange: turn.roundRange || (startRound === endRound ? String(endRound) : `${startRound}-${endRound}`),
+        signature: turn.sourceFingerprint, allowWorldSimulation: options.allowWorldSimulation === true,
+        factions: options.factions || [], storyTime: next.time,
+    });
+    return { ledger: next, archiveSource };
 }
 
 function getLatestL0Entry(memoryData) {
@@ -939,6 +987,8 @@ const MEMORY_ENTRY_FIELDS = new Set([
     "text",
     "keywords",
     "placeNotes",
+    "archiveProcessed",
+    "archiveIssues",
     "relationNotes",
     "narrativeNotes",
     "worldNotes",
@@ -1011,6 +1061,14 @@ function sanitizeMemoryEntry(item, expectedLevel = null) {
         const notes = item.level === 0 ? normalizePlaceNotes(item.placeNotes) : [];
         if (notes.length) item.placeNotes = notes;
         else delete item.placeNotes;
+    }
+    for (const key of ['archiveProcessed', 'archiveIssues']) {
+        if (item[key] === undefined) continue;
+        const enabled = new Set(['placeNotes', 'relationNotes', 'narrativeNotes', 'worldNotes']);
+        const processed = Array.isArray(item[key]) && item[key].length <= 4
+            && item[key].every(field => enabled.has(field)) ? [...new Set(item[key])] : [];
+        if (processed.length) item[key] = processed;
+        else delete item[key];
     }
     for (const [field, normalize] of [['narrativeNotes', normalizeNarrativeNotes], ['relationNotes', normalizeRelationNotes], ['worldNotes', normalizeWorldNotes], ['worldDecisions', normalizeWorldDecisions]]) {
         if (item[field] === undefined) continue;
@@ -2007,7 +2065,8 @@ export function rollbackMemoryFromMessageIndex(memoryData, cutoffMessageId, opti
     if (!memoryData || typeof cutoffMessageId !== "number" || cutoffMessageId < 0) return false;
     if (!options.skipNormalize) normalizeMemoryData(memoryData);
 
-    const factsChanged = revokeFactSource(memoryData, source => source.endMessageId >= cutoffMessageId) > 0;
+    const factsChanged = revokeFactSource(memoryData, source => source.endMessageId >= cutoffMessageId,
+        { preserveControls: true }) > 0;
     let liveChanged = rollbackLiveState(memoryData, cutoffMessageId) || factsChanged;
     for (const item of new Set([...(memoryData.archivePool || []), ...(memoryData.levels?.[0] || [])])) {
         if (!item.worldDecisions) continue;
@@ -3543,27 +3602,36 @@ ${dialogueText}
     if (incrementalState) userPrompt += "\n【状态基准】第 " + stateBaseRound + " 轮结束；状态只提取该基准之后的新变化，剧情总结仍覆盖第 " + roundRange + " 轮全部事实。";
     if (settings.scopedLedger && !summaryOnly) systemPrompt += EXTRACTION_SCOPE_RULE;
     if (settings.longTermMemory === true) systemPrompt += '\n' + buildFactExtractionInstruction();
-    if (settings.placeMemory === true) {
+    const archivePlan = planArchiveExtraction(settings, working.stateSync?.archives, startRound, currentRound,
+        turnInfo.archiveRounds, dialogueText);
+    const archiveFields = Object.keys(archivePlan);
+    if (archiveFields.length) systemPrompt += '\n档案同步字段：' + JSON.stringify(Object.fromEntries(archiveFields.map(field => [field, []])))
+        + '。必须在根 JSON 返回每个启用字段；检查后没有变化返回空数组，不要省略字段。';
+    for (const [field, scope] of Object.entries(archivePlan)) {
+        if (scope.partial) systemPrompt += '\n' + field + ' 仅提取第 ' + scope.missing.join('、') + ' 轮的新记录，其他轮已处理，不得重复。';
+    }
+    if (archivePlan.placeNotes) {
         systemPrompt += '\n' + PLACE_EXTRACTION_RULE;
-        userPrompt += placeArchiveHints(turnInfo.placeArchive ?? working.archivePool, dialogueText, startMessageId);
+        userPrompt += placeArchiveHints(turnInfo.placeArchive ?? getArchiveReadView(working, startMessageId - 1), dialogueText, startMessageId);
     }
-    if (settings.relationshipMemory === true) {
+    if (archivePlan.relationNotes) {
         systemPrompt += '\n' + RELATION_EXTRACTION_RULE;
-        userPrompt += relationshipHints(turnInfo.placeArchive ?? working.archivePool, stateInputLedger.characters, dialogueText, startMessageId);
+        userPrompt += relationshipHints(turnInfo.placeArchive ?? getArchiveReadView(working, startMessageId - 1), stateInputLedger.characters, dialogueText, startMessageId);
     }
-    const narrativeArchive = turnInfo.placeArchive ?? working.archivePool;
+    const narrativeArchive = turnInfo.placeArchive ?? getArchiveReadView(working, startMessageId - 1);
     const narrativeMemory = settings.narrativeMemory === true;
-    if (narrativeMemory) {
+    if (archivePlan.narrativeNotes) {
         systemPrompt += '\n' + NARRATIVE_EXTRACTION_RULE;
         userPrompt += narrativeHints(narrativeArchive, stripStateUpdateBlocks(dialogueText), startMessageId, { storyTime: stateInputLedger.time });
     }
     const worldMode = resolveWorldMode(settings);
+    const allowWorldSimulation = turnInfo.allowWorldSimulation === true && archivePlan.worldNotes?.missing.includes(currentRound);
     const registeredFactions = narrativeMemory && worldMode !== 'off'
         ? [...new Set(narrativeGroups(narrativeArchive, startMessageId - 1, stateInputLedger.characters).map(group => group.records.at(-1).note)
             .filter(note => note.kind === 'faction' && note.visibility === 'public').map(note => note.name))] : [];
-    if (worldMode !== 'off') {
+    if (archivePlan.worldNotes) {
         systemPrompt += '\n' + worldExtractionRule(worldMode, { narrativeMemory });
-        if (!turnInfo.allowWorldSimulation) systemPrompt += '\n本次为历史整理，只提取 kind=observed 的正文进展。';
+        if (!allowWorldSimulation) systemPrompt += '\n本次为历史整理，只提取 kind=observed 的正文进展。';
         const worldLedger = timeIntervalState.ledger;
         userPrompt += worldStoryBaseline(worldLedger.characters, registeredFactions, {
             todosAndPromises: worldLedger.todosAndPromises,
@@ -3719,19 +3787,9 @@ ${dialogueText}
     const previousArchived = getLatestL0Entry(working);
     const archiveBase = previousArchived ? resolveStateLedgerAfterEntry(working, previousArchived) : previousStateLedger;
     const stateDelta = isStateKeyframe ? null : buildCurrentStateDelta(archiveBase || previousStateLedger, summaryState);
-    const evidenceView = buildEvidenceView(dialogueText, settings);
-    const placeNotes = settings.placeMemory === true && parsed.placeNotes !== undefined
-        ? normalizePlaceNotes(parsed.placeNotes, { sourceText: evidenceView.publicText }) : [];
-    const relationNotes = settings.relationshipMemory === true && parsed.relationNotes !== undefined
-        ? normalizeRelationNotes(parsed.relationNotes, { sourceText: evidenceView.text, characters: summaryState.characters, fromModel: true }) : [];
-    const narrativeNotes = narrativeMemory && parsed.narrativeNotes !== undefined
-        ? normalizeNarrativeNotes(parsed.narrativeNotes, { sourceText: evidenceView.text, characters: summaryState.characters, fromModel: true }) : [];
-    const factions = narrativeMemory && worldMode !== 'off' && parsed.worldNotes?.length
-        ? [...new Set([...narrativeGroups(narrativeArchive, startMessageId - 1, summaryState.characters).map(group => group.records.at(-1).note), ...narrativeNotes]
-            .filter(note => note.kind === 'faction' && note.visibility === 'public').map(note => note.name))] : [];
-    const worldNotes = worldMode !== 'off' && parsed.worldNotes !== undefined
-        ? normalizeWorldNotes(parsed.worldNotes, { sourceText: evidenceView.publicText, characters: summaryState.characters,
-            factions, storyTime: summaryState.time, mode: worldMode, fromModel: true }).filter(note => note.kind === 'observed' || turnInfo.allowWorldSimulation === true) : [];
+    const { processed, ...archiveNotes } = checkArchiveFields(parsed, settings, archivePlan, {
+        characters: summaryState.characters, storyTime: summaryState.time, allowWorldSimulation, factions: registeredFactions,
+    });
     const l0Entry = {
         id: `L0_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
         level: 0,
@@ -3740,10 +3798,8 @@ ${dialogueText}
         endMessageId: endMessageId,
         text: summaryText,
         keywords: keywords,
-        ...(placeNotes.length ? { placeNotes } : {}),
-        ...(relationNotes.length ? { relationNotes } : {}),
-        ...(narrativeNotes.length ? { narrativeNotes } : {}),
-        ...(worldNotes.length ? { worldNotes } : {}),
+        ...(processed.length ? { archiveProcessed: processed } : {}),
+        ...archiveNotes,
         timestamp: Date.now(),
         ...(splitState ? { stateMessageId: stateCutoff.endMessageId, stateRound: stateCutoff.round } : {}),
         // 每 20 轮保存完整关键帧，其余轮次只保存相对上一轮的状态差异。
@@ -4010,17 +4066,19 @@ export async function retrieveRelevantArchivedMemories(settings, memoryData, que
         graphByEnd.set(record.endMessageId, previous);
     };
     const graphScene = { query: expanded, storyTime: ledger.time };
-    const narrativeHits = cachedRecallNarrative(memoryData.archivePool, { generationEnd, scene: graphScene, characters: ledger.characters, includeSourceNote: true });
-    for (const group of cachedNarrativeGroups(memoryData.archivePool, generationEnd, memoryData.archivePool, ledger.characters)) {
+    const archiveReadView = getArchiveReadView(memoryData, generationEnd);
+    const narrativeHits = cachedRecallNarrative(archiveReadView, { generationEnd, cacheOwner: memoryData.archivePool,
+        scene: graphScene, characters: ledger.characters, includeSourceNote: true });
+    for (const group of cachedNarrativeGroups(archiveReadView, generationEnd, memoryData.archivePool, ledger.characters)) {
         const record = group.records.at(-1), note = record.note;
         if (note.visibility === 'public' && narrativeHits.some(hit => hit.sourceNote === note)) {
             addGraph(record, [note.name, note.topic, ...note.tags]);
         }
     }
-    for (const record of recallPlaces(cachedBuildPlaceAtlas(memoryData.archivePool, generationEnd), expanded)) {
+    for (const record of recallPlaces(cachedBuildPlaceAtlas(archiveReadView, generationEnd, memoryData.archivePool), expanded)) {
         if (!record.note.stateKey || record.isCurrent) addGraph(record, [record.note.name, ...record.note.aliases]);
     }
-    const relationships = cachedBuildRelationshipIndex(memoryData.archivePool, ledger.characters, { generationEnd });
+    const relationships = cachedBuildRelationshipIndex(archiveReadView, ledger.characters, { generationEnd }, memoryData.archivePool);
     for (const edge of relationships.edges.values()) {
         const record = edge.latest;
         if (record.note.visibility === 'public' && (record.sourceVisibility === undefined || record.sourceVisibility === 'public')) {
@@ -4666,12 +4724,19 @@ export async function backfillExistingChatHistory(
             const msgIdx = lastTurn.idx, roundNumber = lastTurn.round;
             const turnSourceSignature = sourceSignature(msgIdx);
             let mergeFailed = false;
-            const batchMsgs = [];
+            const batchMsgs = [], archiveRounds = [];
             for (const turn of group) {
+                const sources = [];
+                archiveRounds.push({ round: turn.round, sources });
+                const read = index => {
+                    const raw = readPromptText(index);
+                    sources.push(raw);
+                    return cleanMessageText(raw, settings.targetContentTags, settings.customStripTags);
+                };
                 const turnWindow = turn.window, turnParts = [];
                 if (turnWindow.openingMessageIndex >= 0) {
                     const openingMsg = chatMessages[turnWindow.openingMessageIndex];
-                    const openingText = cleanMessageText(readPromptText(turnWindow.openingMessageIndex), settings.targetContentTags, settings.customStripTags);
+                    const openingText = read(turnWindow.openingMessageIndex);
                     if (openingText) {
                         const openingName = String(openingMsg.name || safeCharName).slice(0, 200);
                         turnParts.push('【开场白·' + openingName + '】：\n' + openingText);
@@ -4679,13 +4744,13 @@ export async function backfillExistingChatHistory(
                 }
                 for (let index = turnWindow.userMessageIndex; index >= 0 && index < turn.idx; index++) {
                     if (!chatMessages[index]?.is_user) continue;
-                    const text = cleanMessageText(readPromptText(index), settings.targetContentTags, settings.customStripTags);
+                    const text = read(index);
                     if (text) {
                         const msgUserName = String(chatMessages[index].name || safeUserName).slice(0, 200);
                         turnParts.push('【' + msgUserName + '】：\n' + text);
                     }
                 }
-                const aClean = cleanMessageText(readPromptText(turn.idx), settings.targetContentTags, settings.customStripTags);
+                const aClean = read(turn.idx);
                 if (aClean) {
                     const aiName = String(chatMessages[turn.idx].name || safeCharName).slice(0, 200);
                     turnParts.push('【' + aiName + '】：\n' + aClean);
@@ -4701,7 +4766,7 @@ export async function backfillExistingChatHistory(
                 const result = await summarizeSingleTurn(settings, memoryData, {
                     roundNumber, startRound: firstTurn.round, endRound: roundNumber,
                     startMessageId: firstTurn.window.startMessageId, endMessageId: msgIdx,
-                    userName: safeUserName, charName: safeCharName, dialogueText, hostContext,
+                    userName: safeUserName, charName: safeCharName, dialogueText, hostContext, archiveRounds,
                     onRetry: typeof onRetry === "function" ? (attempt, total, error) => onRetry(attempt, total, error, roundNumber) : null,
                     shouldCommit: () => !signal?.aborted && !(typeof shouldAbort === "function" && shouldAbort())
                         && (typeof shouldCommitTurn !== "function" || shouldCommitTurn())

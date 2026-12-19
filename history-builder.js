@@ -10,6 +10,7 @@ import { cleanMessageText } from './host-prompt.js';
 import { publicEvidenceText } from './evidence-view.js';
 import { planMemoryInjections } from './memory-plan.js';
 import { buildSourceProvenance } from './source-provenance.js';
+import { getArchiveReadView } from './live-archive.js';
 import { ledgerItemIdentity, sanitizeSummaryFlourish, buildInjectedMemoryPrompt, buildRoundMessageIndex, computeHiddenMessageCutoff, estimatePromptTokens, numOr, parseRoundRange, getL0CoverageRanges, hasSummaryFacts, isRoundRangeCovered, resolveStateLedgerAfterEntry, getStateLedgerAtMessage, resolveStateUpdateMode } from "./memory-engine.js";
 
 const hasHistoricalFacts = hasSummaryFacts;
@@ -325,8 +326,9 @@ export function buildChatHistoryReplacement(memory, fullChat, coreChat, settings
         || scene.reunions.some(hit => hit.key === key));
     const relationshipQuery = [options.relationshipQuery, sceneQuery].filter(Boolean).join('\n');
     const placeQuery = [options.placeQuery, sceneQuery].filter(Boolean).join('\n');
-    const narrativeHits = settings.narrativeMemory === true ? cachedRecallNarrative(memory.archivePool, {
-        generationEnd: narrativeEnd, primaryName, roleplayNames: options.roleplayNames, characters: ledger?.characters || {}, scene: sceneEnabled
+    const archiveReadView = getArchiveReadView(memory, narrativeEnd);
+    const narrativeHits = settings.narrativeMemory === true ? cachedRecallNarrative(archiveReadView, {
+        generationEnd: narrativeEnd, cacheOwner: memory.archivePool, primaryName, roleplayNames: options.roleplayNames, characters: ledger?.characters || {}, scene: sceneEnabled
             ? { ...scene, storyTime: ledger?.time, loaded: participants, presentPeople: participants,
                 ...sceneInventory(ledger, participants) }
             : { query: query || scene.query, storyTime: ledger?.time },
@@ -341,7 +343,7 @@ export function buildChatHistoryReplacement(memory, fullChat, coreChat, settings
     }
     const relationshipCharacters = options.relationshipLedger?.characters || ledger?.characters || {};
     const relationshipHits = settings.relationshipMemory === true && relationshipQuery.trim()
-        ? recallRelationships(cachedBuildRelationshipIndex(memory.archivePool, relationshipCharacters, { generationEnd: narrativeEnd }), relationshipQuery) : [];
+        ? recallRelationships(cachedBuildRelationshipIndex(archiveReadView, relationshipCharacters, { generationEnd: narrativeEnd }, memory.archivePool), relationshipQuery) : [];
     for (const { note, roundRange, endMessageId } of relationshipHits) {
         const text = '【人物关系 · 第 ' + roundRange + ' 轮】\n' + note.from + ' → ' + note.to + ' · '
             + RELATION_KINDS[note.kind] + ' · ' + note.topic + ' · ' + (note.status === 'ended' ? '已结束' : '当时成立')
@@ -354,7 +356,7 @@ export function buildChatHistoryReplacement(memory, fullChat, coreChat, settings
         events.push({ position: -0.75, sequence: events.length, message: narrator(worldDirectorPrompt(worldMode), 'world_director', null) });
         const roundOfIndex = index => roundIndex.roundByIndex.get(index)
             ?? roundIndex.aiTurns.findLast(turn => turn.idx <= index)?.round ?? 0;
-        const records = cachedWorldStoryRecords(memory.archivePool, narrativeEnd);
+        const records = cachedWorldStoryRecords(archiveReadView, narrativeEnd, memory.archivePool);
         for (const record of worldProgressForPrompt(records, { round: roundOfIndex(narrativeEnd), roundOfIndex,
             scene: sceneEnabled ? { ...scene, present: participants } : undefined, storyTime: ledger?.time, primaryName })) {
             const { note, roundRange } = record;
@@ -370,7 +372,7 @@ export function buildChatHistoryReplacement(memory, fullChat, coreChat, settings
                 sequence: events.length, message: narrator(text, 'world', roundRange) });
         }
     }
-    const placeAtlas = settings.placeMemory === true && placeQuery.trim() ? scene.placeContext?.atlas ?? cachedBuildPlaceAtlas(memory.archivePool, narrativeEnd) : null;
+    const placeAtlas = settings.placeMemory === true && placeQuery.trim() ? scene.placeContext?.atlas ?? cachedBuildPlaceAtlas(archiveReadView, narrativeEnd, memory.archivePool) : null;
     // Prefer the player's actual wording, including aliases, to inferred nearby locations.
     const directPlaces = placeAtlas && options.placeQuery ? recallPlaces(placeAtlas, options.placeQuery, scene.placeContext) : [];
     const placeHits = directPlaces.length || !placeAtlas ? directPlaces : recallPlaces(placeAtlas, placeQuery, scene.placeContext);
@@ -413,7 +415,9 @@ export function buildChatHistoryReplacement(memory, fullChat, coreChat, settings
         events.push({ position, sequence: events.length, message: narrator(text, 'ledger', ledgerRound) });
     }
     if (expectsStateUpdate) {
-        const protocol = narrator(buildStateUpdateInstruction(ledgerRound, true), 'state_protocol', ledgerRound);
+        const protocol = narrator(buildStateUpdateInstruction(ledgerRound, true, settings, {
+            allowWorldSimulation: ['normal', 'continue'].includes(options.generationType),
+        }), 'state_protocol', ledgerRound);
         events.push({ position: generationEnd + (preservesAssistantTail ? -0.1 : 1), sequence: events.length, message: protocol });
     }
     const rawTokensBeforeBudget = estimatePromptTokens(formatHistoryPreview(raw.map(item => item.message)));

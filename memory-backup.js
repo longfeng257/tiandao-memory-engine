@@ -7,6 +7,7 @@ import { validateTodo } from './todo-memory.js';
 import { normalizeNarrativeNotes } from './narrative-memory.js';
 import { normalizeRelationNotes } from './relationship-memory.js';
 import { normalizeWorldNotes, normalizeWorldDecisions } from './world-story.js';
+import { normalizeLiveArchiveSource } from './live-archive.js';
 
 export const MAX_IMPORT_FILE_BYTES = 20 * 1024 * 1024;
 const MAX_MEMORY_ENTRIES = 50_000;
@@ -124,6 +125,10 @@ function validateEntry(entry, level, path) {
     optional(entry, "id", isNonemptyText, path);
     optional(entry, "pinned", isBoolean, path);
     optional(entry, "keywords", isTextList, path);
+    for (const field of ['archiveProcessed', 'archiveIssues']) {
+        optional(entry, field, value => Array.isArray(value) && value.length <= 4
+            && value.every(name => ['placeNotes', 'relationNotes', 'narrativeNotes', 'worldNotes'].includes(name)), path);
+    }
     if (owns(entry, 'placeNotes')) {
         requireValid((level ?? entry.level ?? 0) === 0 && isInt(entry.startMessageId)
             && isInt(entry.endMessageId, entry.startMessageId), path + '.placeNotes 来源');
@@ -231,6 +236,13 @@ function validateMemory(memory) {
     requireValid(isInt(endMessageId, -1) && isInt(round), "stateSync.base 游标");
     optional(sync.base, "sourceFingerprint", isText, "stateSync.base");
     validateLedger(sync.base.ledger, "stateSync.base.ledger");
+    if (owns(sync, 'archives')) {
+        requireValid(Array.isArray(sync.archives), 'stateSync.archives');
+        sync.archives.forEach((archive, index) => {
+            try { normalizeLiveArchiveSource(archive); }
+            catch (error) { throw new Error(`stateSync.archives[${index}] 格式无效：${error.message}`); }
+        });
+    }
     countList(sync.entries, "stateSync.entries");
     sync.entries.forEach((entry, index) => {
         const path = `stateSync.entries[${index}]`;
@@ -239,6 +251,13 @@ function validateMemory(memory) {
         optional(entry, "sourceFingerprint", isText, path);
         requireValid(owns(entry, "postStateSnapshot") || owns(entry, "postStateDelta"), path);
         validateEntryState(entry, path);
+        if (owns(entry, 'archiveSource')) {
+            try {
+                const source = normalizeLiveArchiveSource(entry.archiveSource);
+                requireValid(source.startMessageId > endMessageId && source.endMessageId === entry.endMessageId,
+                    `${path}.archiveSource 消息范围`);
+            } catch (error) { throw new Error(`${path}.archiveSource 格式无效：${error.message}`); }
+        }
         ({ endMessageId, round } = entry);
     });
     if (owns(sync, "lastError")) validateError(sync.lastError, "round", "stateSync.lastError");
