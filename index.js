@@ -46,6 +46,7 @@ import {
     setMemoryEntryPinned,
     getRuntimeDiagnostics,
     sanitizeSummaryFlourish,
+    DEFAULT_SUMMARY_INSTRUCTION,
     resolveStateUpdateMode, getStateLedgerCursor, getStateLedgerAtMessage, ensureLiveStateStorage,
     recordStateLedger, applyStateChanges, extractStateChanges, normalizeCharacterAppearance, formatWearText, formatRemovedItem, formatGrowthTimeline, characterDisplayName, todoViewerId, normalizeTodoList, isTodoActive, isTodoInvolved,
     collectHostBackgroundContext, recordActivatedWorldInfo,
@@ -7187,6 +7188,19 @@ function bindSettingsUI() {
     bindInput("tiandao_summary_retry", "summaryRetryCount", true);
     bindInput("tiandao_summarize_timing", "summarizeTiming");
     bindInput("tiandao_custom_summary_instruction", "customSummaryInstruction");
+    const customSummaryEl = document.getElementById("tiandao_custom_summary_instruction");
+    if (customSummaryEl && !String(settings.customSummaryInstruction || "").trim()) {
+        customSummaryEl.placeholder = DEFAULT_SUMMARY_INSTRUCTION;
+    }
+    document.getElementById("tiandao_reset_summary_instruction_btn")?.addEventListener("click", () => {
+        settings.customSummaryInstruction = "";
+        if (customSummaryEl) {
+            customSummaryEl.value = "";
+            customSummaryEl.placeholder = DEFAULT_SUMMARY_INSTRUCTION;
+        }
+        saveSettings();
+        updateStatusBar("✅ 已恢复默认总结指导");
+    });
     bindInput("tiandao_widget_theme", "widgetTheme", false, () => applyWidgetAppearance());
     document.getElementById("tiandao_theme_gallery")?.addEventListener("click", (event) => {
         const btn = event.target?.closest?.("[data-theme-pick]");

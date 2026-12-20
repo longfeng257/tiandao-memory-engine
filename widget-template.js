@@ -305,9 +305,12 @@ export function buildWidgetMarkup() {
                                     </select>
                                 </div>
                                 <div class="tiandao-input-block tiandao-summary-instruction-block">
-                                    <label class="tiandao-field-label" for="tiandao_custom_summary_instruction">自定义总结指导</label>
+                                    <div style="display:flex; align-items:center; justify-content:space-between; gap:8px; margin-bottom:4px;">
+                                        <label class="tiandao-field-label" for="tiandao_custom_summary_instruction">总结指导（可自定义替换）</label>
+                                        <button type="button" id="tiandao_reset_summary_instruction_btn" class="tiandao-btn tiandao-btn-sm">恢复默认</button>
+                                    </div>
                                     <textarea id="tiandao_custom_summary_instruction" class="tiandao-input tiandao-summary-instruction" maxlength="6000" rows="4" aria-describedby="tiandao_custom_summary_hint" spellcheck="false"></textarea>
-                                    <div id="tiandao_custom_summary_hint" class="tiandao-field-caption">补充 L0 与高层脉络的风格和取舍；内置格式与证据规则仍生效。</div>
+                                    <div id="tiandao_custom_summary_hint" class="tiandao-field-caption">留空即使用内置默认指导，填写后替换；内置格式与证据规则仍生效。</div>
                                 </div>
                             </div>
 

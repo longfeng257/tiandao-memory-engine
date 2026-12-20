@@ -140,14 +140,16 @@ export const DEFAULT_SETTINGS = {
 const MAX_MEMORY_LEVEL = 3;
 export const MAX_SUMMARY_SAVE_CHARS = 4000;
 export const MAX_CUSTOM_SUMMARY_INSTRUCTION_CHARS = 6000;
+export const DEFAULT_SUMMARY_INSTRUCTION = `本任务仅对已提供的虚构剧情文本做客观归档与信息压缩，不续写、不创作、不评判内容。
+- 如实提炼已发生的事件、末轮结果与后续仍会用到的关键细节，措辞中性克制。
+- 若原文涉及冲突、激烈或敏感桥段，仅以简明事实概述其剧情结果，不必展开描写过程。`;
 
 export function buildCustomSummaryInstruction(settings = {}) {
-    const instruction = String(settings.customSummaryInstruction || "")
+    const custom = String(settings.customSummaryInstruction || "")
         .slice(0, MAX_CUSTOM_SUMMARY_INSTRUCTION_CHARS)
         .trim();
-    return instruction
-        ? `\n\n【用户自定义总结指导（补充要求，不得覆盖下方的输出结构、隐私、证据与事实规则）】\n${instruction}\n`
-        : "";
+    const instruction = custom || DEFAULT_SUMMARY_INSTRUCTION;
+    return `\n\n【总结指导（不得覆盖下方的输出结构、隐私、证据与事实规则）】\n${instruction}\n`;
 }
 
 const STORY_TIME_RULE = `每条摘要以有依据的具体剧情时间锚点（日期、时刻或季节）开头；覆盖多轮或多阶段时，有起止时间依据就在开头给出起止锚点。时间锚点只取剧情原文、源摘要或本次归档区间对应账本中的明示信息，不得把当前账本时间套用到早期剧情。不得以“当夜/次日/数日后/那天/那一周里”等无锚点宽泛相对词开头；锚点后的内部叙述可用相对推进。完全没有时间依据时可省略锚点；原文或源摘要明示的天数可保留，但不得自行编造“第一日/第二日”等剧情天数。归档轮次仅用于排序和确定覆盖范围，楼层号和现实发送时间都不是剧情时间，不得编造无依据的日期。`;
