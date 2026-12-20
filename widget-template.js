@@ -304,6 +304,11 @@ export function buildWidgetMarkup() {
                                         <option value="after_reply">AI 回复完成后立即总结</option>
                                     </select>
                                 </div>
+                                <div class="tiandao-input-block tiandao-summary-instruction-block">
+                                    <label class="tiandao-field-label" for="tiandao_custom_summary_instruction">自定义总结指导</label>
+                                    <textarea id="tiandao_custom_summary_instruction" class="tiandao-input tiandao-summary-instruction" maxlength="6000" rows="4" aria-describedby="tiandao_custom_summary_hint" spellcheck="false"></textarea>
+                                    <div id="tiandao_custom_summary_hint" class="tiandao-field-caption">补充 L0 与高层脉络的风格和取舍；内置格式与证据规则仍生效。</div>
+                                </div>
                             </div>
 
                             <div class="tiandao-panel-divider"></div>

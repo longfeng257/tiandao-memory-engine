@@ -1417,6 +1417,18 @@
     margin-bottom: 8px;
 }
 
+.tiandao-summary-instruction-block {
+    margin-top: 8px;
+    margin-bottom: 0;
+}
+
+.tiandao-summary-instruction {
+    width: 100%;
+    min-height: 92px;
+    resize: vertical;
+    line-height: 1.4;
+}
+
 .tiandao-api-profile-row,
 .tiandao-api-profile-save-row {
     display: flex;

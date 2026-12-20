@@ -773,6 +773,7 @@ function getSettings() {
     s.embeddingApiUrl = String(s.embeddingApiUrl || "").slice(0, 2000);
     s.embeddingApiKey = String(s.embeddingApiKey || "").slice(0, 2000);
     s.embeddingModel = String(s.embeddingModel || "").slice(0, 200);
+    s.customSummaryInstruction = String(s.customSummaryInstruction || "").slice(0, 6000).trim();
     s.streamMode = s.streamMode === "stream" ? "stream" : "non_stream";
     s.l0RoundsPerSummary = resolveL0RoundsPerSummary(s);
     s.stateUpdateMode = resolveStateUpdateMode(s);
@@ -7185,6 +7186,7 @@ function bindSettingsUI() {
     });
     bindInput("tiandao_summary_retry", "summaryRetryCount", true);
     bindInput("tiandao_summarize_timing", "summarizeTiming");
+    bindInput("tiandao_custom_summary_instruction", "customSummaryInstruction");
     bindInput("tiandao_widget_theme", "widgetTheme", false, () => applyWidgetAppearance());
     document.getElementById("tiandao_theme_gallery")?.addEventListener("click", (event) => {
         const btn = event.target?.closest?.("[data-theme-pick]");

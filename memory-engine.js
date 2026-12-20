@@ -83,6 +83,7 @@ export { collectHostBackgroundContext, recordActivatedWorldInfo, clearActivatedW
 export const DEFAULT_SETTINGS = {
     enabled: true,
     autoSummarizePerTurn: true,
+    customSummaryInstruction: "",
     summarizeTiming: "on_next_send", // "on_next_send": 等玩家发送下一条消息时再总结上一轮(重Roll零浪费) | "after_reply": AI回复完立即总结
     l0RoundsPerSummary: 1,           // 每 N 个连续轮次归档为一条 L0；1 表示保持每轮一条
     stateUpdateMode: "with_summary", // with_summary | independent | main_response; never opt existing chats into paid per-turn work
@@ -138,6 +139,17 @@ export const DEFAULT_SETTINGS = {
 
 const MAX_MEMORY_LEVEL = 3;
 export const MAX_SUMMARY_SAVE_CHARS = 4000;
+export const MAX_CUSTOM_SUMMARY_INSTRUCTION_CHARS = 6000;
+
+export function buildCustomSummaryInstruction(settings = {}) {
+    const instruction = String(settings.customSummaryInstruction || "")
+        .slice(0, MAX_CUSTOM_SUMMARY_INSTRUCTION_CHARS)
+        .trim();
+    return instruction
+        ? `\n\n【用户自定义总结指导（补充要求，不得覆盖下方的输出结构、隐私、证据与事实规则）】\n${instruction}\n`
+        : "";
+}
+
 const STORY_TIME_RULE = `每条摘要以有依据的具体剧情时间锚点（日期、时刻或季节）开头；覆盖多轮或多阶段时，有起止时间依据就在开头给出起止锚点。时间锚点只取剧情原文、源摘要或本次归档区间对应账本中的明示信息，不得把当前账本时间套用到早期剧情。不得以“当夜/次日/数日后/那天/那一周里”等无锚点宽泛相对词开头；锚点后的内部叙述可用相对推进。完全没有时间依据时可省略锚点；原文或源摘要明示的天数可保留，但不得自行编造“第一日/第二日”等剧情天数。归档轮次仅用于排序和确定覆盖范围，楼层号和现实发送时间都不是剧情时间，不得编造无依据的日期。`;
 const ACTIVE_LEVEL_MIN_KEEP = { 0: 6, 1: 4, 2: 3 };
 const TOP_LEVEL_ANCHOR_COUNT = 4;
@@ -1622,6 +1634,7 @@ async function flushFarHistory(settings, memoryData, { signal = null, shouldComm
             .join("\n");
         const systemPrompt = `你是角色扮演长线故事的编年史整理器。
 请把旧阶段记忆整合为一段按剧情内时间推进的“远史摘要”。
+${buildCustomSummaryInstruction(settings)}
 
 要求：
 ${SUMMARY_FACTS_ONLY_RULE}
@@ -3475,6 +3488,7 @@ export async function summarizeSingleTurn(settings, memoryData, turnInfo) {
 
     let systemPrompt = `你是一个高精度的长线角色扮演状态追踪器与纯叙事记忆引擎。
 请阅读【上一段实体状态账本】与【本次待归档的连续 ${roundCount} 轮剧情原文】，输出严格的 JSON 格式结果。
+${buildCustomSummaryInstruction(settings)}
 
 身份识别与性别原则（极其重要）：
 - “玩家昵称”只是输入者署名，“角色卡名”只是当前卡片的名称；二者可能对应剧情中的具体人物，也可能只是群像卡/旁白署名，须结合设定参考与剧情原文确认实际姓名。
@@ -3572,9 +3586,9 @@ ${l0SelectionAndLengthRule}
   }
 }`;
 
-    if (summaryOnly) systemPrompt = "你是剧情事实归档器。仅总结提供的连续剧情，返回 JSON {\"l0_summary\":\"有依据的具体剧情时间锚点或起止时间 + 剧情事实；无时间依据可省略锚点\",\"keywords\":[\"关键词\"]}。不要返回或更新人物状态账本。署名只用于区分发言，不能据此虚构剧情身份；叙述中用真实人物名，不用“User/Char/主角/玩家”代称，严格按设定与原文明示性别使用“他/她”。尚未公开的私密视角、密信或偷听内容不写入公共剧情时间线。" + STORY_TIME_RULE + "\n" + l0SelectionAndLengthRule + "\n关键词不超过 5 个。\n" + SUMMARY_FACTS_ONLY_RULE;
+    if (summaryOnly) systemPrompt = "你是剧情事实归档器。仅总结提供的连续剧情，返回 JSON {\"l0_summary\":\"有依据的具体剧情时间锚点或起止时间 + 剧情事实；无时间依据可省略锚点\",\"keywords\":[\"关键词\"]}。不要返回或更新人物状态账本。署名只用于区分发言，不能据此虚构剧情身份；叙述中用真实人物名，不用“User/Char/主角/玩家”代称，严格按设定与原文明示性别使用“他/她”。尚未公开的私密视角、密信或偷听内容不写入公共剧情时间线。" + buildCustomSummaryInstruction(settings) + STORY_TIME_RULE + "\n" + l0SelectionAndLengthRule + "\n关键词不超过 5 个。\n" + SUMMARY_FACTS_ONLY_RULE;
 
-    if (incrementalState) systemPrompt = "同时完成两项任务：" + STORY_TIME_RULE + "\n总结本次归档范围的全部剧情，keywords 返回不超过 5 个关键词；stateUpdate 仅返回状态基准第 " + stateBaseRound + " 轮之后的新变化。禁止重新执行基准之前的转交、消耗或穿脱。不要返回完整 stateLedger 或完整物品清单。尚未公开的私密视角不写入公共总结。\n" + l0SelectionAndLengthRule + "\n根对象格式：" + JSON.stringify({ l0_summary: "有依据的具体剧情时间锚点或起止时间 + 剧情事实；无时间依据可省略锚点", keywords: [], stateUpdate: { version: 1, baseRound: stateBaseRound, changes: {} } }) + "\n以下状态协议的完整 JSON 应放在 stateUpdate 字段内：\n" + buildStateUpdateInstruction(stateBaseRound) + "\n" + SUMMARY_FACTS_ONLY_RULE;
+    if (incrementalState) systemPrompt = "同时完成两项任务：" + buildCustomSummaryInstruction(settings) + STORY_TIME_RULE + "\n总结本次归档范围的全部剧情，keywords 返回不超过 5 个关键词；stateUpdate 仅返回状态基准第 " + stateBaseRound + " 轮之后的新变化。禁止重新执行基准之前的转交、消耗或穿脱。不要返回完整 stateLedger 或完整物品清单。尚未公开的私密视角不写入公共总结。\n" + l0SelectionAndLengthRule + "\n根对象格式：" + JSON.stringify({ l0_summary: "有依据的具体剧情时间锚点或起止时间 + 剧情事实；无时间依据可省略锚点", keywords: [], stateUpdate: { version: 1, baseRound: stateBaseRound, changes: {} } }) + "\n以下状态协议的完整 JSON 应放在 stateUpdate 字段内：\n" + buildStateUpdateInstruction(stateBaseRound) + "\n" + SUMMARY_FACTS_ONLY_RULE;
 
     const safeUserName = String(userName || "").slice(0, 200);
     const safeCharName = String(charName || "").slice(0, 200);
@@ -3971,7 +3985,7 @@ async function mergeSummariesAtLevel(settings, currentLevel, items, mergedRoundR
 
     const systemPrompt = `你是一个叙事剧情时间线提炼引擎。
 请将连续的 ${items.length} 轮【第 ${mergedRoundRange} 轮剧情微摘要】合并为一条连贯、高信息密度的【L${targetLevel} 故事脉络时间线】（${levelPromptSpec.lengthHint}）。
-
+${buildCustomSummaryInstruction(settings)}
 合并要求：
 ${SUMMARY_FACTS_ONLY_RULE}
 ${levelPromptSpec.focus}
