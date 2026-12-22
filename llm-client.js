@@ -26,10 +26,17 @@ export function getRuntimeDiagnostics() {
     return { ...diagnostics, lastEmbeddingFailure: diagnostics.lastEmbeddingFailure ? { ...diagnostics.lastEmbeddingFailure } : null };
 }
 
-function numOr(value, fallback) {
+export function normalizeTemperature(value) {
+    if (value === '' || value === null || value === undefined) return 0.2;
+    const numeric = Number(value);
+    if (!Number.isFinite(numeric)) return 0.2;
+    return Math.min(1.5, Math.max(0, numeric));
+}
+
+const numOr = (value, fallback) => {
     const num = Number(value);
     return Number.isFinite(num) ? num : fallback;
-}
+};
 
 export function createAbortError() {
     const error = new Error("总结已停止");
@@ -815,7 +822,7 @@ async function performIndependentLLM(settings, messages, options = {}) {
     const body = {
         model: modelName,
         messages: messages,
-        temperature: numOr(settings.temperature, 0.2),
+        temperature: normalizeTemperature(settings.temperature),
     };
     const capabilityKey = `${endpoint}|${modelName}`;
     const jsonModeRequested = options.jsonMode === undefined

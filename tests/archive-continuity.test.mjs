@@ -9,6 +9,7 @@ import {
 } from "../memory-engine.js";
 import { buildChatHistoryReplacement } from "../history-builder.js";
 import { normalizeFarHistory } from "../far-history.js";
+import { buildSourceProvenance } from "../source-provenance.js";
 
 const settings = { ...DEFAULT_SETTINGS, apiUrl: "https://example.invalid/v1", apiKey: "test", model: "mock", mergeChunkSize: 2 };
 function fixture(count = 10) {
@@ -156,6 +157,52 @@ test("standalone append-only backfill rejects a middle gap before any request", 
     await assert.rejects(backfillExistingChatHistory(settings, memory, chat, "旅人", "守卫"), { code: "MEMORY_HISTORY_GAP" });
     assert.equal(prompts.length, 0);
     assert.equal(JSON.stringify(memory), before);
+});
+
+test("deletion verifies signed sources before remapping and re-signs surviving L1, pending and far segments", () => {
+    const { memory, chat } = fixture(6);
+    const provenance = range => buildSourceProvenance(memory.archivePool, range);
+    const phase = { id: "phase-signed", level: 1, roundRange: "3-4", text: "阶段事实",
+        ...provenance("3-4") };
+    const pending = { level: 3, roundRange: "3-4", text: "待归档事实", ...provenance("3-4") };
+    const farSegment = { earliestRound: 3, latestRound: 4, text: "远史事实", ...provenance("3-4") };
+    memory.levels[1] = [phase];
+    memory.pendingFarHistory = [pending];
+    memory.farHistory = normalizeFarHistory({ segments: [farSegment], updatedAt: 8 });
+    const previous = buildChatMessageFingerprint(chat);
+    chat.splice(2, 2); // Delete round 2; rounds 3-4 shift to rounds 2-3.
+
+    reconcileMemoryAfterMessageDeletion(memory, chat, previous);
+
+    assert.equal(phase.roundRange, "2-3");
+    assert.deepEqual({ sourceIds: phase.sourceIds, sourceSignature: phase.sourceSignature },
+        buildSourceProvenance(memory.archivePool, "2-3"));
+    const remappedPending = memory.pendingFarHistory[0];
+    assert.equal(remappedPending.roundRange, "2-3");
+    assert.deepEqual({ sourceIds: remappedPending.sourceIds, sourceSignature: remappedPending.sourceSignature },
+        buildSourceProvenance(memory.archivePool, "2-3"));
+    assert.equal(memory.farHistory.segments[0].earliestRound, 2);
+    assert.equal(memory.farHistory.segments[0].latestRound, 3);
+    assert.deepEqual({ sourceIds: memory.farHistory.segments[0].sourceIds,
+        sourceSignature: memory.farHistory.segments[0].sourceSignature }, buildSourceProvenance(memory.archivePool, "2-3"));
+    assert.match(buildChatHistoryReplacement(memory, chat, chat, { ...settings, keepRecentRoundsCount: 0 }).text,
+        /远史事实/);
+});
+
+test("deletion rejects stale signed derived sources instead of re-certifying them", () => {
+    const { memory, chat } = fixture(6);
+    const stale = { level: 1, roundRange: "3-4", text: "过期阶段事实",
+        ...buildSourceProvenance(memory.archivePool, "3-4") };
+    stale.sourceSignature = "l0-v1:0000000000000000";
+    memory.levels[1] = [stale];
+    const previous = buildChatMessageFingerprint(chat);
+    chat.splice(2, 2);
+
+    reconcileMemoryAfterMessageDeletion(memory, chat, previous);
+
+    assert.equal(memory.levels[1].length, 0);
+    assert.equal(stale.roundRange, "3-4");
+    assert.equal(stale.sourceSignature, "l0-v1:0000000000000000");
 });
 
 test("deletion invalidates derived spans when an earlier L0 source was already missing", () => {

@@ -31,6 +31,7 @@ export function buildWidgetMarkup() {
             <div id="tiandao_status_bar" class="tiandao-status-bar" style="display:none;">
                 <i class="fa-solid fa-circle-dot" style="font-size:0.75em; opacity:0.8;" aria-hidden="true"></i> <span class="tiandao-status-text">当前状态：就绪</span>
             </div>
+            <button type="button" id="tiandao_settings_retry_save" class="tiandao-btn tiandao-btn-sm tiandao-btn-danger" style="display:none;">重试保存设置</button>
 
             <div id="tiandao_summary_progress" class="tiandao-summary-progress" style="display:none;" role="status" aria-live="polite">
                 <div class="tiandao-summary-progress-head">
@@ -49,6 +50,7 @@ export function buildWidgetMarkup() {
                     <div id="tiandao_summary_progress_bar" class="tiandao-summary-progress-bar"></div>
                 </div>
             </div>
+            <div id="tiandao_summary_queue" class="tiandao-summary-progress-detail" style="display:none;" role="status" aria-live="polite"></div>
 
             <div id="tiandao_pending_save_panel" class="tiandao-story-error-box" style="display:none;" role="status" aria-live="polite">
                 <span id="tiandao_pending_save_message" class="tiandao-story-error-text"></span>
@@ -354,10 +356,10 @@ export function buildWidgetMarkup() {
                                     <option value="main_response">主模型随正文返回状态</option>
                                 </select>
                             </div>
-                            <div id="tiandao_state_update_hint" class="tiandao-field-caption">正文模式不额外调用 API；漏写状态不会自动补跑。</div>
+                            <div id="tiandao_state_update_hint" class="tiandao-field-caption">正在计算状态与 L0 的 API 频率…</div>
                             <details class="tiandao-inline-help">
                                 <summary>状态更新说明</summary>
-                                <p>独立模式每轮调用总结 API；正文模式由主模型随回复返回，不增加请求，状态区块发送时剔除。漏写只提示，不自动补跑；切换只作用于后续回复，不会重跑历史。</p>
+                                <p>频率提示按当前 L0 自动/手动方式、每条 L0 轮数及状态模式计算。独立模式每轮调用总结 API；与同轮到期的自动 L0 合并复用一次请求。正文模式由主模型随回复返回，不增加请求；状态区块发送时剔除，漏写只提示，不自动补跑，重新读取正文状态也不调用 API。切换只作用于后续回复，不会重跑历史。</p>
                             </details>
                             <div class="tiandao-form-row">
                                 <label class="tiandao-field-label" for="tiandao_l0_chunk">每几轮合成一条 L0</label>
@@ -370,7 +372,7 @@ export function buildWidgetMarkup() {
                                 <label class="tiandao-field-label" for="tiandao_merge_chunk">L1+ 向上合并步长</label>
                                 <input id="tiandao_merge_chunk" type="number" class="tiandao-input tiandao-input-sm" min="2" max="15" placeholder="5" />
                             </div>
-                            <div class="tiandao-field-caption">按轮次由远及近注入，再衔接近期原文；不按 Token 预算裁剪。</div>
+                                <div class="tiandao-field-caption">步长 N 表示每批合并条数；L0 保留最近 5 条，默认满 10 条时首次生成 L1。</div>
                         </div>
 
                         <div class="tiandao-card-panel" id="tiandao_history_retrieval_panel">

@@ -328,21 +328,22 @@ function hintThread(current, latest) {
     return entry;
 }
 
-// A jump only changes what the same L0 request reviews. It never advances the
-// ledger clock, delivers messages, adopts proposals or manufactures new records.
-function hasTimeJump(dialogue, storyTime) {
+// World hints review long jumps; short-lived bodily reactions also need an overnight boundary.
+export function hasTimeJump(dialogue, storyTime, { includeNextDay = false } = {}) {
     if (typeof dialogue !== 'string' || !dialogue.trim()) return false;
     const baseline = parseStoryTime(storyTime);
     const prose = dialogue.normalize('NFKC').replace(/<(private|think|thinking|reasoning)\b[^>]*>[\s\S]*?(?:<\/\1\s*>|$)|“[^”]*”|「[^」]*」|"[^"\n]*"/gi, '');
     for (const part of prose.split(/[。！？!?\n:，,；;]+/u)) {
         const line = part.trim().replace(/^(?:转眼间?|一晃|不知不觉|时间|时光|又|已是|到了|来到|如今|现在是|已|剧情时间)\s*/u, '');
-        const elapsed = line.match(/^(过去了?|过了|经过了?)?\s*([0-9]{1,7}|[一二三四五六七八九十百千万两半数几多]+)\s*(天|日|周|星期|个月|月|年)(之后|以后|后|过去了?|已过)?/u);
-        if (elapsed && (elapsed[1] || elapsed[4]) && !/^(?:再|将|计划|打算|准备|预计|或许|可能|才能|就会)/u.test(line.slice(elapsed[0].length))
-            && (!['天', '日'].includes(elapsed[3]) || !/^(?:0*[012]|一|二|两|半)$/u.test(elapsed[2]))) return true;
+        if (includeNextDay && /^(?:次日|翌日|翌晨|隔天|隔日|一夜过后|第二天|第二日)(?!再|才|将|要|会|计划|打算|准备|见|去复查)/u.test(line)) return true;
+        const elapsed = line.match(/^(跳过(?:了)?|快进(?:到|了)?|略过|过去了?|过了|经过了?)?\s*([0-9]{1,7}|[一二三四五六七八九十百千万两半数几多]+)\s*(天|日|周|星期|个月|月|年)(之后|以后|后|过去了?|已过)?/u);
+        const tooShort = includeNextDay ? /^(?:0+|半)$/u : /^(?:0*[012]|一|二|两|半)$/u;
+        if (elapsed && (elapsed[1] || elapsed[4]) && !/^(?:再|将|计划|打算|准备|预计|或许|可能|才能|就会|会|是否|吗|能否|怎样|如何)/u.test(line.slice(elapsed[0].length))
+            && (!['天', '日'].includes(elapsed[3]) || !tooShort.test(elapsed[2]))) return true;
         if (!baseline) continue;
         const anchor = line.match(/^(?:第\s*[0-9一二三四五六七八九十两]+\s*[天日]|\d{4}年\d{1,2}月\d{1,2}日|\d{4}[-/]\d{1,2}[-/]\d{1,2})(?!\d|前|后|再|将|计划|之前|之后)/u);
         const now = parseStoryTime(anchor?.[0]);
-        if (now?.calendar === baseline.calendar && now.day - baseline.day >= 3) return true;
+        if (now?.calendar === baseline.calendar && now.day - baseline.day >= (includeNextDay ? 1 : 3)) return true;
     }
     return false;
 }

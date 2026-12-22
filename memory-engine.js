@@ -1,4 +1,5 @@
 import { normalizeFarHistory, trimFarHistoryFromRound, invalidateFarHistoryRange, mapFarHistoryAfterDeletion, chooseFarHistorySegmentBaseline, buildFarHistoryCommit } from './far-history.js';
+import { parseStoryTime } from './story-clock.js';
 import { buildEvidenceView, containsPublicEvidence } from './evidence-view.js';
 import { buildSourceProvenance } from './source-provenance.js';
 import { buildLiveArchiveSource, normalizeLiveArchiveSource, getArchiveReadView, planArchiveExtraction, checkArchiveFields } from './live-archive.js';
@@ -12,7 +13,7 @@ import { cleanMessageText, createPromptTextReader, isStoryMessage } from "./host
 import { NARRATIVE_EXTRACTION_RULE, narrativeHints, normalizeNarrativeNotes, narrativeGroups } from './narrative-memory.js';
 import { PLACE_EXTRACTION_RULE, normalizePlaceNotes, placeArchiveHints } from './place-memory.js';
 import { RELATION_EXTRACTION_RULE, normalizeRelationNotes, relationshipHints } from './relationship-memory.js';
-import { resolveWorldMode, worldExtractionRule, normalizeWorldNotes, normalizeWorldDecisions, worldStoryHints, worldStoryBaseline, worldStoryRecords } from './world-story.js';
+import { resolveWorldMode, worldExtractionRule, normalizeWorldNotes, normalizeWorldDecisions, worldStoryHints, worldStoryBaseline, worldStoryRecords, hasTimeJump } from './world-story.js';
 export { cleanMessageText } from "./host-prompt.js";
 import { buildStateUpdateInstruction, parseStateUpdateJson, stripStateUpdateBlocks, CURRENT_CHARACTER_STATE_RULES, TODO_RULES, GROWTH_TRANSITION_RULE } from "./state-protocol.js";
 import { safeParseJSON, SUMMARY_FACTS_ONLY_RULE, sanitizeSummaryFlourish } from "./summary-sanitizer.js";
@@ -29,10 +30,12 @@ import {
     readResponseText,
     maskSensitiveText,
     callIndependentLLM,
+    normalizeTemperature,
 } from "./llm-client.js";
 export {
     getRuntimeDiagnostics,
     resolveLlmRequestTimeoutMs,
+    normalizeTemperature,
     fetchWithTimeout,
     readResponseText,
     maskSensitiveText,
@@ -115,7 +118,7 @@ export const DEFAULT_SETTINGS = {
     widgetFontFamily: "inherit", // inherit=跟随酒馆 | sans=现代无衬线 | serif=书卷宋体
 
     // 递归合并树参数（留空时按内置默认值处理）
-    mergeChunkSize: "", // 留空默认每满 5 轮向上合并为 1 条
+    mergeChunkSize: "", // 留空默认每合并 5 条，并保留最近 5 条 L0
 
     // 向量与关键词混合检索设置 (召回陈年小事)
     enableRetrieval: true,
@@ -153,7 +156,7 @@ export function buildCustomSummaryInstruction(settings = {}) {
 }
 
 const STORY_TIME_RULE = `每条摘要以有依据的具体剧情时间锚点（日期、时刻或季节）开头；覆盖多轮或多阶段时，有起止时间依据就在开头给出起止锚点。时间锚点只取剧情原文、源摘要或本次归档区间对应账本中的明示信息，不得把当前账本时间套用到早期剧情。不得以“当夜/次日/数日后/那天/那一周里”等无锚点宽泛相对词开头；锚点后的内部叙述可用相对推进。完全没有时间依据时可省略锚点；原文或源摘要明示的天数可保留，但不得自行编造“第一日/第二日”等剧情天数。归档轮次仅用于排序和确定覆盖范围，楼层号和现实发送时间都不是剧情时间，不得编造无依据的日期。`;
-const ACTIVE_LEVEL_MIN_KEEP = { 0: 6, 1: 4, 2: 3 };
+const ACTIVE_LEVEL_MIN_KEEP = { 0: 5, 1: 4, 2: 3 };
 const TOP_LEVEL_ANCHOR_COUNT = 4;
 const TOP_LEVEL_RECENT_COUNT = 12;
 const TOP_LEVEL_ACTIVE_CAP = TOP_LEVEL_ANCHOR_COUNT + TOP_LEVEL_RECENT_COUNT;
@@ -670,7 +673,12 @@ export function applyStateChanges(previous, payload, roundNumber = 0, sourceText
     for (const [name, change] of Object.entries(patch.characters || {})) {
         if (!isSafeObjectKey(name) || !name.trim() || !isPlainObject(change)
             || Object.keys(change).some(key => ![...scalars, ...itemFields, 'aliases', 'importance', 'importanceReason', 'named', 'growth', 'growthRemove'].includes(key))) throw Error('人物变更字段无效');
-        const key = findCharacterKey(knownChars, name, change) || name;
+        const identity = resolveCharacterIdentity(knownChars, name, change);
+        if (identity.status === 'ambiguous') {
+            if (itemFields.some(field => change[field] !== undefined)) throw Error('人物身份存在歧义，无法安全应用物品变更');
+            continue;
+        }
+        const key = identity.key || name;
         const old = knownChars[key] || {};
         const incoming = { present: old.present !== false, ...normalizeCharacterMemory(change, { strict: true }) };
         if (change.growthRemove !== undefined) incoming.growthRemove = normalizeGrowthRemovals(change.growthRemove, { strict: true });
@@ -685,7 +693,7 @@ export function applyStateChanges(previous, payload, roundNumber = 0, sourceText
         const inventoryAdds = list(change.inventoryAdd, 'inventoryAdd');
         const placedAdds = list(change.placedItemsAdd, 'placedItemsAdd');
         const placedRemoveTargets = list(change.placedItemsRemove, 'placedItemsRemove');
-        const operations = { added: new Set(), removed: new Set() };
+        const operations = itemOperations.get(key) || { added: new Set(), removed: new Set() };
         for (const item of [...inventoryAdds, ...placedAdds]) operations.added.add(ledgerItemIdentity(item));
         for (const item of [...removeTargets, ...placedRemoveTargets]) operations.removed.add(ledgerItemIdentity(item));
         itemOperations.set(key, operations);
@@ -740,8 +748,9 @@ export function applyStateChanges(previous, payload, roundNumber = 0, sourceText
     }
     const todos = applyTodoChanges(resolveTodoPeople(previous.todosAndPromises, identityChars),
         { ...patch, todosAdd: resolveTodoPeople(patch.todosAdd, identityChars) }, roundNumber);
-    return normalizeStateLedger({ ...previous, ...(patch.time !== undefined ? { time: patch.time } : {}),
+    const ledger = normalizeStateLedger({ ...previous, ...(patch.time !== undefined ? { time: patch.time } : {}),
         characters: chars, todosAndPromises: todos });
+    return reviewBodyChanges(previous, ledger, patch.characters, sourceText);
 }
 
 // 成长历史只用于账本回看，独立提取和合并归档都只发送当前项。
@@ -2168,7 +2177,7 @@ export function rollbackMemoryFromMessageIndex(memoryData, cutoffMessageId, opti
     return true;
 }
 
-function remapRangeFromSurvivingL0(item, oldL0, oldRanges, verifiedSet, roundMap) {
+function remapRangeFromSurvivingL0(item, oldL0, oldRanges, verifiedSet, roundMap, provenanceValidated = true, archive = null) {
     const range = parseRoundRange(item?.roundRange);
     const covered = oldL0.filter(entry => {
         const entryRange = oldRanges.get(entry) || parseRoundRange(entry.roundRange);
@@ -2179,7 +2188,7 @@ function remapRangeFromSurvivingL0(item, oldL0, oldRanges, verifiedSet, roundMap
         return { roundRange: `${source.start}-${source.end}` };
     }));
     if (!sourceRange || sourceRange.start !== range.start || sourceRange.end !== range.end
-        || covered.some(entry => !verifiedSet.has(entry))) return false;
+        || covered.some(entry => !verifiedSet.has(entry)) || !provenanceValidated) return false;
     const mapped = covered.map(entry => {
         const source = oldRanges.get(entry);
         const end = roundMap.get(entry);
@@ -2190,6 +2199,11 @@ function remapRangeFromSurvivingL0(item, oldL0, oldRanges, verifiedSet, roundMap
     item.roundRange = mappedRange.start === mappedRange.end
         ? String(mappedRange.start)
         : `${mappedRange.start}-${mappedRange.end}`;
+    if (item.sourceSignature) {
+        const provenance = buildSourceProvenance(archive, item.roundRange);
+        if (!provenance) return false;
+        Object.assign(item, provenance);
+    }
     return true;
 }
 
@@ -2220,7 +2234,19 @@ export function reconcileMemoryAfterMessageDeletion(
 
     const cursorBeforeMessageId = memoryData.lastProcessedMessageId;
     const cursorBeforeRound = memoryData.lastProcessedRound;
+    const pendingProvenanceBeforeNormalize = !options.skipNormalize && Array.isArray(memoryData.pendingFarHistory)
+        ? memoryData.pendingFarHistory.map(item => ({ ...item })) : [];
     if (!options.skipNormalize) normalizeMemoryData(memoryData);
+    if (pendingProvenanceBeforeNormalize.length && Array.isArray(memoryData.pendingFarHistory)) {
+        for (let index = 0; index < Math.min(pendingProvenanceBeforeNormalize.length, memoryData.pendingFarHistory.length); index++) {
+            const original = pendingProvenanceBeforeNormalize[index], normalized = memoryData.pendingFarHistory[index];
+            if (original?.roundRange === normalized?.roundRange && original?.text === normalized?.text
+                && (original.sourceIds !== undefined || original.sourceSignature !== undefined)) {
+                normalized.sourceIds = original.sourceIds;
+                normalized.sourceSignature = original.sourceSignature;
+            }
+        }
+    }
     const safeStateBeforeDeletion = getStateLedgerAtMessage(memoryData, cutoff - 1);
     const liveChanged = rollbackLiveState(memoryData, cutoff);
     const factsChanged = reconcileFactSourcesAfterDeletion(memoryData, cutoff, removedCount, currentChat, previous, current,
@@ -2233,6 +2259,36 @@ export function reconcileMemoryAfterMessageDeletion(
             - numOr(b.endMessageId, parseRoundRange(b.roundRange).end)
         );
     const oldRanges = new Map(oldL0.map(item => [item, parseRoundRange(item.roundRange)]));
+    // Authenticate every signed derived record against the untouched L0 archive before any
+    // deletion remaps message IDs, ranges, or source text. Legacy unsigned records stay compatible.
+    const provenanceValid = new WeakMap();
+    const provenanceValidityBySignature = new Map();
+    const signedItems = [
+        ...Object.values(memoryData.levels || {}).flatMap(list => Array.isArray(list) ? list : []),
+        ...(Array.isArray(memoryData.pendingFarHistory) ? memoryData.pendingFarHistory : []),
+        ...(Array.isArray(memoryData.farHistory?.segments) ? memoryData.farHistory.segments : []),
+    ];
+    if (memoryData.farHistory && !Array.isArray(memoryData.farHistory.segments)
+        && (memoryData.farHistory.sourceIds !== undefined || memoryData.farHistory.sourceSignature !== undefined)) {
+        signedItems.push(memoryData.farHistory);
+    }
+    for (const item of signedItems) {
+        const hasProvenance = item?.sourceIds !== undefined || item?.sourceSignature !== undefined;
+        if (!hasProvenance) continue;
+        const expected = buildSourceProvenance(memoryData.archivePool, item.roundRange
+            ?? `${item.earliestRound}-${item.latestRound}`);
+        const valid = expected && Array.isArray(item.sourceIds)
+            && JSON.stringify(item.sourceIds) === JSON.stringify(expected.sourceIds)
+            && item.sourceSignature === expected.sourceSignature;
+        provenanceValid.set(item, Boolean(valid));
+        if (typeof item.sourceSignature === "string") provenanceValidityBySignature.set(item.sourceSignature,
+            Boolean(valid) && (provenanceValidityBySignature.get(item.sourceSignature) ?? true));
+    }
+    const isProvenanceValid = item => {
+        if (provenanceValid.has(item)) return provenanceValid.get(item);
+        if (item?.sourceIds === undefined && item?.sourceSignature === undefined) return true;
+        return provenanceValidityBySignature.get(item?.sourceSignature) === true;
+    };
     const oldGrowthStorage = new Map(oldL0.map(item => [
         item,
         deepClone(item.postStateSnapshot || item.postStateDelta),
@@ -2375,7 +2431,8 @@ export function reconcileMemoryAfterMessageDeletion(
         const kept = [];
         for (const item of list) {
             const before = String(item?.roundRange || "");
-            if (remapRangeFromSurvivingL0(item, oldL0, oldRanges, verifiedSet, roundMap)) {
+            if (remapRangeFromSurvivingL0(item, oldL0, oldRanges, verifiedSet, roundMap,
+                isProvenanceValid(item), memoryData.archivePool)) {
                 if (String(item.roundRange || "") !== before) changed = true;
                 kept.push(item);
             } else {
@@ -2391,7 +2448,8 @@ export function reconcileMemoryAfterMessageDeletion(
     const keptPending = [];
     for (const item of pending) {
         const before = String(item?.roundRange || "");
-        if (remapRangeFromSurvivingL0(item, oldL0, oldRanges, verifiedSet, roundMap)) {
+        if (remapRangeFromSurvivingL0(item, oldL0, oldRanges, verifiedSet, roundMap,
+            isProvenanceValid(item), memoryData.archivePool)) {
             if (String(item.roundRange || "") !== before) changed = true;
             keptPending.push(item);
         } else {
@@ -2402,10 +2460,16 @@ export function reconcileMemoryAfterMessageDeletion(
 
     const removedL0 = oldL0.filter(item => !retainedSet.has(item));
     if (removedL0.length) rebaseArchivedTodos(oldL0, retainedSet, mapSourceRound);
-    const remappedFarHistory = mapFarHistoryAfterDeletion(memoryData.farHistory, range => {
+    const remappedFarHistory = mapFarHistoryAfterDeletion(memoryData.farHistory, (range, segment) => {
         const remapped = { roundRange: `${range.start}-${range.end}` };
-        if (!remapRangeFromSurvivingL0(remapped, oldL0, oldRanges, verifiedSet, roundMap)) return null;
-        return parseRoundRange(remapped.roundRange);
+        if (segment?.sourceIds !== undefined || segment?.sourceSignature !== undefined) {
+            remapped.sourceIds = segment.sourceIds;
+            remapped.sourceSignature = segment.sourceSignature;
+        }
+        if (!remapRangeFromSurvivingL0(remapped, oldL0, oldRanges, verifiedSet, roundMap,
+            isProvenanceValid(segment), memoryData.archivePool)) return null;
+        return { ...parseRoundRange(remapped.roundRange),
+            ...(remapped.sourceIds ? { sourceIds: remapped.sourceIds, sourceSignature: remapped.sourceSignature } : {}) };
     });
     if (JSON.stringify(remappedFarHistory) !== JSON.stringify(memoryData.farHistory)) {
         memoryData.farHistory = remappedFarHistory;
@@ -2966,6 +3030,160 @@ function activeBodyText(value) {
     return active.length === clauses.length ? text : active.join("；");
 }
 
+// Review only fresh writes. Reading an earlier snapshot must never age its injuries.
+const bodySite = new RegExp('^((?:左|右|双|两侧)?' + BODY_REGION.source + ')(?:处|的|上|周围|附近|：|:)*');
+const healedWound = /^(?:伤口|伤势|创口|擦伤|划伤|伤)(?:已(?:经)?|均已|现已|完全|彻底|终于|都)*(?:愈合了?|痊愈了?|恢复正常了?|好了|已好)$/u;
+const wound = /^(?:有|留有)?(?:一道|一处)?(?:伤口|创口|擦伤|划伤)$/u;
+const reaction = /^(?:轻微|略微|明显|刺激性)?(?:红肿(?:并|且|和)?充血|充血(?:并|且|和)?红肿|充血|红肿|发红|疼痛|刺痛|肿痛|肿胀)$/u;
+const contact = /^(?:被|受)?[^，；。]{0,16}(?:刮擦|摩擦|擦过|触碰|按压|挤压)(?:的)?(?:触感|余感|感觉)?$/u;
+const COLD_SYMPTOM = /(?:咳嗽|咳痰|咳|流鼻涕|鼻涕|鼻塞|打喷嚏|喷嚏|咽痛|喉咙痛|嗓子疼|低烧|低热|发烧|发热|畏寒|怕冷)/u;
+const SEVERE_COLD = /(?:肺炎|支气管炎|高烧|高热|严重|并发症|哮喘|慢性|免疫缺陷|呼吸困难)/u;
+
+function bodyFact(clause) {
+    const text = clause.normalize('NFKC').replace(/\s+/g, '');
+    const site = text.match(bodySite)?.[1] || '';
+    const detail = text.replace(bodySite, '');
+    // A cause and its temporary effect can be one clause or two separate notes.
+    const irritation = detail.match(/^(?:因|由|由于|受到|被)?(?:[\p{L}]{0,8}?反复|反复|多次)?(?:摩擦|刮擦|揉搓|挤压|按压)(?:后|造成|导致|引起|所致|而|的|出现|局部|有)*(?:轻微|略微)?(红肿充血|红肿|发红|充血)$/u);
+    const key = (irritation?.[1] || detail).replace(/^(?:先前|之前|此前|仍然|仍旧|依旧|依然|仍|还|有|残留)+/u, '')
+        .replace(/(?:仍然|仍旧|依旧|依然|仍|还)?(?:存在|残留|尚存|未消失)$/u, '')
+        .replace(/(刮擦|摩擦|擦过|触碰|按压|挤压)的?(?:触感|余感|感觉)$/u, '$1');
+    return { clause, site, key, healed: healedWound.test(detail), injury: wound.test(detail),
+        reaction: reaction.test(key), irritation: Boolean(irritation), contact: contact.test(key),
+        cold: /^(?:患有|患了|得了|有点|有些)?(?:普通|轻微的?|轻度的?|小)?感冒了?(?:[(:伴]+(?:轻微|偶有|有点)?(?:鼻塞|流鼻涕|打喷嚏|咳嗽|轻咳|咽痛|嗓子疼)\)?)?$/u.test(key) };
+}
+
+// Only a direct statement about a uniquely identified person can resolve an injury.
+function statedRecoveries(prose, characters) {
+    const result = new Map();
+    const names = Object.keys(characters);
+    for (const sentence of prose.split(/[。！!\n；;]/u)) {
+        if (!/(?:痊愈|愈合|好了|已好|恢复正常)/u.test(sentence)
+            || /[？?]|计划|打算|如果|假如|等到|希望|回忆|想起|曾经|听说|预计|可能|也许|复发|裂开|又伤/u.test(sentence)) continue;
+        for (const part of sentence.split(/[,，]/u)) {
+            const text = part.trim();
+            const owners = names.flatMap(name => [...characterAliases(name, characters[name])]
+                .filter(alias => !isGenericCharacterAlias(alias) && text.startsWith(alias))
+                .map(alias => ({ name, rest: text.slice(alias.length).replace(/^的/u, '') })));
+            if (!owners.length && names.length === 1) owners.push({ name: names[0], rest: text.replace(/^(?:他|她|我)的?/u, '') });
+            if (owners.length !== 1) continue;
+            const { name, rest } = owners[0];
+            const fact = bodyFact(rest);
+            if (!fact.healed) continue;
+            if (!result.has(name)) result.set(name, []);
+            result.get(name).push(fact);
+        }
+    }
+    return result;
+}
+
+// A fortnight is a narrative cleanup threshold, not evidence of a medical outcome.
+const COLD_REVIEW_DAYS = 14;
+const speculativeTime = /[?？]|计划|打算|准备|预计|假如|如果|回忆|想起|曾经|希望|约定|将会|可能|也许|届时|到时候/u;
+
+function coversFortnight(text, before) {
+    if (!text || speculativeTime.test(text)) return false;
+    return text.normalize('NFKC').split(/[:,]/u).some(part => {
+        const line = part.trim().replace(/^(?:时间|剧情时间|转眼间?|一晃|又|已经|已是|到了)\s*/u, '');
+        if (!hasTimeJump(line, before)) return false;
+        const match = line.match(/^(?:跳过了?|快进(?:到|了)?|略过|过去了?|过了|经过了?)?\s*(半|\d{1,7}|[一二三四五六七八九十两]+)\s*(年|个月|月|周|星期|天|日)/u);
+        if (!match) return false;
+        const [, amount, unit] = match;
+        if (amount === '半') return /月|年/u.test(unit);
+        const count = parseStoryTime(amount + '天')?.day;
+        if (!count) return false;
+        if (/月|年/u.test(unit)) return true;
+        return count * (unit === '周' || unit === '星期' ? 7 : 1) >= COLD_REVIEW_DAYS;
+    });
+}
+
+function bodyReviewWindow(before, after, prose) {
+    // Keep the evidence after each boundary: a later overnight skip must not hide a relapse.
+    const sentences = prose.split(/[。！!\n；;]/u);
+    const overnight = text => !speculativeTime.test(text) && hasTimeJump(text, before, { includeNextDay: true });
+    const index = sentences.findLastIndex(overnight);
+    const longIndex = sentences.findLastIndex(sentence => coversFortnight(sentence, before));
+    const start = parseStoryTime(before), end = parseStoryTime(after);
+    const days = start && end && start.calendar === end.calendar ? end.day - start.day : null;
+    const jump = index >= 0 || (days !== null ? days > 0 : after !== before && overnight(after));
+    const fortnight = longIndex >= 0 || days >= COLD_REVIEW_DAYS || (after !== before && coversFortnight(after, before));
+    return { jump, fortnight, text: index < 0 ? prose : sentences.slice(index).join('。'),
+        coldText: longIndex < 0 ? prose : sentences.slice(longIndex).join('。') };
+}
+
+function hasActiveColdEvidence(evidence) {
+    return evidence.split(/[。！？!?\n；;，,]/u).some(part => {
+        if (!/感冒|复发|病情|未愈|没好|没痊愈/u.test(part) && !COLD_SYMPTOM.test(part)) return false;
+        return !/(?:不再咳|不咳|不流鼻涕|无鼻塞|感冒(?:已经|已|早就)?(?:痊愈|好了|康复)|症状消失)/u.test(part);
+    });
+}
+
+function coldCanExpire(old, current, evidence) {
+    if (!old.some(item => item.cold) || hasActiveColdEvidence(evidence)) return false;
+    return ![...old, ...current].some(item => SEVERE_COLD.test(item.clause)
+        || (/(?:反复|持续|加重|未愈|没好|长期|迁延|不退|不止)/u.test(item.clause)
+            && (/感冒/u.test(item.clause) || COLD_SYMPTOM.test(item.clause))));
+}
+
+function supportsBodyFact(item, prose) {
+    if (item.contact) return /触感|余感|刮擦|摩擦|触碰|按压|挤压/u.test(prose);
+    if (item.injury) return /裂开|复发|重新受伤|又伤|未愈|没好|尚未|还没|未好/u.test(prose);
+    return item.key.includes('痛') ? /痛|疼/u.test(prose) : /红肿|充血|发红|肿胀|仍肿|还肿/u.test(prose);
+}
+
+function reviewBodyChanges(previous, ledger, changes, sourceText) {
+    const prose = buildEvidenceView(sourceText).publicText.replace(/“[^”]*”|「[^」]*」|"[^"\n]*"/gu, '');
+    const bodyWindow = bodyReviewWindow(previous.time, ledger.time, prose);
+    const jump = bodyWindow.jump;
+    const bodyProse = bodyWindow.text;
+    const recoveries = statedRecoveries(bodyProse, ledger.characters);
+    for (const [key, incoming] of Object.entries(changes || {})) {
+        if (typeof incoming?.bodyStatus !== 'string') continue;
+        const healed = splitCurrentClauses(incoming.bodyStatus.slice(0, 500)).map(bodyFact).filter(item => item.healed);
+        if (!healed.length) continue;
+        const name = findCharacterKey(ledger.characters, key, incoming);
+        if (name) recoveries.set(name, [...(recoveries.get(name) || []), ...healed]);
+    }
+    if (!jump && !recoveries.size) return ledger;
+    const people = Object.entries(ledger.characters);
+    const identify = source => source.split(/[。！？!?\n；;]/u).map(text => ({ text, owners: people.filter(([name, info]) =>
+        [...characterAliases(name, info)].some(alias => !isGenericCharacterAlias(alias) && text.includes(alias))).map(([name]) => name) }));
+    const sentences = identify(bodyProse);
+    const coldSentences = bodyWindow.fortnight && bodyWindow.coldText !== bodyProse ? identify(bodyWindow.coldText) : sentences;
+    const evidenceFor = (parts, name) => parts.filter(({ owners }) => !owners.length || owners.includes(name)).map(({ text }) => text).join('；');
+    for (const [name, info] of people) {
+        const earlier = previous.characters?.[name];
+        if (!earlier || !info.bodyStatus || (!jump && !recoveries.has(name))) continue;
+        const evidence = evidenceFor(sentences, name);
+        const old = splitCurrentClauses(normalizeCharacterAppearance(earlier).bodyStatus).map(bodyFact);
+        const wounds = old.filter(item => item.injury);
+        const sites = new Set(old.map(item => item.site).filter(Boolean));
+        const resolved = new Set((recoveries.get(name) || []).map(item => item.site || (wounds.length === 1 ? wounds[0].site : '')));
+        const current = splitCurrentClauses(info.bodyStatus).map(bodyFact);
+        const expireCold = bodyWindow.fortnight && coldCanExpire(old, current, coldSentences === sentences ? evidence : evidenceFor(coldSentences, name));
+        const active = current.filter(item => {
+            if (expireCold && (item.cold || (old.some(prior => prior.key === item.key)
+                && /^(?:轻微|偶尔|偶有)?(?:流鼻涕|鼻塞|打喷嚏|轻咳|咳嗽|咽痛|嗓子疼)$/u.test(item.key)))) return false;
+            if (item.healed) return false;
+            if (!item.reaction && !item.contact && !item.injury) return true;
+            if (supportsBodyFact(item, evidence)) return true;
+            const friction = item.irritation || old.some(prior => (prior.contact || prior.irritation)
+                && (prior.site === item.site || (!prior.site && sites.size <= 1)));
+            const fadingRedness = friction && item.reaction && /红肿|发红|充血/u.test(item.key);
+            const carried = old.some(prior => prior.site === item.site && (prior.key === item.key
+                || (fadingRedness && prior.reaction && /红肿|发红|充血/u.test(prior.key))));
+            const shortLived = item.contact || fadingRedness || (item.reaction && /充血|刺激性/u.test(item.key));
+            if (jump && shortLived && carried) return false;
+            // A healed wound may be followed by stale details copied from even older turns.
+            const sameWound = item.site ? resolved.has(item.site) : wounds.length <= 1 &&
+                (resolved.has('') || (wounds.length === 1 && resolved.has(wounds[0].site)) || (sites.size === 1 && resolved.has([...sites][0])));
+            return !sameWound || !(carried || shortLived);
+        });
+        if (active.length !== current.length) info.bodyStatus = active.map(item => item.clause).join('；');
+    }
+    return ledger;
+}
+
 // Legacy bodily notes are moved only with an explicit body part and physical sign.
 // Clothing colors, numbers, damage and ambiguous prose stay attached to the garment.
 export function normalizeCharacterAppearance(info = {}) {
@@ -3132,15 +3350,16 @@ function resolveTodoPeople(items, characters) {
     });
 }
 
-function findCharacterKey(previousChars, incomingName, incomingInfo) {
+function resolveCharacterIdentity(previousChars, incomingName, incomingInfo) {
     if (isSafeObjectKey(incomingName) && Object.prototype.hasOwnProperty.call(previousChars, incomingName)
-        && isPlainObject(previousChars[incomingName])) return incomingName;
+        && isPlainObject(previousChars[incomingName])) return { status: 'unique', key: incomingName };
     const allIncoming = [...characterAliases(incomingName, incomingInfo)];
     const canonical = asString(incomingInfo?.canonicalName, incomingName).toLowerCase();
     if (canonical && !isGenericCharacterAlias(canonical)) {
         const canonicalMatches = Object.entries(previousChars).filter(([name, info]) =>
             isSafeObjectKey(name) && isPlainObject(info) && characterDisplayName(name, info).toLowerCase() === canonical);
-        if (canonicalMatches.length) return canonicalMatches.length === 1 ? canonicalMatches[0][0] : null;
+        if (canonicalMatches.length === 1) return { status: 'unique', key: canonicalMatches[0][0] };
+        if (canonicalMatches.length > 1) return { status: 'ambiguous' };
     }
     const incomingAliases = new Set(allIncoming.filter(alias => !isGenericCharacterAlias(alias)).map(x => x.toLowerCase()));
     const matches = [];
@@ -3157,15 +3376,23 @@ function findCharacterKey(previousChars, incomingName, incomingInfo) {
             && allIncoming.some(alias => alias.toLowerCase() === previousName.toLowerCase());
         if (revealsUnnamedIdentity || previousAliases.some(alias => incomingAliases.has(alias.toLowerCase()))) matches.push(previousName);
     }
-    // A shared nickname is not sufficient evidence to choose one of several people.
-    return matches.length === 1 ? matches[0] : null;
+    if (matches.length === 1) return { status: 'unique', key: matches[0] };
+    if (matches.length > 1) return { status: 'ambiguous' };
+    return { status: 'unknown' };
+}
+
+function findCharacterKey(previousChars, incomingName, incomingInfo) {
+    const identity = resolveCharacterIdentity(previousChars, incomingName, incomingInfo);
+    return identity.status === 'unique' ? identity.key : null;
 }
 
 function characterIdentityIndex(previous, incoming) {
     const characters = { ...previous };
     for (const [name, info] of Object.entries(incoming || {})) {
         if (!isSafeObjectKey(name) || !isPlainObject(info)) continue;
-        const key = findCharacterKey(characters, name, info) || name;
+        const identity = resolveCharacterIdentity(characters, name, info);
+        if (identity.status === 'ambiguous') continue;
+        const key = identity.key || name;
         const old = characters[key] || {};
         characters[key] = { ...old, canonicalName: asString(info.canonicalName, asString(old.canonicalName, key)),
             aliases: [...new Set([...characterAliases(key, old), ...characterAliases(name, info)])] };
@@ -3308,11 +3535,11 @@ export function mergeStateLedger(oldLedger, parsedLedger, roundNumber = 0, sourc
     );
 
     if (!nextChars) {
-        return {
+        return reviewBodyChanges(previous, {
             time: asString(next.time, asString(previous.time, "未知时间")),
             characters: normalizeStateLedger(previous).characters,
             todosAndPromises: mergedTodos,
-        };
+        }, nextChars, sourceText);
     }
 
     const mergedChars = {};
@@ -3322,7 +3549,9 @@ export function mergeStateLedger(oldLedger, parsedLedger, roundNumber = 0, sourc
     // 先按稳定身份匹配本轮返回的个体，命中别名时沿用旧键名。
     for (const [incomingName, incoming] of Object.entries(nextChars).slice(0, 200)) {
         if (!isSafeObjectKey(incomingName) || !incoming || typeof incoming !== "object") continue;
-        const matchedKey = findCharacterKey(knownChars, incomingName, incoming);
+        const identity = resolveCharacterIdentity(knownChars, incomingName, incoming);
+        if (identity.status === 'ambiguous') continue;
+        const matchedKey = identity.key;
         const previousName = matchedKey || incomingName;
         if (matchedKey) consumedPreviousKeys.add(matchedKey);
         if (!shouldTrackCharacter(previousName, { ...knownChars[previousName], ...incoming }, { existing: Boolean(previousChars[previousName]) })) {
@@ -3351,11 +3580,12 @@ export function mergeStateLedger(oldLedger, parsedLedger, roundNumber = 0, sourc
         mergedChars[name] = mergeCharacterRecord(name, oldInfo, null, name, 0);
     }
 
-    return normalizeStateLedger({
+    const ledger = normalizeStateLedger({
         time: asString(next.time, asString(previous.time, "未知时间")),
         characters: mergedChars,
         todosAndPromises: mergedTodos,
     });
+    return reviewBodyChanges(previous, ledger, nextChars, sourceText);
 }
 
 function retainExtractedFactIds(changes, previousStore) {
@@ -3526,7 +3756,7 @@ ${l0SelectionAndLengthRule}
      * **locationEvidence**：支持本段地点更新的原文短句；没有新证据时沿用旧地点。
      * **addressing**：稳定的自称及说话者对对象的称呼关系，必须明确写出双方姓名或稳定称谓（例如“林舟自称「本少爷」；阿策称林舟「少爷」”），严禁写成“称主角为……”“主角自称……”或只写单方称呼。不要把它当作身份别名。
      * **addressingEvidence**：支持本段新增/改变称呼习惯的原文对话；单次措辞或文风变化不算改变。
-     * **bodyStatus**：本段结束时仍有效的身体状态，如伤痕、疼痛或疲劳；明确消退的状态删去，全部消退时返回空字符串，不因未提及推断康复。
+     * **bodyStatus**：按上述身体状态规则逐项复核，跳时后剔除过期反应，恢复时一并移除同一伤处的关联旧症状；返回仍有效的完整结果，全部消退时返回空字符串。
      * **statusAndAction**：当前可观察且仍在持续的动作或行动；完成的旧行动不保留，无持续行动时返回空字符串，不推测心理，不写“尚未回应/等待玩家”等收尾。
      * **wear**：当前身上实际穿着的完整衣着与佩戴（根据剧情穿脱实时更新），同件只写一项；已脱下的物品不写进 wear，皮肤伤痕等写入 bodyStatus。
      * **removedItemsLock（卸下状态防回滚）**：
@@ -4421,6 +4651,7 @@ const sections = [
                 : '- **状态同步范围**: 仅代表已保存的归档快照，不能据此推断最新剧情状态。',
             '- 地点与称呼习惯以账本中最近一次有依据的记录为准；较早时间线/向量召回只代表当时事实，不能覆盖较新的地点或称呼。明确询问过去时再按历史轮次回答。',
             '- 后续原文若改变位置、穿戴、持有物、离场状态或完成约定，以之后发生的事实为准；已摘除锁也仅代表快照时点，后文明确重戴即可解除，不得用旧快照覆盖新剧情。',
+            '- 身体状态仅代表快照当时。单纯摩擦不等于受伤，次日无新依据不再延续局部刺激反应；跳过两周或更久，不默认旧的小感冒仍在持续。已恢复的伤处不再沿用旧症状，不把受伤记忆写成当下感受。后文明确持续或复发的除外。',
             '- **归档故事时间**: ' + safeTime,
             safeBlocks.map(block => block.text).join('\n\n') || '（暂无出场个体状态）',
             '- **未完成约定与待办**:', safeTodoLines);

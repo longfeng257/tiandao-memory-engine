@@ -1,6 +1,7 @@
 import {
     DEFAULT_SETTINGS,
     numOr,
+    normalizeTemperature,
     createEmptyMemoryData,
     buildMemoryUpdateBaseline,
     normalizeMemoryData,
@@ -136,7 +137,7 @@ let lastChatFingerprint = [];
 let statusBarHideTimer = null;
 let summaryTaskSequence = 0;
 let activeSummaryTask = null;
-const summaryTaskGate = createSummaryTaskGate();
+const summaryTaskGate = createSummaryTaskGate(renderSummaryQueue);
 let lastInjectionPreview = null;
 let injectionRequestSequence = 0;
 let recoveryBusy = false;
@@ -157,6 +158,38 @@ const RECOVERY_KEY = "suwei_memory_recovery_v1";
 const pendingSummarySaves = new Map();
 const pendingStateSaves = new Map();
 let stagedPendingSave = null;
+let settingsSaveRetryPending = false;
+
+function hasPendingSaveDrafts() {
+    return pendingSummarySaves.size > 0 || pendingStateSaves.size > 0;
+}
+
+function updatePendingLeaveGuard() {
+    if (typeof window === 'undefined') return;
+    window.__suweiPendingSaveDrafts = hasPendingSaveDrafts();
+}
+
+function handlePendingSaveBeforeUnload(event) {
+    if (!hasPendingSaveDrafts()) return;
+    event.preventDefault();
+    event.returnValue = '溯微仍有尚未写入存档的结果，请先重试保存。';
+    return event.returnValue;
+}
+
+if (typeof window !== 'undefined' && typeof window.addEventListener === 'function' && !window.__suweiPendingSaveGuardBound) {
+    window.addEventListener('beforeunload', handlePendingSaveBeforeUnload);
+    window.__suweiPendingSaveGuardBound = true;
+}
+
+function retrySettingsSave() {
+    settingsSaveRetryPending = false;
+    saveSettings();
+}
+
+function renderSettingsSaveFeedback() {
+    const button = document.getElementById('tiandao_settings_retry_save');
+    if (button) button.style.display = settingsSaveRetryPending ? 'inline-flex' : 'none';
+}
 
 function overwriteMemoryData(target, source) {
     normalizedMemoryObjects.delete(target);
@@ -224,12 +257,14 @@ function deletePendingSave(metadata, pending) {
     if (pending.kind === 'state') {
         if (pendingStateSaves.get(pending.key) === pending) pendingStateSaves.delete(pending.key);
     } else if (pendingSummarySaves.get(pending.key) === pending) pendingSummarySaves.delete(pending.key);
+    updatePendingLeaveGuard();
 }
 
 function retainPendingSummarySave(key, target, pending) {
     const { before, ...draft } = pending;
     pendingSummarySaves.set(key, { ...draft, key, target, kind: ['merge', 'facts', 'cleanup', 'reorganize'].includes(pending.kind) ? pending.kind : 'summary',
         baseMemory: buildMemoryUpdateBaseline(before) });
+    updatePendingLeaveGuard();
 }
 
 function pendingSaveDescription(pending) {
@@ -570,6 +605,7 @@ function commitSettingInput(entry, notify = true, notifyIfUnchanged = false) {
     let value = raw;
     if (entry.isNum) {
         value = raw === "" ? "" : (Number.isFinite(Number(raw)) ? Number(raw) : "");
+        if (entry.key === "temperature" && value !== "") value = normalizeTemperature(value);
     }
     const settings = getSettings();
     if (settings[entry.key] === value) {
@@ -729,6 +765,8 @@ function sanitizeApiProfiles(value) {
                 ? String(raw[field] ?? "").slice(0, 2000)
                 : field === "model"
                 ? String(raw[field] ?? "").slice(0, 200)
+                : field === "temperature"
+                ? (raw[field] === "" || raw[field] === null || raw[field] === undefined ? "" : normalizeTemperature(raw[field]))
                 : (raw[field] ?? "");
         }
         profiles.push(profile);
@@ -771,6 +809,7 @@ function getSettings() {
     s.apiUrl = String(s.apiUrl || "").slice(0, 2000);
     s.apiKey = String(s.apiKey || "").slice(0, 2000);
     s.model = String(s.model || "").slice(0, 200);
+    s.temperature = s.temperature === "" ? "" : normalizeTemperature(s.temperature);
     s.embeddingApiUrl = String(s.embeddingApiUrl || "").slice(0, 2000);
     s.embeddingApiKey = String(s.embeddingApiKey || "").slice(0, 2000);
     s.embeddingModel = String(s.embeddingModel || "").slice(0, 200);
@@ -822,14 +861,33 @@ function sanitizeSettingsBackup(backup) {
 
 function saveSettings() {
     const ctx = getSTContext();
-    if (typeof ctx.saveSettingsDebounced === "function") {
-        ctx.saveSettingsDebounced();
+    settingsSaveRetryPending = false;
+    let hostSave;
+    try {
+        if (typeof ctx.saveSettingsDebounced === "function") hostSave = ctx.saveSettingsDebounced();
+    } catch (error) {
+        settingsSaveRetryPending = true;
+        renderSettingsSaveFeedback();
+        updateStatusBar("⚠️ 设置保存失败：" + String(error?.message || error).slice(0, 100), true);
     }
+    if (hostSave && typeof hostSave.catch === "function") {
+        hostSave.catch(error => {
+            settingsSaveRetryPending = true;
+            renderSettingsSaveFeedback();
+            updateStatusBar("⚠️ 设置保存失败：" + String(error?.message || error).slice(0, 100), true);
+        });
+    } else if (!settingsSaveRetryPending) {
+        settingsSaveRetryPending = false;
+    }
+    renderSettingsSaveFeedback();
     // 本地双保险备份：保存非敏感配置；API Key 只留在酒馆设置中，不额外镜像到 localStorage。
     try {
         const { backup } = sanitizeSettingsBackup(getSettings());
         localStorage.setItem(LS_SETTINGS_KEY, JSON.stringify(backup));
-    } catch (_) { /* 隐私模式等场景忽略 */ }
+    } catch (error) {
+        console.warn("[溯微] 本地设置备份不可用：", error?.message || error);
+    }
+    return !settingsSaveRetryPending;
 }
 
 function refreshApiProfileSelect(preferredId = "") {
@@ -1212,7 +1270,15 @@ function isSummaryTaskCancelled(task = activeSummaryTask) {
     return Boolean(task?.cancelRequested || task?.controller?.signal?.aborted);
 }
 
+function renderSummaryQueue(waitingCount = summaryTaskGate.waitingCount) {
+    const queue = document.getElementById("tiandao_summary_queue");
+    if (!queue) return;
+    queue.textContent = waitingCount > 0 ? `等待队列：${waitingCount} 项` : "";
+    queue.style.display = waitingCount > 0 ? "block" : "none";
+}
+
 function renderSummaryProgress() {
+    renderSummaryQueue();
     const pendingSave = getPendingSummarySave();
     const pendingPanel = document.getElementById("tiandao_pending_save_panel");
     if (pendingPanel) pendingPanel.style.display = pendingSave ? "flex" : "none";
@@ -2441,6 +2507,7 @@ function enqueueLiveStateUpdates(chat, upToIndex, options = {}) {
                     key: saveKey, target: memory, draft, baseCursor, baseLedger: JSON.stringify(previousState.stateLedger),
                     signature: sourceSignature, endMessageId: target.idx, roundNumber: target.round, roundRange: String(target.round), kind: "state",
                 });
+                updatePendingLeaveGuard();
                 if (originalIsActive) updateStatusBar("❌ 状态已生成但保存失败；请重试保存，不会重新调用 API", true);
                 return;
             }
@@ -7083,6 +7150,7 @@ function bindApiTest() {
 }
 
 function bindSettingsUI() {
+    document.getElementById("tiandao_settings_retry_save")?.addEventListener("click", retrySettingsSave);
     document.getElementById("tiandao_pending_save_retry")?.addEventListener("click", () => retryPendingSummarySave());
     const settings = getSettings();
     bindLongTermFactsUI();
@@ -7105,6 +7173,29 @@ function bindSettingsUI() {
         renderNarrativeArchive(null, true);
         document.getElementById('td-narrative-person')?.focus();
     });
+
+    const syncStateUpdateHint = () => {
+        const hint = document.getElementById("tiandao_state_update_hint");
+        if (!hint) return;
+        const current = getSettings();
+        const mode = resolveStateUpdateMode(current);
+        const manual = current.l0MergeMode === "manual";
+        const l0Active = !manual && current.autoSummarizePerTurn;
+        const chunk = resolveL0RoundsPerSummary(current);
+        const retryHint = `失败自动重试上限 ${Math.max(0, Math.min(5, numOr(current.summaryRetryCount, 2)))} 次`;
+        const l0Frequency = l0Active
+            ? `L0 每满 ${chunk} 轮调用一次总结 API${current.summarizeTiming === "after_reply" ? "（回复完成后）" : "（发送下一条时）"}；${retryHint}`
+            : manual ? "L0 仅手动合并，不自动调用总结 API" : "自动 L0 已关闭，不会自动调用总结 API";
+        if (mode === "with_summary") {
+            hint.textContent = manual
+                ? `${l0Frequency}；状态更新随手动 L0 合并执行，不单独调用状态 API。`
+                : `${l0Frequency}；状态只随 L0 总结更新，不按每轮单独调用 API。`;
+        } else if (mode === "independent") {
+            hint.textContent = `${l0Frequency}；状态每轮调用一次总结 API${l0Active ? "，与同轮到期的 L0 合并复用为一次请求" : ""}。重试状态会再次调用 API。`;
+        } else {
+            hint.textContent = `${l0Frequency}；状态由主模型随正文返回，不额外调用状态 API。重读/重整正文状态不调用 API，也不会回退到独立 API。`;
+        }
+    };
 
     const bindCheck = (id, key, onChange) => {
         const el = document.getElementById(id);
@@ -7149,7 +7240,7 @@ function bindSettingsUI() {
         syncHiddenMessagesState();
         updateFloatingWidgetUI();
     });
-    bindCheck("tiandao_auto_summarize", "autoSummarizePerTurn");
+    bindCheck("tiandao_auto_summarize", "autoSummarizePerTurn", syncStateUpdateHint);
     const syncL0ModeUi = () => {
         const autoSummarizeEl = document.getElementById("tiandao_auto_summarize");
         if (autoSummarizeEl) autoSummarizeEl.disabled = getSettings().l0MergeMode === "manual";
@@ -7160,6 +7251,7 @@ function bindSettingsUI() {
         const input = document.getElementById("tiandao_l0_chunk");
         if (input) input.value = String(chunk);
         saveSettings();
+        syncStateUpdateHint();
         updateStatusBar(getSettings().l0MergeMode === "manual"
             ? `✅ L0 手动模式；后续手动合并的起算轮数仍从最新未归档轮开始`
             : `✅ 后续每满 ${chunk} 轮自动归档为一条 L0`);
@@ -7167,6 +7259,7 @@ function bindSettingsUI() {
     }, { deferCallbackUntilCommit: true, notifyIfUnchanged: true, selectOnFocus: true });
     bindInput("tiandao_l0_merge_mode", "l0MergeMode", false, (value) => {
         syncL0ModeUi();
+        syncStateUpdateHint();
         updateStatusBar(value === "manual"
             ? "✅ 已切换为手动合并 L0；可在剧情页选择连续轮次执行"
             : "✅ 已切换为满指定轮数自动合并 L0");
@@ -7174,7 +7267,9 @@ function bindSettingsUI() {
         updateFloatingWidgetUI();
     });
     syncL0ModeUi();
+    syncStateUpdateHint();
     bindInput("tiandao_state_update_mode", "stateUpdateMode", false, () => {
+        syncStateUpdateHint();
         invalidateActiveSummaryWork("状态更新方式已变更");
         const memory = getChatMemory();
         const sync = ensureLiveStateStorage(memory);

@@ -2,7 +2,46 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { createSummaryTaskGate } from "../task-gate.js";
 
-test("task slot releases FIFO waiters one at a time", async () => {
+test("waiting count tracks FIFO enqueue, acquisition, and release", async () => {
+    const counts = [];
+    const gate = createSummaryTaskGate(count => counts.push(count));
+    const active = gate.tryAcquire();
+    const secondPromise = gate.acquire();
+    const thirdPromise = gate.acquire();
+    assert.equal(gate.waitingCount, 2);
+    assert.deepEqual(counts, [1, 2]);
+    gate.release(active);
+    assert.equal(gate.waitingCount, 1);
+    const second = await secondPromise;
+    assert.deepEqual(counts, [1, 2, 1]);
+    gate.release(second);
+    const third = await thirdPromise;
+    assert.equal(gate.waitingCount, 0);
+    assert.deepEqual(counts, [1, 2, 1, 0]);
+    gate.release(third);
+});
+
+test("invalidation and stale waiters clear the visible waiting count", async () => {
+    const counts = [];
+    const gate = createSummaryTaskGate(count => counts.push(count));
+    const active = await gate.acquire();
+    let staleReady = true;
+    const stale = gate.acquire(() => staleReady);
+    const valid = gate.acquire();
+    assert.equal(gate.waitingCount, 2);
+    staleReady = false;
+    gate.invalidate();
+    assert.equal(gate.waitingCount, 0);
+    assert.equal(await stale, null);
+    assert.equal(await valid, null);
+    const staleAfterActive = gate.acquire(() => false);
+    gate.release(active);
+    assert.equal(await staleAfterActive, null);
+    assert.equal(gate.waitingCount, 0);
+    assert.deepEqual(counts, [1, 2, 0]);
+});
+
+ test("task slot releases FIFO waiters one at a time", async () => {
     const gate = createSummaryTaskGate();
     const first = gate.tryAcquire();
     let secondWoke = false, thirdWoke = false;

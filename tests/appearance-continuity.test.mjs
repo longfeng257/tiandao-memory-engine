@@ -200,6 +200,150 @@ for (const mode of ['full', 'incremental']) {
     });
 }
 
+const scrape = '左手腕擦伤；左手腕红肿充血；被钥匙反复刮擦';
+const injuryLedger = (bodyStatus = scrape) => mergeStateLedger(initial(), {
+    time: '第一天', characters: { 林舟: { bodyStatus } },
+}, 1);
+
+for (const mode of ['full', 'incremental']) {
+    const update = (ledger, changes, source) => mode === 'full'
+        ? mergeStateLedger(ledger, changes, 2, source)
+        : applyStateChanges(ledger, { version: 1, baseRound: 1, changes }, 2, source);
+
+    test(mode + ' overnight friction fades without inventing a wound or waiting for a healing event', () => {
+        for (const bodyStatus of ['红肿充血，被钥匙反复刮擦', '左手腕因反复摩擦导致的红肿', '手背反复摩擦后发红',
+            '红肿；被钥匙反复摩擦', '先前被钥匙反复刮擦的触感依旧存在']) {
+            const ledger = injuryLedger(bodyStatus);
+            for (const source of ['第二天早上，林舟出门。', '次日。', '隔天，林舟回来了。', '一天后。', '九天后。']) {
+                const next = update(ledger, { characters: { 林舟: { bodyStatus } } }, source);
+                assert.equal(next.characters.林舟.bodyStatus, '', bodyStatus + source);
+            }
+            for (const source of ['过了一小时。', '明天再说。', '如果到了第二天呢？', '一天后再来。', '准备第二天出发。']) {
+                assert.equal(update(ledger, {}, source).characters.林舟.bodyStatus, bodyStatus, source);
+            }
+            assert.equal(update(ledger, { time: '第二天' }, '').characters.林舟.bodyStatus, '');
+        }
+        const rephrased = update(injuryLedger('手背反复摩擦后红肿充血'), { characters: { 林舟: { bodyStatus: '手背仍红肿' } } }, '次日早晨。');
+        assert.equal(rephrased.characters.林舟.bodyStatus, '');
+        const ledger = injuryLedger('手背反复摩擦后红肿；右手腕擦伤；右手腕红肿；脚踝骨折');
+        assert.equal(update(ledger, {}, '翌日，他出门了。').characters.林舟.bodyStatus, '右手腕擦伤；右手腕红肿；脚踝骨折');
+        assert.equal(update(ledger, {}, '次日，林舟手背仍然红肿。').characters.林舟.bodyStatus, ledger.characters.林舟.bodyStatus);
+    });
+
+    test(mode + ' a fortnight retires a mild cold without a recovery instruction, not unrelated conditions', () => {
+        const ledger = injuryLedger('小感冒，鼻塞，轻咳；左手腕擦伤；脚踝骨折');
+        for (const source of ['半个月后，林舟回家了。', '跳过半个月。', '转眼两周过去了。', '十四天后。', '15天后。',
+            ['林舟还有些鼻塞。', '又过了半个月，林舟去上班了。']]) {
+            const next = update(ledger, {}, source);
+            assert.equal(next.characters.林舟.bodyStatus, '左手腕擦伤；脚踝骨折', String(source));
+        }
+        const calendar = { ...ledger, time: '2026-01-27' };
+        assert.equal(update(calendar, { time: '2026-02-10' }, '正常上课。').characters.林舟.bodyStatus, '左手腕擦伤；脚踝骨折');
+        const copied = update(injuryLedger('轻微感冒'), { characters: { 林舟: { bodyStatus: '普通感冒' } } }, '两周后。');
+        assert.equal(copied.characters.林舟.bodyStatus, '');
+        assert.equal(update(ledger, {}, '半个月后，许宁还在咳嗽。').characters.林舟.bodyStatus, '左手腕擦伤；脚踝骨折');
+    });
+
+    test(mode + ' plans, short intervals, relapse, severe illness and new symptoms do not expire as an old cold', () => {
+        const ledger = injuryLedger('轻微感冒；流鼻涕');
+        for (const source of ['九天后。', '十三天后。', '半个月后再来复查。', '半个月后会好吗？', '计划跳过半个月。',
+            '半个月后，林舟依然咳嗽。', '半个月后，感冒又复发了。', '半个月后，林舟还在流鼻涕。第二天，林舟回家了。']) {
+            assert.equal(update(ledger, {}, source).characters.林舟.bodyStatus, ledger.characters.林舟.bodyStatus, source);
+        }
+        for (const status of ['重感冒；高烧', '肺炎；咳嗽', '鼻塞；咳嗽', '感冒；持续低烧', '反复感冒', '慢性咳嗽']) {
+            assert.equal(update(injuryLedger(status), {}, '半个月后。').characters.林舟.bodyStatus, status);
+        }
+        const fresh = update(initial(), { characters: { 林舟: { bodyStatus: '小感冒' } } }, '半个月后。');
+        assert.equal(fresh.characters.林舟.bodyStatus, '小感冒');
+    });
+
+    test(mode + ' distinguishes elapsed story time from ordinary turns and future plans', () => {
+        const ledger = injuryLedger();
+        for (const source of ['过了一会。', '打算九天后复查。', '九天后再来。', '回忆中，九天后他回来了。',
+            '“九天后，回来见我。”', '<private>九天后</private>', '如果跳过九天，伤口就好了。', '九天后会怎样？']) {
+            assert.equal(update(ledger, {}, source).characters.林舟.bodyStatus, scrape, source);
+        }
+        for (const changes of [{ time: '第十天' }, { characters: {} }, { characters: { 阿舟: { bodyStatus: scrape } } }]) {
+            const next = update(ledger, changes, changes.time ? '' : ['跳过九天。', '林舟出门了。']);
+            assert.equal(next.characters.林舟.bodyStatus, '左手腕擦伤');
+            assert.equal(next.characters.许宁.bodyStatus, '手背有擦伤');
+        }
+        const grouped = update(ledger, {}, ['林舟的左手腕红肿充血，被钥匙反复刮擦。', '九天后，林舟回到家。']);
+        assert.equal(grouped.characters.林舟.bodyStatus, '左手腕擦伤');
+        assert.equal(ledger.characters.林舟.bodyStatus, scrape);
+        const relative = { ...ledger, time: '九天后' };
+        assert.equal(update(relative, {}, '林舟刚坐下。').characters.林舟.bodyStatus, scrape);
+    });
+
+    test(mode + ' removes only carried, unsupported reactions and respects a fresh injury or explicit persistence', () => {
+        const durable = '右手腕骨折；手背旧疤；慢性炎症导致充血；手指疼痛';
+        const ledger = injuryLedger(scrape + '；' + durable);
+        const kept = update(ledger, {}, '九天后，林舟左手腕仍肿。');
+        assert.equal(kept.characters.林舟.bodyStatus, '左手腕擦伤；左手腕红肿充血；' + durable);
+        const fresh = update(ledger, { characters: { 林舟: { bodyStatus: '左手腕擦伤；右手腕红肿充血' } } }, '九天后，林舟摔倒了。');
+        assert.equal(fresh.characters.林舟.bodyStatus, '左手腕擦伤；右手腕红肿充血');
+        const relapse = update(ledger, {}, '林舟的左手腕伤口已经愈合，但又裂开了。');
+        assert.equal(relapse.characters.林舟.bodyStatus, ledger.characters.林舟.bodyStatus);
+        for (const source of ['林舟的左手腕伤口尚未愈合。', '医生希望林舟的左手腕伤口完全愈合。', '林舟的左手腕伤口愈合了吗？', '伤口好了。']) {
+            assert.equal(update(ledger, {}, source).characters.林舟.bodyStatus, ledger.characters.林舟.bodyStatus, source);
+        }
+    });
+
+    test(mode + ' recovery matches the person, side and wound, not every symptom in the scene', () => {
+        const other = '右手腕疼痛；脚踝红肿；左手腕旧疤';
+        const ledger = injuryLedger('左手腕擦伤；左手腕红肿；左手腕疼痛；' + other);
+        const next = update(ledger, {}, '阿舟的左手腕伤口已经愈合。许宁仍感到手背疼痛。');
+        assert.equal(next.characters.林舟.bodyStatus, other);
+        assert.equal(next.characters.许宁.bodyStatus, '手背有擦伤');
+        const pain = update(ledger, {}, '林舟的左手腕伤口已经愈合，但左手腕仍痛。');
+        assert.equal(pain.characters.林舟.bodyStatus, '左手腕疼痛；' + other);
+        const mixed = update(injuryLedger(), { characters: { 林舟: {
+            bodyStatus: '左手腕伤口好了；左手腕依旧红肿充血；先前被钥匙反复刮擦的触感依旧存在',
+        } } }, '林舟的左手腕擦伤好了。');
+        assert.equal(mixed.characters.林舟.bodyStatus, '');
+    });
+}
+
+test('nine days then four days: time removes transient effects, healing removes the wound, rewind preserves history', () => {
+    const memory = createEmptyMemoryData();
+    recordStateLedger(memory, { endMessageId: 1, roundNumber: 1 }, injuryLedger());
+    const payload = patch({ 林舟: { statusAndAction: '读书' } }, 1);
+    const second = applyStateChanges(memory.stateLedger, readMainResponseState('九天后。<suwei_state>' + JSON.stringify(payload) + '</suwei_state>'), 2, ['九天后，林舟在读书。']);
+    recordStateLedger(memory, { endMessageId: 3, roundNumber: 2 }, second);
+    assert.equal(second.characters.林舟.bodyStatus, '左手腕擦伤');
+    const third = applyStateChanges(second, patch({ 林舟: {
+        bodyStatus: '左手腕伤口已愈合；左手腕红肿充血；先前被钥匙反复刮擦的触感依旧存在',
+    } }, 2), 3, ['跳过几天，到他伤好', '又过了四天，林舟的左手腕伤口好了。']);
+    recordStateLedger(memory, { endMessageId: 5, roundNumber: 3 }, third);
+    const loaded = reload(memory);
+    assert.equal(loaded.stateLedger.characters.林舟.bodyStatus, '');
+    assert.doesNotMatch(buildInjectedMemoryPrompt(loaded), /红肿充血|钥匙反复刮擦|左手腕擦伤/);
+    assert.equal(getStateLedgerAtMessage(loaded, 1).ledger.characters.林舟.bodyStatus, scrape);
+    rollbackMemoryFromMessageIndex(loaded, 4);
+    assert.equal(loaded.stateLedger.characters.林舟.bodyStatus, '左手腕擦伤');
+});
+
+test('independent extraction and L0 both review a skipped interval even when the model omits the body field', async t => {
+    const requests = [];
+    t.mock.method(globalThis, 'fetch', async (_url, options) => {
+        requests.push(JSON.parse(options.body).messages[0].content);
+        const result = requests.length === 1 ? patch({}, 1) : {
+            l0_summary: '九天后，林舟回到了家中。', keywords: ['林舟'], stateLedger: { characters: {} },
+        };
+        return new Response(JSON.stringify({ choices: [{ message: { content: JSON.stringify(result) } }] }));
+    });
+    const turn = { roundNumber: 2, startMessageId: 2, endMessageId: 3, dialogueText: '九天后，林舟回到了家中。', shouldCommit: () => true };
+    const independent = await extractStateChanges(settings, injuryLedger(), turn, { baseRound: 1 });
+    const memory = createEmptyMemoryData(); memory.stateLedger = injuryLedger();
+    await summarizeSingleTurn({ ...settings, stateUpdateMode: 'with_summary' }, memory, turn);
+    for (const ledger of [independent, memory.stateLedger]) assert.equal(ledger.characters.林舟.bodyStatus, '左手腕擦伤');
+    assert.equal(requests.length, 2);
+    for (const prompt of [...requests, buildStateUpdateInstruction(1, true)]) {
+        assert.match(prompt, /按实际剧情时间逐项复核/);
+        assert.match(prompt, /不必逐项明说消退/);
+    }
+});
+
 test('an explicit removal strips stale wear even if the model omits wear, and exact re-wear unlocks it once', () => {
     let ledger = initial();
     ledger = applyStateChanges(ledger, patch({ 林舟: { removedItemsLockAdd: ['白衬衫（已脱下放在椅背）'] } }), 2);

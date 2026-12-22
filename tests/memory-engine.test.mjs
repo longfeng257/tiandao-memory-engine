@@ -587,7 +587,7 @@ function memoryWithMergeSources(level, ranges, archivedRounds = 0) {
     return data;
 }
 
-for (const [sourceLevel, keepRecent] of [[0, 6], [1, 4], [2, 3]]) {
+for (const [sourceLevel, keepRecent] of [[0, 5], [1, 4], [2, 3]]) {
     for (const chunkSize of [2, 5]) {
         test(`getHierarchyMergeStatus L${sourceLevel} threshold retains ${keepRecent} sources with chunks of ${chunkSize}`, () => {
             for (const excess of [-1, 0, 1]) {
@@ -605,12 +605,12 @@ for (const [sourceLevel, keepRecent] of [[0, 6], [1, 4], [2, 3]]) {
 }
 
 for (const [label, mergeChunkSize, threshold, range] of [
-    ["omitted default", undefined, 11, "1-5"],
-    ["blank default", "", 11, "1-5"],
-    ["invalid default", "invalid", 11, "1-5"],
-    ["minimum clamp", 1, 8, "1-2"],
-    ["maximum clamp", 99, 26, "1-20"],
-    ["numeric string", "3", 9, "1-3"],
+    ["omitted default", undefined, 10, "1-5"],
+    ["blank default", "", 10, "1-5"],
+    ["invalid default", "invalid", 10, "1-5"],
+    ["minimum clamp", 1, 7, "1-2"],
+    ["maximum clamp", 99, 25, "1-20"],
+    ["numeric string", "3", 8, "1-3"],
 ]) {
     test(`getHierarchyMergeStatus respects the ${label} chunk setting`, () => {
         const settings = { ...SETTINGS, mergeChunkSize };
@@ -624,13 +624,26 @@ for (const [label, mergeChunkSize, threshold, range] of [
     });
 }
 
+test('five-item L1 step merges the first five as soon as ten L0 entries exist', async t => {
+    const data = memoryWithRounds(10);
+    const requests = mockMemoryCompletion(t, () => completionResponse('景和三年春，前五轮的阶段摘要。'));
+
+    assert.deepEqual(getHierarchyMergeStatus({ ...SETTINGS, mergeChunkSize: 5 }, data), {
+        eligible: true, blocked: false, level: 1, roundRange: '1-5',
+    });
+    assert.deepEqual(await checkAndCascadeMerge({ ...SETTINGS, mergeChunkSize: 5 }, data), { status: 'complete' });
+    assert.equal(requests.length, 1);
+    assert.deepEqual(data.levels[1].map(item => item.roundRange), ['1-5']);
+    assert.deepEqual(data.levels[0].map(item => item.roundRange), ['6', '7', '8', '9', '10']);
+});
+
 for (const [level, count] of [[1, 6], [2, 5]]) {
     test(`getHierarchyMergeStatus finds independent L${level} backlog with L0 below threshold`, () => {
         const data = memoryWithMergeSources(level,
             Array.from({ length: count }, (_, index) => `${index * 2 + 1}-${index * 2 + 2}`), count * 2 + 1);
         data.levels[0] = data.archivePool.slice(-1);
         assert.deepEqual(getHierarchyMergeStatus(SETTINGS, data), {
-            eligible: true, blocked: false, level: level + 1, roundRange: "1-4",
+            eligible: true, blocked: false, level: level + 1, roundRange: '1-4',
         });
     });
 }
@@ -871,9 +884,9 @@ test("automatic archive keeps L0 on merge failure, defers later merges and expli
     const archiveBeforeRetry = structuredClone(data.archivePool);
     const result = await checkAndCascadeMerge(SETTINGS, data);
     assert.deepEqual(result, { status: "complete" });
-    assert.equal(requests.length, 1);
-    assert.deepEqual(data.levels[1].map(item => item.roundRange), ["1-2"]);
-    assert.deepEqual(data.levels[0].map(item => item.roundRange), ["3", "4", "5", "6", "7", "8", "9"]);
+    assert.equal(requests.length, 2);
+    assert.deepEqual(data.levels[1].map(item => item.roundRange), ["1-2", "3-4"]);
+    assert.deepEqual(data.levels[0].map(item => item.roundRange), ["5", "6", "7", "8", "9"]);
     assert.deepEqual(data.archivePool, archiveBeforeRetry);
     assert.equal(data.lastMergeError, null);
 });
@@ -971,7 +984,9 @@ test("editing failed sources clears the obsolete diagnostic and permits automati
     assert.ok(result);
     assert.notEqual(result.mergeStatus, "deferred");
     assert.notEqual(result.mergeStatus, "failed");
-    assert.deepEqual(requests.map(item => item.kind), ["merge", "summary", "merge"]);
+    assert.deepEqual(requests.map(item => item.kind), ["merge", "summary", "merge", "merge"]);
+    assert.deepEqual(data.levels[1].map(item => item.roundRange), ["1-2", "3-4"]);
+    assert.deepEqual(data.levels[0].map(item => item.roundRange), ["5", "6", "7", "8", "9"]);
     assert.equal(data.lastMergeError, null);
     assert.match(data.levels[1][0].text, /修订后/);
 });
@@ -1664,14 +1679,14 @@ test("history backfill saves completed L0 progress and stops this batch on a mer
     });
 
     assert.equal(result.mergeFailed, true);
-    assert.equal(result.processedCount, 8);
+    assert.equal(result.processedCount, 7);
     assert.equal(result.aborted, false);
-    assert.deepEqual(requests.map(item => item.kind), [...Array(8).fill("summary"), "merge"]);
-    assert.deepEqual(data.archivePool.map(item => item.roundRange), ["1", "2", "3", "4", "5", "6", "7", "8"]);
-    assert.equal(data.lastProcessedRound, 8);
-    assert.equal(data.lastProcessedMessageId, 15);
+    assert.deepEqual(requests.map(item => item.kind), [...Array(7).fill("summary"), "merge"]);
+    assert.deepEqual(data.archivePool.map(item => item.roundRange), ["1", "2", "3", "4", "5", "6", "7"]);
+    assert.equal(data.lastProcessedRound, 7);
+    assert.equal(data.lastProcessedMessageId, 13);
     assert.equal(saves.length, 1, "the incomplete persistence batch is flushed once before stopping");
-    assert.equal(saves[0].endMessageId, 15);
+    assert.equal(saves[0].endMessageId, 13);
     assert.deepEqual(saves[0].memory, data);
     assertMergeDiagnostic(saves[0].memory.lastMergeError, 1, "1-2");
     assert.ok(saves[0].memory.archivePool.every(item => !Object.hasOwn(item, "mergeStatus")));

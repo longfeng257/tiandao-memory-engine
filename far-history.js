@@ -145,7 +145,9 @@ export function mapFarHistoryAfterDeletion(history, remapRange) {
             || range.start > segment.earliestRound) {
             fail('INVALID_REMAP', 'A deletion remap must preserve a surviving segment span and cannot advance it.');
         }
-        segments.push({ ...segment, earliestRound: range.start, latestRound: range.end });
+        segments.push({ ...segment, ...(mapped.sourceIds ? { sourceIds: mapped.sourceIds } : {}),
+            ...(mapped.sourceSignature ? { sourceSignature: mapped.sourceSignature } : {}),
+            earliestRound: range.start, latestRound: range.end });
     }
     return createHistory(segments, current.updatedAt);
 }
