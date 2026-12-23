@@ -144,7 +144,7 @@ const MAX_MEMORY_LEVEL = 3;
 export const MAX_SUMMARY_SAVE_CHARS = 4000;
 export const MAX_CUSTOM_SUMMARY_INSTRUCTION_CHARS = 6000;
 export const DEFAULT_SUMMARY_INSTRUCTION = `本任务仅对已提供的虚构剧情文本做客观归档与信息压缩，不续写、不创作、不评判内容。
-- 如实提炼已发生的事件、末轮结果与后续仍会用到的关键细节，措辞中性克制。
+- 像向熟悉前情的人回顾这段经历：把同一件事的起因、人物反应和实际结果串成连贯的短段落，保留会影响后续的具体细节。先后发生不等于因果，原文没交代的就留白。
 - 若原文涉及冲突、激烈或敏感桥段，仅以简明事实概述其剧情结果，不必展开描写过程。`;
 
 export function buildCustomSummaryInstruction(settings = {}) {
@@ -3640,6 +3640,19 @@ export async function extractLongTermFacts(settings, memoryData, turn, options =
     return result;
 }
 
+// Only the immediately preceding public L0 can bridge a scene. It never enters the evidence window.
+function previousSummaryContext(archive, startRound, startMessageId, settings) {
+    if (!Array.isArray(archive) || startRound <= 1 || !Number.isSafeInteger(startMessageId) || startMessageId <= 0) return '';
+    const prior = archive.findLast(item => item?.level === 0 && item.endMessageId === startMessageId - 1);
+    if (!prior || (prior.visibility !== undefined && prior.visibility !== 'public')
+        || (prior.stateMessageId !== undefined && !(prior.stateMessageId < startMessageId))
+        || parseRoundRange(prior.roundRange).end !== startRound - 1) return '';
+    const text = sanitizeSummaryFlourish(buildEvidenceView(prior.text, settings).publicText);
+    if (!text) return '';
+    const tail = text.length <= 240 ? text : '…' + text.slice(-240).replace(/^[^。！？\n]{0,100}[。！？\n]/, '');
+    return `\n【上一段公开摘要，仅供衔接】\n${JSON.stringify(tail)}\n只用来辨认指代和接续动作，不重述旧事，不作为本段时间、状态、档案或事实的证据。\n`;
+}
+
 export async function summarizeSingleTurn(settings, memoryData, turnInfo) {
     const { roundNumber, startMessageId, endMessageId, userName, charName, dialogueText, hostContext = "" } = turnInfo;
     const signal = turnInfo.signal || null;
@@ -3671,6 +3684,7 @@ export async function summarizeSingleTurn(settings, memoryData, turnInfo) {
         throw new TypeError("summarizeSingleTurn requires shouldCommit");
     }
     if (!turnInfo.shouldCommit()) return null;
+    const previousSummary = previousSummaryContext(turnInfo.placeArchive ?? memoryData.archivePool, startRound, startMessageId, settings);
     if (!turnInfo.memoryAlreadyNormalized) normalizeMemoryData(memoryData);
     const memoryBaseline = buildMemoryUpdateBaseline(memoryData);
     const canCommit = () => !signal?.aborted && turnInfo.shouldCommit()
@@ -3703,7 +3717,7 @@ export async function summarizeSingleTurn(settings, memoryData, turnInfo) {
     const timeAnchorHint = intervalTime && intervalTime !== "未知时间"
         ? `\n【归档区间起点对应账本时间参考】${intervalTime}`
         : "";
-    const archiveTimeSource = `【归档区间时间依据】第 ${roundRange} 轮；时间锚点仅取原文、对应摘要或该区间对应账本中的明示信息，无依据时可省略。${timeAnchorHint}`;
+    const archiveTimeSource = `【归档区间时间依据】第 ${roundRange} 轮；时间锚点仅取原文、对应摘要或该区间对应账本中的明示信息，无依据时可省略。${timeAnchorHint}${previousSummary}`;
     const promptStateLedger = {
         ...stateInputLedger,
         todosAndPromises: pruneExpiredCompletedTodos(
@@ -3715,8 +3729,9 @@ export async function summarizeSingleTurn(settings, memoryData, turnInfo) {
     const promptContext = extractionContext(settings, promptStateLedger, stripStateUpdateBlocks(dialogueText), userName);
     const currentStateJson = JSON.stringify(promptContext.ledger, promptLedgerField, 2);
 
-    const l0SelectionAndLengthRule = `   - **以后为什么还要记（L0 取舍标准）**：保留关键事件、**末轮结果与最终决定**，以及少量以后能用上的具体细节（如文件名、期限、约定地点、物品/状态关键变化）；普通寒暄或无后续影响的过场动作（如“甲递水，乙喝了”）可略过；若过场中夹带关键事件（如“甲递水时将密信交给乙，乙答应周五前送达”），保留传信方式与期限等关键细节。
-   - **篇幅软目标（${summaryWordLimit}，原文信息少就写少，严禁为凑字数注水或逐轮复述）**：完整保留末轮结果；总结不是续写或文学润色，不得升华主题、渲染气氛、揣测心理、添加比喻/隐喻或结尾套话。`;
+    const l0SelectionAndLengthRule = `   - **以后为什么还要记（L0 取舍标准）**：保留关键事件、实际结果与明确决定，以及后续会用的期限、地点和物品去向等。普通寒暄或过场动作（如“甲递水，乙喝了”）可略过；若借递水传信，则写清谁把密信交给谁、约定何时送达。
+   - 同一场景把问答和相连的动作合起来写，承接上文时从本段的新反应或变化写起，交代清楚是谁在做什么。转场才另起话头，不把每轮写成一条独立报告。若只写到提问，就止于问题本身。
+   - **篇幅软目标（${summaryWordLimit}，原文信息少就写少，严禁为凑字数注水或逐轮复述）**：不能为压缩省掉最后发生的关键变化，也不必为分段补写结局。`;
 
     let systemPrompt = `你是一个高精度的长线角色扮演状态追踪器与纯叙事记忆引擎。
 请阅读【上一段实体状态账本】与【本次待归档的连续 ${roundCount} 轮剧情原文】，输出严格的 JSON 格式结果。
@@ -3852,7 +3867,7 @@ ${dialogueText}
         turnInfo.archiveRounds, dialogueText);
     const archiveFields = Object.keys(archivePlan);
     if (archiveFields.length) systemPrompt += '\n档案同步字段：' + JSON.stringify(Object.fromEntries(archiveFields.map(field => [field, []])))
-        + '。必须在根 JSON 返回每个启用字段；检查后没有变化返回空数组，不要省略字段。';
+        + '。以上数组与 l0_summary 同级，必须在根 JSON 返回每个启用字段；检查后没有变化返回空数组，不要省略字段。';
     for (const [field, scope] of Object.entries(archivePlan)) {
         if (scope.partial) systemPrompt += '\n' + field + ' 仅提取第 ' + scope.missing.join('、') + ' 轮的新记录，其他轮已处理，不得重复。';
     }
@@ -3915,7 +3930,7 @@ ${dialogueText}
             }
 
             const retryInstruction = compressRetryRequested
-                ? `${userPrompt}\n\n【长度压缩要求】上一次返回的 l0_summary 严重偏长（已超过 ${summaryCompressThreshold} 字），请精简过程细节、保留关键事件与末轮结果，尽量控制在 ${summaryWordLimit}（绝不超过 ${summaryMaxChars} 字），只输出一个合法 JSON 对象，不要 Markdown 代码块或额外解释，并确保包含 ${incrementalState ? "l0_summary、keywords、stateUpdate" : (summaryOnly ? "l0_summary、keywords" : "l0_summary、keywords、stateLedger")}。`
+                ? `${userPrompt}\n\n【长度压缩要求】上一次返回的 l0_summary 严重偏长（已超过 ${summaryCompressThreshold} 字），请精简过程细节、保留关键事件及已发生的结果，尽量控制在 ${summaryWordLimit}（绝不超过 ${summaryMaxChars} 字），只输出一个合法 JSON 对象，不要 Markdown 代码块或额外解释，并确保包含 ${incrementalState ? "l0_summary、keywords、stateUpdate" : (summaryOnly ? "l0_summary、keywords" : "l0_summary、keywords、stateLedger")}。`
                 : `${userPrompt}\n\n【格式纠正】上一次返回无法解析为有效摘要 JSON 或没有有效剧情事实。请重新阅读原文，只输出一个合法 JSON 对象，不要 Markdown 代码块、不要额外解释，并确保包含 ${incrementalState ? "l0_summary、keywords、stateUpdate" : (summaryOnly ? "l0_summary、keywords" : "l0_summary、keywords、stateLedger")}。上一次错误：${String(lastError?.message || "格式无法解析").slice(0, 300)}`;
             const retryMessages = attempt === 1
                 ? messages

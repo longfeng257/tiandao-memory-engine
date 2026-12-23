@@ -203,6 +203,44 @@ test('the opt-in place panel, preview and generation see only saved notes from t
     assert.equal(external.mock.callCount(), 0);
 });
 
+test('地点检查进度与选中地点最近记录分开，空结果、缺项、失败和等待下次发送可区分', () => {
+    const h = harness(15);
+    for (const id of ['panel', 'search', 'select', 'progress', 'list', 'prev', 'count', 'next']) {
+        h.nodes.set('tiandao_places_' + id, { value: '', textContent: '', innerHTML: '', hidden: false });
+    }
+    Object.assign(h.settings, { placeMemory: true, l0RoundsPerSummary: 3, summarizeTiming: 'on_next_send' });
+    const memory = h.current().chatMetadata.tiandao_memory;
+    const note = { name: '寝殿外', kind: 'event', evidence: '门外传来两声轻敲。', visibility: 'public' };
+    const entry = { id: 'r12', level: 0, roundRange: '10-12', startMessageId: 18, endMessageId: 23,
+        text: '有人敲门。', placeNotes: [note] };
+    memory.archivePool.push(entry);
+    memory.lastProcessedRound = 12;
+    function progress() {
+        h.api.renderPlaceArchive(memory);
+        return h.nodes.get('tiandao_places_progress').textContent;
+    }
+    assert.match(progress(), /进度未知（等待下次发送） · 此地最近记录：第 10–12 轮/);
+    entry.archiveProcessed = ['placeNotes'];
+    assert.match(progress(), /已检查第 10–12 轮（等待下次发送）/);
+    memory.archivePool.unshift({ level: 0, roundRange: '1-9', startMessageId: 0, endMessageId: 17, archiveProcessed: ['placeNotes'] });
+    h.settings.stateUpdateMode = 'main_response';
+    const sources = [13, 14, 15].map(n => ({ startMessageId: n * 2 - 2, endMessageId: n * 2 - 1,
+        roundRange: String(n), signature: String(n), processed: ['placeNotes'] }));
+    memory.stateSync = { version: 1, base: { round: 12, endMessageId: 23 }, entries: [{ round: 15, endMessageId: 29 }], archives: sources };
+    assert.equal(progress(), '地点已检查至第 15 轮 · 此地最近记录：第 10–12 轮');
+    assert.equal(h.nodes.get('tiandao_places_count').textContent, '1 条 · 1/1 页');
+    sources[1].processed = [];
+    assert.match(progress(), /至第 13 轮（第 14 轮待同步）/);
+    sources[1].archiveIssues = ['placeNotes'];
+    assert.match(progress(), /第 14 轮校验失败/);
+    sources[1].placeNotes = [{ ...note, name: '城门', evidence: '城门封闭。' }];
+    assert.match(progress(), /第 14 轮部分无效.*此地最近记录：第 10–12 轮/);
+    h.nodes.get('tiandao_places_search').value = '城门';
+    assert.match(progress(), /此地最近记录：第 14 轮/);
+    h.settings.placeMemory = false;
+    assert.match(progress(), /地点档案已关闭.*此地最近记录：第 14 轮/);
+});
+
 test('地点面板归并带中点前缀的同地点、标明当前/此前状态且不重复展示同句原文', () => {
     const h = harness(2), ctx = h.current();
     for (const id of ['places_panel', 'places_search', 'places_select', 'places_list', 'places_prev', 'places_count', 'places_next']) {

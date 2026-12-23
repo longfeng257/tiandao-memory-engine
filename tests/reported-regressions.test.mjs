@@ -388,6 +388,18 @@ test('reported unanswered-player and atmosphere endings are stripped without los
     assert.equal(sanitizeSummaryFlourish('守卫说：“你为何没有回应？”旅人答应明日出发。'), '守卫说：“你为何没有回应？”旅人答应明日出发。');
 });
 
+test('remove round annotations but retain a refusal, meaningful silence and quoted dialogue', () => {
+    const question = '守卫轻敲两下，问能否进来';
+    assert.equal(sanitizeSummaryFlourish('（末轮尚未回应。）'), '');
+    for (const ending of ['。（末轮尚未回应）', '（末轮尚未回应）。', '。末轮：旅人尚未作出回应。', '。\n【本回合等待玩家答复】', '，末轮尚未回应。', '。（末轮尚未回应）。', '（末轮尚未回应）']) {
+        assert.equal(sanitizeSummaryFlourish(question + ending), question + '。');
+    }
+    for (const text of ['守卫敲了三次，屋里没有回应，便推门进去。', '旅人仍未答复。守卫转头去问车夫。',
+        '旅人拒绝回答。', '守卫说：“末轮尚未回应。”', '旅人喊了几次，屋里没有回应。']) {
+        assert.equal(sanitizeSummaryFlourish(text), text);
+    }
+});
+
 test('legacy summary cleanup occurs on injection without mutating saved archives', () => {
     const item = { id: 'test', roundRange: '1', text: '阿斯塔解开外袍第一颗纽扣，维安诺（user）尚未回应。密会在火光中推向更深一层。' };
     const memory = { levels: { 0: [item] }, archivePool: [] };
@@ -538,6 +550,40 @@ test('summary generation preserves large inventories without asking the model to
     assert.deepEqual(resolveStateLedgerAfterEntry(memory, memory.archivePool[0]).characters.甲.inventory, inventory);
 });
 
+test('L0 bridges only the adjacent public passage and never treats it as fresh place evidence', async t => {
+    const prior = { id: 'prior', level: 0, roundRange: '10-12', startMessageId: 18, endMessageId: 23,
+        text: '旧段开头。' + '沿路休息。'.repeat(60) + '守卫在城门敲门，问能否进来。（末轮尚未回应）<private>密函内容</private>' };
+    const requests = [];
+    t.mock.method(globalThis, 'fetch', async (_url, options) => {
+        requests.push(JSON.parse(options.body).messages);
+        const content = JSON.stringify({ l0_summary: '旅人应声开了门。（末轮尚未回应）', keywords: [],
+            stateLedger: {}, stateUpdate: { version: 1, baseRound: 12, changes: {} },
+            placeNotes: [{ name: '城门', kind: 'event', evidence: '守卫在城门敲门', visibility: 'public' }] });
+        return new Response(JSON.stringify({ choices: [{ message: { content } }] }));
+    });
+    const run = async (stateUpdateMode, placeArchive) => {
+        const memory = createEmptyMemoryData();
+        if (!placeArchive) memory.archivePool.push(structuredClone(prior));
+        const entry = await summarizeSingleTurn({ ...SETTINGS, stateUpdateMode, placeMemory: true, customSummaryInstruction: '定制回顾' }, memory, {
+            roundNumber: 13, startMessageId: 24, endMessageId: 25, dialogueText: '旅人应声开了门。', placeArchive, shouldCommit: () => true,
+        });
+        assert.equal(entry.text, '旅人应声开了门。');
+        assert.equal(entry.placeNotes, undefined);
+        assert.match(requests.at(-1)[0].content, /定制回顾/);
+        return requests.at(-1)[1].content;
+    };
+    for (const mode of ['with_summary', 'main_response', 'independent']) {
+        const user = await run(mode);
+        assert.match(user, /上一段公开摘要[\s\S]*守卫在城门敲门，问能否进来。/);
+        assert.doesNotMatch(user, /旧段开头|密函内容|末轮尚未回应/);
+    }
+    assert.match(await run('main_response', [prior]), /守卫在城门敲门/);
+    for (const change of [{ visibility: 'private' }, { roundRange: '10-11' }, { endMessageId: 22 }, { endMessageId: 25 }, { stateMessageId: 26 }]) {
+        assert.doesNotMatch(await run('main_response', [{ ...prior, ...change }]), /上一段公开摘要|守卫在城门敲门/);
+    }
+    assert.equal(requests.length, 9);
+});
+
 test('all three L0 modes inherit facts selection and length goals without tail truncation', async t => {
     const prompts = [];
     const fiveRoundSummary = '十月十四日上午，在码头仓库里，' + '甲核对货物清单并记录船期变化。'.repeat(42) + '末轮甲与乙最终拍板周五前必须发货。';
@@ -569,7 +615,9 @@ test('all three L0 modes inherit facts selection and length goals without tail t
     assert.equal(prompts.length, 3);
     for (const prompt of prompts) {
         assert.match(prompt, /180~320字/);
-        assert.match(prompt, /末轮结果与最终决定/);
+        assert.match(prompt, /实际结果与明确决定/);
+        assert.match(prompt, /同一场景/);
+        assert.doesNotMatch(prompt, /末轮结果/);
         assert.match(prompt, /甲递水/);
     }
 });

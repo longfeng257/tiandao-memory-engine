@@ -181,6 +181,7 @@ export function buildWidgetMarkup() {
                         <h3 class="tiandao-book-heading"><span class="tiandao-sec-mark" aria-hidden="true"></span><span class="tiandao-sec-title">地点留痕</span></h3>
                         <input id="tiandao_places_search" type="search" class="tiandao-input tiandao-full-width" aria-label="搜索地点、区域或人物" placeholder="搜索地点、区域或人物" />
                         <select id="tiandao_places_select" class="tiandao-select tiandao-full-width" aria-label="选择地点"></select>
+                        <div id="tiandao_places_progress" class="tiandao-field-caption" role="status"></div>
                         <div id="tiandao_places_list"></div>
                         <div class="tiandao-action-grid">
                             <button type="button" id="tiandao_places_prev" class="tiandao-btn tiandao-btn-sm">上一页</button>

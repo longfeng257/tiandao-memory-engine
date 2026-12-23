@@ -32,8 +32,7 @@ export function buildArchiveStateInstruction(settings = {}, { allowWorldSimulati
         rules.push(worldExtractionRule(resolveWorldMode(settings), { narrativeMemory: settings.narrativeMemory === true }));
         if (!allowWorldSimulation) rules.push('本次只读取已发生的正文变化，worldNotes 仅返回 kind=observed，不生成 kind=proposed。');
     }
-    const shape = Object.fromEntries(enabled.map(field => [field, []]));
-    rules.push('这些类别跟随本次状态请求检查，结果统一放入状态对象的 archive 字段，不放在 changes 内。每个启用字段都必须返回数组；检查后无变化返回空数组。证据必须来自本次剧情原文，不能用状态输出、旧档案或设定补造依据。人物知情范围、私密性和方向性沿用各类别规则。' + JSON.stringify(shape));
+    rules.push('这些类别跟随本次状态请求检查，所有档案数组只放在与 changes 同级的 archive 对象内。每个启用字段都必须返回数组；检查后无变化返回空数组。证据必须来自本次剧情原文，不能用状态输出、旧档案或设定补造依据。人物知情范围、私密性和方向性沿用各类别规则。');
     return rules.join('\n');
 }
 

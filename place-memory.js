@@ -9,8 +9,8 @@ export const PLACE_KINDS = Object.freeze({
 });
 
 export const PLACE_EXTRACTION_RULE = [
-    '地点档案开启。在同一根 JSON 的 placeNotes 数组提取本段公开、对重访有用的地点事实，无则返回 []。只引用剧情正文，省略私密视角、推断和传闻。',
-    '每项为 {"name":"地点原名","region":"所属区域","parent":"直接上级地点","aliases":[],"kind":"event","people":[],"thread":"","stateKey":"","state":"","evidence":"本段逐字原文短句","visibility":"public"}。name 只填当前最具体地点原名，上级建筑或场所填 parent，所属大区填 region；禁止把“上级·子地点”或“上级 / 子地点”拼进 name，已出现过的同地点必须沿用既有层级和命名。只在明确为同一地点时填别名，同名异地用 region、parent 区分，上级关系须正文明确，未知留空。',
+    '地点档案开启。placeNotes 数组提取本段公开、对重访有用的地点事实，无则返回 []。只引用剧情正文，省略私密视角、推断和传闻。',
+    '每项为 {"name":"地点原名","region":"所属区域","parent":"直接上级地点","aliases":[],"kind":"event","people":[],"thread":"","stateKey":"","state":"","evidence":"本段逐字原文短句","visibility":"public"}。name 只填当前最具体地点原名，上级建筑或场所填 parent，所属大区填 region；禁止把“上级·子地点”或“上级 / 子地点”拼进 name。地名、人物、别名和层级只填本次提取范围内公开正文逐字出现的名称；已有命名仅供辨认，仅在正文明确同一地点时填别名和层级，不照搬未提及的上级、区域或人物，未知留空。同名异地用明确的 region、parent 区分，无法消歧不猜。',
     'kind 可选 event（当地关键事件）、promise（在此立约）、resolved（明确完成或取消）、seen（亲自在此）、left（明确离开此地）、home（确认常住地）、destination（仅计划前往）、state（持续状态）、change（已发生的变迁）。people 填直接涉及的人物，每人的目击、住处和行程分开提取。按事情发生的先后排序。',
     'state/change 只记录重访时仍有效、且改变了该场所自身可用性、陈设布局或归属的持久状态（如门锁封闭/开启、停航/复航、建筑损毁、器物首次翻倒损坏等），仅填 stateKey（同地同事项复用稳定名称，如房门、通航、香炉）与 state（从 evidence 逐字摘取 2~16 字的结果短语，如“封闭”“翻倒”）。不得把人物摔倒、碰撞、沾灰、情绪或对已损坏物件的再次触碰记作 state/change，也不要把整句人物动作描写抄进 state。',
     'promise/resolved 的 thread 填含当事人与事项的稳定约定名，同一约定复用原名。结果在异地发生时用实际发生地。每项证据限 180 字，每段最多 24 项。',

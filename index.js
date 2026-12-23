@@ -2066,7 +2066,8 @@ function getPlanningMemory(ctx, memory) {
         archivePool: (memory.archivePool || []).flatMap(item => {
             const confirmed = archive.get(planningMemoryEntryKey(item));
             if (!confirmed) return [];
-            return [{ ...item, placeNotes: confirmed.placeNotes, relationNotes: confirmed.relationNotes,
+            return [{ ...item, archiveProcessed: confirmed.archiveProcessed, archiveIssues: confirmed.archiveIssues,
+                placeNotes: confirmed.placeNotes, relationNotes: confirmed.relationNotes,
                 narrativeNotes: confirmed.narrativeNotes, worldNotes: confirmed.worldNotes, worldDecisions: confirmed.worldDecisions }];
         }), levels,
         farHistory: sameFarHistory(saved.farHistory, memory.farHistory) ? memory.farHistory : {} };
@@ -4687,6 +4688,37 @@ function renderNarrativeArchive(planningMemory = null, resetPage = false) {
     if (list.innerHTML !== html) list.innerHTML = html;
 }
 
+function placeCheckProgress(memory, settings, chat) {
+    if (!settings.placeMemory) return '地点档案已关闭';
+    if (!settings.enabled) return '地点检查已暂停';
+    const sources = archiveProgressSources(memory);
+    const throughRound = sources.reduce((end, range) => Math.max(end, range.end),
+        Math.max(getStateLedgerCursor(memory).round, memory.lastProcessedRound || 0));
+    const latest = getCachedRoundIndex(chat, settings.includeNativeHidden).aiTurns.at(-1);
+    const pending = (latest?.round || 0) - throughRound;
+    if (pending < 0) return '地点检查进度待校正';
+
+    const { start, covered, missing, reason } = archiveFieldProgress(sources, 'placeNotes', throughRound, { explicitOnly: true });
+    let label = throughRound ? '地点检查进度未知' : '地点待检查';
+    if (start !== null && covered >= start) {
+        label = start === 1 ? `地点已检查至第 ${covered} 轮`
+            : `地点已检查第 ${start === covered ? start : `${start}–${covered}`} 轮`;
+    }
+    if (missing) return covered < start ? `第 ${missing} 轮地点${reason}` : `${label}（第 ${missing} 轮${reason}）`;
+    if (!pending) return label;
+
+    let wait = '等待状态同步';
+    if (resolveStateUpdateMode(settings) === 'with_summary') {
+        const chunk = resolveL0RoundsPerSummary(settings);
+        if (memory.lastSummaryError) wait = '总结待重试';
+        else if (settings.l0MergeMode === 'manual' || !settings.autoSummarizePerTurn) wait = '等待手动归档';
+        else if (pending < chunk) wait = `等待 L0 分组 ${pending}/${chunk}`;
+        else if (pending === chunk && settings.summarizeTiming === 'on_next_send' && latest.idx === chat.length - 1) wait = '等待下次发送';
+        else wait = '等待归档';
+    }
+    return `${label}（${wait}）`;
+}
+
 let placeViewScope = '', placePage = 0;
 function renderPlaceArchive(planningMemory = null) {
     const panel = document.getElementById('tiandao_places_panel');
@@ -4714,6 +4746,15 @@ function renderPlaceArchive(planningMemory = null) {
         + escapeHTML(item.path.join(' / ')) + '</option>').join('');
     select.hidden = !place;
     if (place) select.value = place.id;
+    const settings = getSettings();
+    const progress = document.getElementById('tiandao_places_progress');
+    if (progress) {
+        // History may include a promise resolved elsewhere. Only count records at this place.
+        const recent = place?.records.at(-1)?.roundRange;
+        const text = placeCheckProgress(archiveMemory, settings, ctx.chat || [])
+            + (recent ? ` · 此地最近记录：第 ${String(recent).replace('-', '–')} 轮` : '');
+        if (progress.textContent !== text) progress.textContent = text;
+    }
     const records = place ? placeHistory(atlas, place) : [];
     const page = paginateArchive(records, placePage);
     placePage = page.page;
@@ -4740,8 +4781,8 @@ function renderPlaceArchive(planningMemory = null) {
                     + evidenceHtml + '</div>';
             }).join('');
     } else {
-        list.textContent = places.length ? '没有匹配的地点' : getSettings().placeMemory
-            ? '暂无地点记录。下一次归档会提取有原文依据的地点。' : '在「设置 → 运行」开启地点档案后开始记录。';
+        list.textContent = places.length ? '没有匹配的地点' : settings.placeMemory
+            ? '暂无地点记录。' : '在「设置 → 运行」开启地点档案后开始记录。';
     }
     document.getElementById('tiandao_places_count').textContent = place
         ? records.length + ' 条 · ' + (placePage + 1) + '/' + pages + ' 页' : '';
@@ -5527,31 +5568,48 @@ function getLedgerFreshness(memoryData) {
     return { snapshotRound, latestRound, pendingRounds, stale: stale || Boolean(memoryData.stateSync?.lastError), title, detail, mode, archiveProgress };
 }
 
+// The read view omits successful empty checks. Use the original L0 and live sources for coverage.
+function archiveProgressSources(memory) {
+    return [...(memory.archivePool || []), ...(memory.stateSync?.archives || []),
+        ...(memory.stateSync?.entries || []).flatMap(entry => entry.archiveSource ? [entry.archiveSource] : [])]
+        .map(record => ({ record, ...parseRoundRange(record.roundRange) }))
+        .filter(range => range.start > 0)
+        .sort((left, right) => left.start - right.start);
+}
+
+function archiveFieldProgress(sources, field, throughRound, { explicitOnly = false } = {}) {
+    // Diagnostics retain their round-one baseline and legacy note fallback. The place panel
+    // can only attest to checks from the first explicit result, including a failed attempt.
+    let start = explicitOnly ? null : 1, covered = 0;
+    for (const range of sources) {
+        const { record } = range;
+        const issue = record.archiveIssues?.includes(field);
+        if (!issue && !record.processed?.includes(field) && !record.archiveProcessed?.includes(field)
+            && (explicitOnly || !record[field]?.length)) continue;
+        if (start === null) {
+            start = range.start;
+            covered = start - 1;
+        }
+        if (range.start > covered + 1) break;
+        if (!issue) covered = Math.max(covered, range.end);
+    }
+    const missing = start !== null && covered < throughRound ? covered + 1 : null;
+    const problem = missing && sources.find(range => range.start <= missing && range.end >= missing
+        && range.record.archiveIssues?.includes(field))?.record;
+    const reason = problem ? (problem[field]?.length ? '部分无效' : '校验失败') : '待同步';
+    return { start, covered, missing, reason };
+}
+
 function getArchiveSyncProgress(memoryData, settings, throughRound) {
     const labels = { placeNotes: '地点', relationNotes: '关系', narrativeNotes: '剧情', worldNotes: '世界' };
     const enabled = [settings.placeMemory === true && 'placeNotes', settings.relationshipMemory === true && 'relationNotes',
         settings.narrativeMemory === true && 'narrativeNotes', settings.worldMode && settings.worldMode !== 'off' && 'worldNotes']
         .filter(Boolean);
     if (!enabled.length) return '';
-    const records = [...(memoryData.archivePool || []), ...(memoryData.stateSync?.archives || [])];
+    const sources = archiveProgressSources(memoryData);
     const descriptions = enabled.map(field => {
-        const ranges = records.filter(record => !record.archiveIssues?.includes(field)
-            && (record.processed?.includes(field) || record.archiveProcessed?.includes(field) || record[field]?.length))
-            .map(record => parseRoundRange(record.roundRange)).filter(range => range.start > 0)
-            .sort((left, right) => left.start - right.start);
-        let covered = 0, missing = null;
-        for (const range of ranges) {
-            if (range.start > covered + 1) { missing = covered + 1; break; }
-            covered = Math.max(covered, range.end);
-        }
-        if (!missing && covered < throughRound) missing = covered + 1;
-        const problem = missing && records.find(record => {
-            if (!record.archiveIssues?.includes(field)) return false;
-            const range = parseRoundRange(record.roundRange);
-            return range.start <= missing && range.end >= missing;
-        });
-        const reason = problem ? (problem[field]?.length ? '部分无效' : '校验失败') : '待同步';
-        return labels[field] + '至 ' + covered + ' 轮' + (missing && missing <= throughRound ? '（第 ' + missing + ' 轮' + reason + '）' : '');
+        const { covered, missing, reason } = archiveFieldProgress(sources, field, throughRound);
+        return labels[field] + '至 ' + covered + ' 轮' + (missing ? '（第 ' + missing + ' 轮' + reason + '）' : '');
     });
     const cadence = resolveStateUpdateMode(settings) === 'with_summary'
         ? ' · 随 L0 分组更新' : ' · 随状态同步';

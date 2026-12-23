@@ -256,6 +256,18 @@ test('state snapshots and deltas survive reloads independently of the L0 archive
     assert.equal(loaded.stateSync.entries[20].postStateSnapshot, undefined);
 });
 
+test('both live protocols put all enabled arrays under archive, including empty results', () => {
+    const settings = { placeMemory: true, relationshipMemory: true, narrativeMemory: true, worldMode: 'review' };
+    for (const main of [false, true]) {
+        const prompt = buildStateUpdateInstruction(14, main, settings);
+        assert.match(prompt, /"archive":\{"placeNotes":\[\],"relationNotes":\[\],"narrativeNotes":\[\],"worldNotes":\[\]\}/);
+        assert.match(prompt, /与 changes 同级的 archive/);
+        assert.doesNotMatch(prompt, /根 JSON|无则省略/);
+        assert.match(prompt, /不照搬未提及的上级/);
+    }
+    assert.doesNotMatch(buildStateUpdateInstruction(14, true, {}), /"archive"|placeNotes/);
+});
+
 test('local optional archive errors never repeat a paid catch-up or discard valid state', async t => {
     const settings = { ...SETTINGS, stateUpdateMode: 'independent', placeMemory: true, summaryRetryCount: 2 };
     const content = JSON.stringify({ ...patch({ time: '午后' }), archive: { placeNotes: [] } });
@@ -290,6 +302,8 @@ test('combined L0 uses only the missing round as archive evidence even when the 
         startMessageId: 0, endMessageId: 3, startRound: 1, endRound: 2, roundNumber: 2, shouldCommit: () => true,
         dialogueText: old.evidence + fresh.evidence, archiveRounds: [{ round: 1, sources: [old.evidence] }, { round: 2, sources: [fresh.evidence] }],
     });
+    assert.match(messages[0].content, /与 l0_summary 同级/);
+    assert.doesNotMatch(messages[0].content, /与 changes 同级的 archive/);
     assert.match(messages[0].content, /placeNotes 仅提取第 2 轮/);
     assert.match(messages[1].content, /白鹭渡停航。东港复航。/);
     assert.deepEqual(entry.placeNotes.map(note => note.name), ['东港']);

@@ -70,7 +70,16 @@ export function safeParseJSON(text) {
     return null;
 }
 
-export const SUMMARY_FACTS_ONLY_RULE = '只总结已经发生的剧情事实；全程只用中性直述的白描，不评价、不升华、不写氛围、张力、隐喻、意象、心理猜测或任何修辞性形容，不添加原文没有的修饰词。最后一项事实写完立即停止。即使原文结尾包含这些内容也不要照搬：XX（user）尚未回应、等待玩家回应、故事停在/定格于、张力升腾、密会在火光中推向更深一层。已提出的问题和明确约定可以保留，但不要补充未回应、等待答复、下一步会怎样等收尾。';
+export const SUMMARY_FACTS_ONLY_RULE = '总结不是续写或文学润色。只总结已经发生的剧情事实，用中性、连贯的叙述，不评价、不升华、不渲染氛围、不揣测心理，不添加原文没有的因果和修饰。归档分段不代表剧情告一段落。写到最后一个有依据的动作、问题或决定即可；不报告对话轮次、回复进度或下一步走向。明确的拒答、沉默和约定按原文记录。';
+
+// Match only a final, explicitly labelled turn note, not a quoted line of dialogue.
+const ROUND_REPLY_NOTE = /(?:^|[（(【\[，,；;。！？!?\s—])\s*(?:截至|至|到)?(?:末轮|本轮|最后一轮|本回合|本段末尾|末回合)[：:，,\s]*([^。！？!?，,；;“”「」『』"\n]{1,32}?)[。.!！]?\s*[）)】\]]?[。.!！]?$/u;
+const REPLY_PROGRESS = /^(?:[\p{L}·]{1,8}(?:[（(]user[）)])?\s*)?(?:(?:尚未|仍未|还未|暂未|没有|未)(?:作出|做出|给出|收到|得到)?(?:任何|明确)?(?:回应|回答|答复|回复|表态)|(?:等待|待)(?:玩家|用户|对方|user)(?:回应|回答|回复|答复))$/iu;
+
+const REPLY_ENDINGS = [
+    /^(?:而|但|此时|此刻|目前|仍然|依然)?[\p{L}·]{0,10}(?:[（(]user[）)])?\s*(?:尚未|还未|仍未|未曾|暂未)(?:作出|做出|给出|进行)?(?:回应|回答|答复|表态)[。！？!?]*$/iu,
+    /^(?:而|但)?(?:等待|等候|等着)[\p{L}·]{0,10}(?:回应|回答|答复|表态|下一步行动)[。！？!?]*$/u,
+];
 
 const SUMMARY_FLOURISH_PATTERNS = [
     /(?:两人|二人|双方|彼此|他们|她们)[^。！？!?\n]{0,40}(?:情感|情愫|暧昧|张力|火花)[^。！？!?\n]{0,30}(?:升腾|升温|蔓延|流动|发酵|暗涌|弥漫)/,
@@ -79,8 +88,6 @@ const SUMMARY_FLOURISH_PATTERNS = [
     /(?:这一刻|此时|此刻)[^。！？!?\n]{0,20}(?:仿佛|似乎)[^。！？!?\n]{0,40}(?:定格|凝固|静止)/,
     /(?:张力|暧昧|情愫|氛围|气氛)[^。！？!?\n]{0,24}(?:升腾|升温|蔓延|流动|发酵|暗涌|弥漫|加深|浓烈)/,
     /(?:密会|会面|关系|故事|剧情|气氛|氛围)[^。！？!?\n]{0,36}(?:推向|走向|迈向|进入)[^。！？!?\n]{0,14}(?:更深|新阶段|高潮|未知)/,
-    /^(?:而|但|此时|此刻|目前|仍然|依然)?[^“”「」『』"\n]{0,35}?(?:尚未|还未|仍未|未曾|暂未|并未|没有)(?:作出|做出|给出|进行)?(?:回应|回答|答复|表态)[。！？!?]*$/,
-    /^(?:而|但)?[^“”「」『』"\n]{0,30}(?:等待|等候|等着)[^“”「」『』"\n]{0,20}(?:回应|回答|答复|表态|下一步行动)[。！？!?]*$/,
     /^(?:故事|剧情|画面|场景|本轮|这一幕)[^。！？!?\n]{0,12}(?:停在|停留在|停留于|定格|结束于|戛然而止)/,
     /^(?:接下来|下一步|之后会|究竟会|至于[^。！？!?\n]{0,20}如何)[^。！？!?\n]{0,50}(?:如何|怎样|何去何从|有待|等待|未知|未完|继续)/,
 ];
@@ -124,22 +131,32 @@ function splitSummaryOutsideQuotes(text, separators) {
 
 /** Delete narrative filler without rewriting adjacent facts, quotes or numbers. */
 export function sanitizeSummaryFlourish(text) {
-    const raw = String(text ?? "").replace(/\r\n?/g, "\n").trim();
+    const source = String(text ?? "").replace(/\r\n?/g, "\n").trim();
+    const raw = source.replace(ROUND_REPLY_NOTE, (note, progress, offset) => {
+        if (!REPLY_PROGRESS.test(progress)) return note;
+        if (!offset || /[。！？!?]$/.test(source.slice(0, offset).trimEnd())) return '';
+        if (/^[。！？!?]/.test(note)) return note[0];
+        return '。';
+    }).trim();
     if (!raw) return "";
     const kept = [];
-    for (const sentence of splitSummaryOutsideQuotes(raw, '。！？!?\n')) {
+    // Walk backwards: a lack of response followed by another event can be part of the plot.
+    for (const sentence of splitSummaryOutsideQuotes(raw, '。！？!?\n').reverse()) {
         const clauses = splitSummaryOutsideQuotes(sentence.text, '，,；;');
-        const factual = clauses.filter(clause => {
-            if (!clause.text.trim()) return false;
+        const factual = [];
+        for (const clause of clauses.reverse()) {
+            if (!clause.text.trim()) continue;
             // Quoted evidence has an attribution outside quotes. Bare quoted filler is still filler.
             const probe = clause.probe.trim()
                 || clause.text.trim().replace(/^["“「『‘]+|["”」』’]+$/g, '').trim();
-            return !SUMMARY_FLOURISH_PATTERNS.some(pattern => pattern.test(probe));
-        });
+            if (SUMMARY_FLOURISH_PATTERNS.some(pattern => pattern.test(probe))) continue;
+            if (!kept.length && !factual.length && REPLY_ENDINGS.some(pattern => pattern.test(probe))) continue;
+            factual.push(clause);
+        }
         if (!factual.length) continue;
         if (factual.length === clauses.length) kept.push(sentence.text + sentence.separator);
-        else kept.push(factual.map((clause, index) => clause.text.trim()
+        else kept.push(factual.reverse().map((clause, index) => clause.text.trim()
             + (index < factual.length - 1 ? clause.separator : sentence.separator)).join(''));
     }
-    return kept.join('').trim();
+    return kept.reverse().join('').trim();
 }

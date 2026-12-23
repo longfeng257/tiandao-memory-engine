@@ -8,7 +8,7 @@ const MAX_HINTS = 6;
 const MAX_HITS = 6;
 
 export const NARRATIVE_EXTRACTION_RULE = [
-    `同次在根 JSON 可选返回 narrativeNotes 数组。只按发生顺序记本段正文明确的新变化，最多${MAX_NOTES}条，无则省略。`,
+    `narrativeNotes 数组只按发生顺序记本段正文明确的新变化，最多${MAX_NOTES}条，无则返回 []。`,
     '{"kind":"clue","name":"主体原名","topic":"稳定事项名","state":"有依据的最新状态","status":"active","people":[],"places":[],"tags":[],"evidence":"本段逐字短引","visibility":"private"}',
     '同一事项跨阶段沿用 kind/name/topic，同名须用全称或不同事项区分，歧义跳过。status 用 active，明确结束才用 resolved，勿重复已解决事项。people/places/tags 分列本段原有人名、地点、特征词，各至多6项。state、evidence 各限180字。',
     'clue 追踪线索或物证的发现、流转、核实、排除，不推断真相。chapter 只在自然剧情转折或收束时记篇章，可拟短名，不按轮数切分，impact 可摘录仍有效的遗留影响。',

@@ -5,7 +5,7 @@ export const RELATION_KINDS = Object.freeze({ debt: '债务', promise: '承诺',
     family: '亲属', allegiance: '隶属', other: '其他关系' });
 
 export const RELATION_EXTRACTION_RULE = [
-    '人物关系档案开启。在同一根 JSON 的 relationNotes 数组中按剧情顺序记录已成立或明确改变的关系。没有变化时返回 []。',
+    '人物关系档案开启。relationNotes 数组按剧情顺序记录已成立或明确改变的关系。没有变化时返回 []。',
     '每项格式 {"from":"主体","to":"对象","kind":"debt","topic":"铜印","status":"active","visibility":"limited","knownBy":["明确知情者"],"evidence":"逐字原文短句"}。',
     'from 是主体，to 是对象，均用本段正文出现的人名或独有旧称。债务从欠债人指向债主，归还后沿用相同方向。承诺从许诺者指向对象，态度从持有者指向对象。',
     '每项只记单向关系。甲视乙为朋友、乙视甲为敌人可同时成立，分别记为甲→乙、乙→甲两条 attitude。禁止自动复制反向关系，只有原文明示反向事实才另记。变化或结束只作用于该方向的该事项。',

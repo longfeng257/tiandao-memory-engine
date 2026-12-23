@@ -24,7 +24,7 @@ export function worldExtractionRule(mode, { narrativeMemory = false } = {}) {
         ? 'actorType 取 character（actor 沿用人物账本键）或 faction（actor 是独立势力的已登记全名，本段 evidence 必须逐字包含该势力名及其行动或触发依据）。不得将陌生人物当作势力。'
         : 'actor 沿用世界人物基准中的人物键或其本名、别名。';
     return [
-        '【世界剧情追踪与离场推进】本次模式为' + WORLD_MODES[mode] + '。在根 JSON 的 worldNotes 数组返回本段已发生的支线变化及有依据的离场推演，无变化返回 []，最多 12 项。',
+        '【世界剧情追踪与离场推进】本次模式为' + WORLD_MODES[mode] + '。worldNotes 数组返回本段已发生的支线变化及有依据的离场推演，无变化返回 []，最多 12 项。',
         '格式 {"actor":"沿用人物账本键","thread":"稳定事项名","activity":"该事项此时的具体进展","location":"进展发生的地点，未知留空","time":"正文故事时间或相对时间","stage":"active","kind":"proposed","impact":"routine","visibility":"hidden","observable":"可以在后续剧情自然呈现的外部迹象，缺少感知渠道留空","evidence":"本段触发进展的逐字原文短句"}。',
         '本段可以完全没有世界变化，不能为了每轮都有进展而强行推进。先从本段找明确故事时间流逝、到期约定或具体因果触发，再判断是否足以推演人物推进已有目标；角色离开镜头后可以工作、旅行、休息、调查或处理自己的关系，但只能按故事经过的时间推进，现实等待和聊天轮数不能充当经过几天的依据。没有明确触发、动机或合理行动时间时返回 []。同一触发只处理一次；历史补档、重总结、重放状态、恢复存档和预览均不得生成 proposed。',
         actorRule + 'thread 沿用同一事项名，activity 写完整最新结果。stage 取 active 或 resolved。已经完成的事项不反复发生。',
