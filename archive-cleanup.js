@@ -245,7 +245,7 @@ function observation(raw, old, entry, sourceText, ledger, owners) {
 function normalize(field, raw, old, entry, sourceText, ledger, owners) {
     if (field.scope === 'world') return observation(raw, old, entry, sourceText, ledger, owners);
     if (field.scope === 'places') return normalizePlaceNotes([raw], { sourceText })[0];
-    const [note] = normalizeRelationNotes([raw], { sourceText, characters: ledger, fromModel: true });
+    const [note] = normalizeRelationNotes([raw], { sourceText, characters: ledger, fromModel: true, allowLegacyKinds: true });
     if (!note || note.knownBy.some(name => !person(owners, name))) return;
     if (old) {
         if (!direction(old, owners) || direction(old, owners) !== direction(note, owners)) return;

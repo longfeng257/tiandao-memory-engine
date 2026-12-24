@@ -42,7 +42,7 @@ test('state protocol parses data without changing source and rejects incomplete 
 
 test('protocol instructions are explicit about deltas, physical identity and continuation', () => {
     const prompt = buildStateUpdateInstruction(5, true);
-    for (const text of ['baseRound', '只返回变化字段', '物品不限条数', '衣物追踪', 'placedItems', 'inventoryAdd、inventoryRemove、placedItemsAdd、placedItemsRemove', '续写', 'data-suwei-state']) assert.ok(prompt.includes(text));
+    for (const text of ['baseRound', '只返回变化字段', '物品不限条数', '衣物追踪', 'placedItems', 'inventoryAdd、inventoryRemove、placedItemsAdd、placedItemsRemove', '续写', 'data-suwei-state', '未回应的要求', '时间不可解析', '不猜测过期']) assert.ok(prompt.includes(text));
     assert.ok(prompt.includes('"baseRound":5'));
     assert.match(prompt, /<details hidden data-suwei-state="1">/);
 });
@@ -203,6 +203,16 @@ test('completed incremental todos expire and free space for new promises', () =>
     assert.equal(getStateLedgerAtMessage(reloaded, 3).ledger.todosAndPromises[0].completedRound, 2);
 });
 
+test('state time changes expire only explicitly past comparable story deadlines', () => {
+    const memory = fixture();
+    const ledger = applyStateChanges(memory.stateLedger, patch({ time: '第5天', todosAdd: [
+        { id: 'past', text: '送信', ownerId: '甲', due: '第4天' },
+        { id: 'unknown', text: '回信', ownerId: '甲', due: '尽快' },
+    ] }), 5);
+    assert.equal(ledger.todosAndPromises.find(todo => todo.id === 'past').status, 'expired');
+    assert.equal(ledger.todosAndPromises.find(todo => todo.id === 'unknown').status, undefined);
+});
+
 test('a player-completed todo is not refreshed by an empty incremental update', () => {
     const memory = fixture();
     memory.stateLedger.todosAndPromises = [{ id: 'manual', text: '旧约定', completed: true, completedRound: 4, completedBy: 'player' }];
@@ -345,6 +355,20 @@ test('state-linked archive sources survive reload, merge with L0, and roll back 
     assert.equal(getArchiveReadView(restored).some(item => item.endMessageId === 3), false);
 });
 
+test('live narrative status sources remain distinct from legacy L0 narrative history', () => {
+    const memory = fixture();
+    const note = { kind: 'clue', name: '铜印', topic: '失窃', state: '仍未找到', status: 'active', people: ['甲'],
+        places: [], tags: [], evidence: '甲发现铜印失窃。', visibility: 'public' };
+    const l0 = { id: 'legacy-l0', level: 0, roundRange: '1', startMessageId: 0, endMessageId: 1, text: '旧摘要', narrativeNotes: [note] };
+    memory.archivePool = [l0]; memory.levels[0] = [l0];
+    recordStateLedger(memory, { endMessageId: 1, roundNumber: 1, archiveSource: { version: 1, startMessageId: 0,
+        endMessageId: 1, roundRange: '1', signature: 'state-1', processed: ['narrativeNotes'], narrativeNotes: [note] } }, memory.stateLedger);
+    const view = getArchiveReadView(memory);
+    assert.equal(view.flatMap(item => item.narrativeNotes || []).length, 1);
+    assert.equal(getArchiveReadView(memory, Infinity, { includeLegacyNarrative: true }).filter(item => item.legacyNarrative).length, 1);
+    assert.equal(view.filter(item => item.stateArchiveSource).length, 1);
+});
+
 test('swiping a state-only round rolls state back even before the first grouped L0 exists', () => {
     const memory = fixture();
     for (let round = 1; round <= 4; round++) advance(memory, round, { characters: { 甲: { location: '地点' + round } } });
@@ -393,11 +417,12 @@ test('grouped summary-only calls keep newer live state and save a historically a
         request = JSON.parse(options.body);
         return new Response(JSON.stringify({ choices: [{ message: { content: JSON.stringify({ l0_summary: '甲走过营地与码头。', keywords: [], stateLedger: { characters: { 甲: { location: '错误旧地点' } } } }) } }] }));
     });
-    await summarizeSingleTurn({ ...SETTINGS, stateUpdateMode: 'main_response' }, memory, {
+    await summarizeSingleTurn({ ...SETTINGS, stateUpdateMode: 'main_response', narrativeMemory: true }, memory, {
         startRound: 1, endRound: 5, roundNumber: 5, startMessageId: 0, endMessageId: 9,
         dialogueText: '甲完成前五轮旅程。', shouldCommit: () => true,
     });
     assert.match(request.messages[0].content, /不要返回或更新人物状态账本/);
+    assert.doesNotMatch(request.messages[0].content, /narrativeNotes/);
     assert.doesNotMatch(request.messages[1].content, /地点8|上一段实体状态账本/);
     assert.equal(memory.stateLedger.characters.甲.location, '地点8');
     const entry = memory.archivePool[0];

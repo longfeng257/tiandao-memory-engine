@@ -1,3 +1,5 @@
+import { compareStoryTime } from './story-clock.js';
+
 // 待办以账本键记录参与和知情范围。人物别名在调用方解析，正文和约定对象都不授予知情权。
 const TEXT_FIELDS = ['text', 'title', 'content', 'task'];
 const PEOPLE = ['participantIds', 'awareIds'];
@@ -132,6 +134,16 @@ export function normalizeTodoList(value, limit = Infinity) {
 
 function retainCurrentTodos(todos, round) {
     return todos.filter(todo => !todo.completed || !round || todo.completedRound >= round);
+}
+
+export function expireTodosByStoryTime(value, storyTime) {
+    const todos = normalizeTodoList(value);
+    if (typeof storyTime !== 'string' || !storyTime.trim()) return todos;
+    return todos.map(todo => {
+        if (!isTodoActive(todo) || !todo.due) return todo;
+        // Only comparable, explicitly parseable story timestamps can expire a promise.
+        return compareStoryTime(storyTime, todo.due) === 'after' ? { ...todo, status: 'expired' } : todo;
+    });
 }
 
 export function pruneExpiredCompletedTodos(value, roundNumber = 0) {

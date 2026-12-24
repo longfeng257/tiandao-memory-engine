@@ -295,7 +295,7 @@
 
 .tiandao-segmented-control {
     display: grid;
-    grid-template-columns: repeat(6, minmax(0, 1fr));
+    grid-template-columns: repeat(5, minmax(0, 1fr));
     flex: 1 1 auto;
     min-width: 0;
     background: var(--sw-tabwell);
@@ -1723,35 +1723,16 @@
     outline-offset: 2px;
 }
 
-/* 系统强制配色时保留原生控件。 */
-@media not (forced-colors: active) {
-    #tiandao_widget_card input[type="checkbox"] {
-        appearance: none;
-        display: inline-grid;
-        place-items: center;
-        border: 2px solid var(--sw-muted);
-        border-radius: 5px;
-        background: var(--sw-input-bg);
-        box-shadow: none;
-    }
-
-    #tiandao_widget_card input[type="checkbox"]:enabled:hover,
-    #tiandao_widget_card input[type="checkbox"]:checked {
-        border-color: var(--sw-check-bg, var(--sw-accent));
-    }
-
-    #tiandao_widget_card input[type="checkbox"]:checked {
-        background: var(--sw-check-bg, var(--sw-accent));
-    }
-
-    #tiandao_widget_card input[type="checkbox"]:checked::after {
-        content: "";
-        width: 12px;
-        height: 10px;
-        background: var(--sw-accent-fg);
-        clip-path: polygon(0 49%, 15% 30%, 39% 57%, 84% 0, 100% 18%, 39% 100%);
-    }
+/* Let the browser draw one mark, including in forced-colors mode. */
+#tiandao_widget_card input[type="checkbox"] {
+    appearance: auto;
+    accent-color: var(--sw-check-bg, var(--sw-accent));
+    background: none;
+    box-shadow: none;
 }
+
+#tiandao_widget_card input[type="checkbox"]::before,
+#tiandao_widget_card input[type="checkbox"]::after { content: none; }
 
 /* ---------- 通用标签 ---------- */
 .tiandao-chip {
@@ -2774,7 +2755,7 @@
 }
 .tiandao-segmented-control {
     display: grid;
-    grid-template-columns: repeat(6, minmax(0, 1fr));
+    grid-template-columns: repeat(5, minmax(0, 1fr));
     gap: 6px;
     padding: 8px 12px;
     background: var(--sw-surface-2);
@@ -4135,16 +4116,13 @@
     #tiandao_floating_widget *, #tiandao_floating_widget *::before, #tiandao_floating_widget *::after { transition: none !important; animation: none !important; }
 }
 
-/* 总览与人物共用一个 tabpanel。未设置 data-view 时显示总览。 */
-#tiandao_tab_ledger_content #tiandao_widget_body_inner {
+#tiandao_widget_body_inner, #tiandao_characters_list {
     container: sw-ledger / inline-size;
     min-width: 0;
     overflow-wrap: anywhere;
 }
-#tiandao_tab_ledger_content:not([data-view="characters"]) .sw-ledger-characters,
-#tiandao_tab_ledger_content[data-view="characters"] .sw-ledger-overview,
-#tiandao_tab_ledger_content [data-ledger-card][hidden] { display: none !important; }
-#tiandao_tab_ledger_content :is(button, input, summary):focus-visible {
+#tiandao_characters_list [data-ledger-card][hidden] { display: none !important; }
+:is(#tiandao_tab_ledger_content, #tiandao_characters_panel) :is(button, input, summary):focus-visible {
     outline: 2px solid var(--sw-accent-bright);
     outline-offset: 2px;
 }
@@ -4214,6 +4192,11 @@
 .sw-ledger-change + .sw-ledger-change, .sw-ledger-review { border-top: 1px solid var(--sw-line); }
 .sw-ledger-review { display: grid; gap: 6px; padding-block: 10px; margin-top: 8px; }
 .sw-ledger-review details, .sw-ledger-overview s { color: var(--sw-muted); }
+.sw-character-relations, .sw-relation-state { display: grid; gap: .4rem; min-width: 0; }
+.sw-relation-target { display: grid; gap: .5rem; }
+.sw-relation-target > button { justify-self: start; }
+.sw-relation-lane > b, .sw-relation-state small { display: block; color: var(--sw-muted); }
+.sw-relation-lane + .sw-relation-lane { border-top: 1px solid var(--sw-chip-border); padding-top: .5rem; }
 .sw-ledger-characters { grid-template-columns: clamp(146px, 27%, 228px) minmax(0, 1fr); }
 .sw-ledger-directory {
     position: sticky;

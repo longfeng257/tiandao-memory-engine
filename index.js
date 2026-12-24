@@ -55,7 +55,7 @@ import {
 } from "./memory-engine.js";
 import { getActiveFacts, editFact, deleteFact, buildFactSource, acceptFactCandidate, removeFactCandidate } from "./long-term-memory.js";
 import { PLACE_KINDS, normalizePlaceNotes, placeHistory } from './place-memory.js';
-import { RELATION_KINDS, outgoingRelationships, normalizeRelationNotes } from './relationship-memory.js';
+import { projectRelationships, normalizeRelationNotes } from './relationship-memory.js';
 import { WORLD_MODES, resolveWorldMode, normalizeWorldNotes, currentWorldThreads, worldEvolutionDetails } from './world-story.js';
 import { cachedBuildPlaceAtlas, cachedBuildRelationshipIndex, cachedWorldStoryRecords } from './archive-index-cache.js';
 import { retrieveLongTermFacts, embedLongTermFactVectors, pruneFactVectors, getFactVectorStats } from "./fact-vectors.js";
@@ -1750,6 +1750,7 @@ async function resummarizeRoundInPlace(
         ...turn,
         placeArchive: before,
         summaryOnly: Boolean(memoryData.stateSync),
+        skipNarrativeArchive: true,
         recoverMergeErrors: false,
         memoryAlreadyNormalized: true,
         shouldCommit: () =>
@@ -1774,7 +1775,7 @@ async function resummarizeRoundInPlace(
         if (retained.length) replacement.placeNotes = retained;
     }
     if (target?.startMessageId === groupStartMessageId && target.endMessageId === groupEndMessageId) {
-        if (!settings.narrativeMemory && target.narrativeNotes) {
+        if (target.narrativeNotes) {
             const retained = normalizeNarrativeNotes(target.narrativeNotes, { sourceText: turn.dialogueText });
             if (retained.length) replacement.narrativeNotes = retained;
         }
@@ -3597,7 +3598,7 @@ function bindWidgetTabs(tabList, onActivate = () => {}, { onBeforeActivate = nul
             tab.setAttribute("aria-selected", String(selected));
             tab.classList.toggle("active", selected);
             // 总览和人物共用同一份账本，切换时不重建表单和折叠状态。
-            panels[i].hidden = panels[i] !== panels[index];
+            panels[i].hidden = i !== index;
         });
         tabs[index].focus({ preventScroll: true });
         onActivate(tabs[index]);
@@ -4068,14 +4069,22 @@ function initFloatingWidget() {
 
     const ledgerBody = document.getElementById("tiandao_widget_body_inner");
     const debugContent = document.getElementById("tiandao_tab_debug_content");
-    if (ledgerBody) {
-        ledgerBody.addEventListener("click", (event) => {
+    const characterBody = document.getElementById("tiandao_characters_list");
+    for (const root of [ledgerBody, characterBody].filter(Boolean)) {
+        root.addEventListener("click", (event) => {
             const person = event.target.closest('[data-ledger-person]');
             const jump = event.target.closest('[data-ledger-jump]');
             const compare = event.target.closest('[data-ledger-compare]');
             if (person || jump || compare) {
-                if (jump) document.getElementById('tiandao_tab_characters_btn')?.click();
-                selectLedgerCharacter(ledgerBody, person?.dataset.ledgerPerson || jump?.dataset.ledgerJump, Boolean(compare), Boolean(jump));
+                if (jump && root !== characterBody) {
+                    document.getElementById('tiandao_tab_archive_btn')?.click();
+                    document.getElementById('tiandao_book_characters')?.click();
+                }
+                if (jump) {
+                    const input = document.getElementById('tiandao_characters_search');
+                    if (input?.value) { input.value = ''; renderCharacterArchive(); }
+                }
+                if (characterBody) selectLedgerCharacter(characterBody, person?.dataset.ledgerPerson || jump?.dataset.ledgerJump, Boolean(compare), Boolean(jump));
                 return;
             }
             const review = event.target.closest('[data-ledger-review]');
@@ -4083,23 +4092,6 @@ function initFloatingWidget() {
                 const { ledgerReview, recordId } = review.dataset;
                 if (['accepted', 'rejected'].includes(ledgerReview)) void changeWorldDecision(recordId, ledgerReview);
                 if (['accept', 'reject'].includes(ledgerReview)) void changeFactCandidate(recordId, ledgerReview === 'accept');
-                return;
-            }
-            const relationshipButton = event.target.closest('[data-character-relations]');
-            if (relationshipButton) {
-                const panel = document.getElementById('tiandao_relationships_panel');
-                const search = document.getElementById('tiandao_relationships_search');
-                const select = document.getElementById('tiandao_relationships_select');
-                if (!panel || !search || !select) return;
-                document.getElementById('tiandao_tab_archive_btn')?.click();
-                document.getElementById('tiandao_book_relationships')?.click();
-                // 首次打开时先创建选项，避免空 select 丢失目标人物。
-                if (relationshipViewScope !== getStateSaveKey(getSTContext())
-                    || !Array.from(select.options || []).some(option => option.value === relationshipButton.dataset.characterRelations)) renderRelationshipArchive();
-                search.value = '';
-                select.value = relationshipButton.dataset.characterRelations;
-                relationshipPage = 0;
-                renderRelationshipArchive();
                 return;
             }
             const characterToggle = event.target.closest("[data-char-toggle]");
@@ -4152,7 +4144,7 @@ function initFloatingWidget() {
                 );
             }
         });
-        ledgerBody.addEventListener("change", (event) => {
+        root.addEventListener("change", (event) => {
             const checkbox = event.target.closest(".tiandao-todo-check");
             if (!checkbox) return;
             updateTodoCompletion(checkbox.dataset.todoId, checkbox.checked);
@@ -4169,13 +4161,8 @@ function initFloatingWidget() {
     });
 
     document.getElementById('tiandao_widget_body')?.addEventListener('scroll', saveCurrentWidgetScroll, { passive: true });
-    bindWidgetTabs(mainTabList, tab => {
+    bindWidgetTabs(mainTabList, () => {
         closeModelMenu();
-        const ledgerPanel = document.getElementById('tiandao_tab_ledger_content');
-        if (!ledgerPanel.hidden) {
-            ledgerPanel.dataset.view = tab.id === 'tiandao_tab_characters_btn' ? 'characters' : 'ledger';
-            ledgerPanel.setAttribute('aria-labelledby', tab.id);
-        }
         renderFloatingWidgetUI();
         restoreCurrentWidgetScroll();
     }, { onBeforeActivate: saveCurrentWidgetScroll });
@@ -4273,20 +4260,6 @@ function initFloatingWidget() {
         await saveChatMemory().catch(() => {});
         renderStoryRecoveryState(memoryData);
         updateFloatingWidgetUI();
-    });
-    document.getElementById('tiandao_relationships_list').addEventListener("click", (event) => {
-        const relationButton = event.target.closest("[data-relation-person]");
-        if (relationButton) {
-            const panel = document.getElementById("tiandao_relationships_panel");
-            const search = document.getElementById("tiandao_relationships_search");
-            const select = document.getElementById("tiandao_relationships_select");
-            if (!panel || !search || !select) return;
-            search.value = '';
-            select.value = relationButton.dataset.relationPerson || "";
-            relationshipPage = 0;
-            renderRelationshipArchive();
-            return;
-        }
     });
     tabStoryContent.addEventListener("click", (event) => {
         const button = event.target.closest("[data-story-page]");
@@ -4641,7 +4614,7 @@ function renderFloatingWidgetUI({ forceLedger = false } = {}) {
             ledgerFactCandidates(ctx, memoryData)]);
         if (forceLedger || ledgerRenderKey !== lastLedgerRenderKey || worldRenderKey !== lastWorldRenderKey) {
             const restore = captureLedgerDisclosureState(bodyInner, scope);
-            bodyInner.innerHTML = buildLedgerHtml(memoryData, ledgerFreshness, { includeFreshness: false });
+            bodyInner.innerHTML = buildLedgerHtml(memoryData, ledgerFreshness, { includeFreshness: false, view: "overview" });
             restore();
             if (debugFreshness) debugFreshness.innerHTML = buildLedgerFreshnessHtml(ledgerFreshness, memoryBusy);
             lastLedgerRenderKey = ledgerRenderKey;
@@ -4652,7 +4625,7 @@ function renderFloatingWidgetUI({ forceLedger = false } = {}) {
     // 时间线较重，只在剧情页可见时重建，避免每轮总结都刷新隐藏页签。
     if (storyArchiveOpen) {
         renderPlaceArchive(planningMemory);
-        renderRelationshipArchive(planningMemory);
+        renderCharacterArchive(planningMemory, memoryData);
         renderWorldStory(planningMemory);
         renderNarrativeArchive(planningMemory);
     }
@@ -4683,7 +4656,7 @@ function renderNarrativeArchive(planningMemory = null, resetPage = false) {
         person = '';
     }
     const memory = planningMemory || getPlanningMemory(ctx, getChatMemory());
-    const html = renderNarrativeView({ ...memory, archivePool: getArchiveReadView(memory) }, { person, query: search.value, category: resetPage ? category.split(':')[0] : category,
+    const html = renderNarrativeView({ ...memory, archivePool: getArchiveReadView(memory, Infinity, { includeLegacyNarrative: true }) }, { person, query: search.value, category: resetPage ? category.split(':')[0] : category,
         enabled: getSettings().narrativeMemory === true });
     if (list.innerHTML !== html) list.innerHTML = html;
 }
@@ -4756,15 +4729,18 @@ function renderPlaceArchive(planningMemory = null) {
         if (progress.textContent !== text) progress.textContent = text;
     }
     const records = place ? placeHistory(atlas, place) : [];
-    const page = paginateArchive(records, placePage);
+    const latest = records.filter(record => record.place === place && record.isCurrent);
+    if (!latest.length && records.length) latest.push(records.find(record => record.place === place) || records[0]);
+    const current = new Set(latest);
+    const history = records.filter(record => !current.has(record));
+    const page = paginateArchive(history, placePage);
     placePage = page.page;
     const pages = page.pages;
     if (place) {
         const pathSlash = place.path.join(' / ');
         const pathDot = place.path.join('·');
         const aliases = [...place.aliases].filter(name => name !== place.name && name !== pathSlash && name !== pathDot);
-        list.innerHTML = (aliases.length ? '<div class="tiandao-field-caption">别名 · ' + escapeHTML(aliases.join('、')) + '</div>' : '')
-            + page.items.map(({ note, roundRange, place: origin, isCurrent }) => {
+        const renderRecord = ({ note, roundRange, place: origin, isCurrent }) => {
                 const statusTag = note.stateKey ? (isCurrent ? ' · 当前状态' : ' · 此前状态') : '';
                 const sameAsState = Boolean(note.state && note.evidence.trim() === note.state.trim());
                 const longDuplicate = Boolean(note.state && !sameAsState && note.state.length >= 16 && note.evidence.includes(note.state));
@@ -4779,13 +4755,19 @@ function renderPlaceArchive(planningMemory = null) {
                     + (note.thread ? '<strong>' + escapeHTML(note.thread) + '</strong>' : '')
                     + (note.state ? '<strong>' + escapeHTML(note.stateKey + ' · ' + note.state) + '</strong>' : '')
                     + evidenceHtml + '</div>';
-            }).join('');
+            };
+        const wasOpen = list.querySelector?.('.sw-place-history')?.open && list.dataset.place === place.id;
+        list.innerHTML = (aliases.length ? '<div class="tiandao-field-caption">别名 · ' + escapeHTML(aliases.join('、')) + '</div>' : '')
+            + '<h4>最新记录</h4>' + latest.map(renderRecord).join('')
+            + (history.length ? '<details class="sw-place-history" ' + (wasOpen ? 'open' : '') + '><summary>历史留痕 · '
+                + history.length + ' 条</summary>' + page.items.map(renderRecord).join('') + '</details>' : '');
+        if (list.dataset) list.dataset.place = place.id;
     } else {
         list.textContent = places.length ? '没有匹配的地点' : settings.placeMemory
             ? '暂无地点记录。' : '在「设置 → 运行」开启地点档案后开始记录。';
     }
     document.getElementById('tiandao_places_count').textContent = place
-        ? records.length + ' 条 · ' + (placePage + 1) + '/' + pages + ' 页' : '';
+        ? records.length + ' 条' + (history.length ? ' · 历史 ' + (placePage + 1) + '/' + pages + ' 页' : '') : '';
     document.getElementById('tiandao_places_prev').disabled = placePage === 0;
     document.getElementById('tiandao_places_next').disabled = placePage >= pages - 1;
 }
@@ -4813,7 +4795,7 @@ function bindPlaceArchiveUI() {
     document.getElementById('tiandao_places_next')?.addEventListener('click', () => { placePage++; renderPlaceArchive(); });
 }
 
-let relationshipViewScope = '', relationshipPage = 0;
+let characterArchiveScope = '', lastCharacterArchiveHtml = '', lastCharacterArchiveList;
 const widgetTabScrollMemory = new Map();
 
 function activeWidgetScrollKey(scope = getStateSaveKey(getSTContext())) {
@@ -4844,63 +4826,52 @@ function restoreCurrentWidgetScroll() {
     body.dataset.widgetScrollKey = key;
     body.scrollTop = widgetTabScrollMemory.get(key) ?? 0;
 }
-function renderRelationshipArchive(planningMemory = null) {
-    if (document.getElementById('tiandao_relationships_panel')?.hidden !== false) return;
-    const search = document.getElementById('tiandao_relationships_search');
-    const select = document.getElementById('tiandao_relationships_select');
-    const list = document.getElementById('tiandao_relationships_list');
+function renderCharacterArchive(planningMemory = null, memoryData = null) {
+    if (document.getElementById('tiandao_characters_panel')?.hidden !== false
+        || document.getElementById('tiandao_tab_archive_content')?.hidden !== false) return;
+    const search = document.getElementById('tiandao_characters_search');
+    const list = document.getElementById('tiandao_characters_list');
+    if (!search || !list) return;
     const ctx = getSTContext(), scope = getStateSaveKey(ctx);
-    if (scope !== relationshipViewScope) {
-        relationshipViewScope = scope; relationshipPage = 0; search.value = ''; select.value = '';
+    if (scope !== characterArchiveScope) {
+        characterArchiveScope = scope;
+        search.value = '';
+        lastCharacterArchiveHtml = '';
     }
-    const memory = planningMemory || getPlanningMemory(ctx, getChatMemory());
-    const saved = confirmedMemories.get(ctx.chatMetadata || window.chat_metadata) || memory;
-    const index = cachedBuildRelationshipIndex(getArchiveReadView(memory), saved.stateLedger.characters, { includeGrowth: true }, memory.archivePool);
-    const query = search.value.trim().toLowerCase();
-    const edgeMatches = edge => {
-        const note = edge.latest.note;
-        return [
-            edge.from.name,
-            edge.to.name,
-            ...edge.from.names,
-            ...edge.to.names,
-            RELATION_KINDS[note.kind] || note.kind,
-            note.topic,
-            note.state,
-            note.evidence,
-            note.visibility,
-            note.status,
-            ...(Array.isArray(note.knownBy) ? note.knownBy : [])
-        ].filter(Boolean).join(' ').toLowerCase().includes(query);
-    };
-    const people = [...index.people.values()];
-    const person = people.find(item => item.id === select.value) || people[0];
-    select.innerHTML = people.map(item => '<option value="' + escapeHTML(item.id) + '">' + escapeHTML(item.name) + '</option>').join('');
-    select.hidden = !person;
-    if (person) select.value = person.id;
-    const edges = (person ? outgoingRelationships(index, person.id) : [])
-        .filter(edge => !query || edgeMatches(edge))
-        .sort((a, b) => b.latest.endMessageId - a.latest.endMessageId);
-    const page = paginateArchive(edges, relationshipPage);
-    relationshipPage = page.page;
-    const pages = page.pages;
-    list.innerHTML = page.items.map(edge => {
-        const note = edge.latest.note;
-        const audience = note.visibility === 'public' ? '公开' : note.visibility === 'unknown' ? '旧成长记录 · 知情范围未记录'
-            : '限定知情 · ' + (note.knownBy.join('、') || '未明确');
-        return '<div class="tiandao-card-panel" data-relation-from="' + escapeHTML(edge.from.id) + '"><div class="tiandao-relation-heading"><strong>' + escapeHTML(edge.from.name + ' → ' + edge.to.name) + '</strong>'
-            + '<button type="button" class="tiandao-btn tiandao-btn-sm" data-relation-person="' + escapeHTML(edge.to.id) + '">查看 ' + escapeHTML(edge.to.name) + ' 视角</button></div>'
-            + '<div>' + escapeHTML((RELATION_KINDS[note.kind] || '关系成长') + ' · ' + note.topic + ' · ' + (note.status === 'ended' ? '已结束' : '有效')) + '</div>'
-            + '<div class="tiandao-field-caption">当前视角：' + escapeHTML(edge.from.name) + ' · ' + escapeHTML(audience) + '</div>'
-            + '<div class="tiandao-fact-text">' + escapeHTML(note.state || note.evidence) + '</div>'
-            + '<details><summary>变化与原文依据 · ' + edge.history.length + ' 条</summary>'
-            + edge.history.slice().reverse().map(record => '<div class="tiandao-fact-text">第 ' + escapeHTML(record.roundRange || '?')
-                + ' 轮 · ' + escapeHTML(record.note.evidence) + '</div>').join('') + '</details></div>';
-    }).join('');
-    if (!edges.length) list.textContent = query ? '没有匹配的人物关系' : '暂无关系记录。开启人物关系档案后，新归档会记录关系变化。';
-    document.getElementById('tiandao_relationships_count').textContent = edges.length + ' 条 · ' + (relationshipPage + 1) + '/' + pages + ' 页';
-    document.getElementById('tiandao_relationships_prev').disabled = relationshipPage === 0;
-    document.getElementById('tiandao_relationships_next').disabled = relationshipPage >= pages - 1;
+    memoryData ||= getChatMemory();
+    const archive = planningMemory || getPlanningMemory(ctx, memoryData);
+    const relations = cachedBuildRelationshipIndex(getArchiveReadView(archive), memoryData.stateLedger?.characters || {}, {}, archive.archivePool);
+    const html = buildLedgerHtml(memoryData, undefined, { view: 'characters', relations, characterQuery: search.value });
+    if (html !== lastCharacterArchiveHtml || list !== lastCharacterArchiveList) {
+        const restore = captureLedgerDisclosureState(list, scope);
+        list.innerHTML = html;
+        restore();
+        lastCharacterArchiveHtml = html;
+        lastCharacterArchiveList = list;
+    }
+}
+
+function buildCharacterRelationships(index, name, characters, enabled) {
+    if (!index) return '';
+    const rows = projectRelationships(index, name);
+    if (!rows.length && !enabled) return '';
+    const lane = (label, items) => !items.length ? '' : '<div class="sw-relation-lane"><b>' + label + '</b>'
+        + items.map(({ states, status, audience, topic }) => {
+            const latest = states.at(-1);
+            const history = states.slice(0, -1);
+            return '<div class="sw-relation-state"><span>' + escapeHTML(topic) + '：<strong>' + escapeHTML(latest?.text || '') + '</strong></span>'
+                + ((latest?.status || status) === 'ended' ? ' · 已结束' : '')
+                + (history.length ? '<details><summary>关系历程 · ' + history.length + ' 条</summary><small>'
+                    + escapeHTML([...history, latest].filter(Boolean).map(state => state.text).join(' → ')) + '</small></details>' : '')
+                + (label === '私下关系' ? '<small>知情：' + escapeHTML(audience.knownBy.join('、') || '未明确') + '</small>' : '') + '</div>';
+        }).join('') + '</div>';
+    return '<section class="sw-character-relations" aria-label="人物关系"><strong>人物关系</strong>'
+        + (rows.length ? rows.map(({ target, public: open, private: limited }) => '<div class="tiandao-card-panel sw-relation-target">'
+            + (Object.hasOwn(characters, target.id)
+                ? '<button type="button" class="tiandao-btn tiandao-btn-sm" data-ledger-jump="' + escapeHTML(target.id) + '" title="查看对方视角">→ ' + escapeHTML(target.name) + '</button>'
+                : '<strong>→ ' + escapeHTML(target.name) + '</strong>')
+            + lane('公开关系', open) + lane('私下关系', limited) + '</div>').join('')
+            : '<small class="tiandao-field-caption">暂无明确的关系变化</small>') + '</section>';
 }
 
 let worldViewScope = '', worldPage = 0;
@@ -4983,17 +4954,9 @@ async function changeWorldDecision(id, decision) {
 }
 
 function bindWorldArchiveUI() {
-    const relationshipSearch = () => { relationshipPage = 0; scheduleArchiveSearch('relationships', renderRelationshipArchive); };
-    const relationshipPersonReset = () => {
-        const search = document.getElementById('tiandao_relationships_search');
-        if (search) search.value = '';
-        relationshipPage = 0;
-        renderRelationshipArchive();
-    };
-    document.getElementById('tiandao_relationships_search')?.addEventListener('input', relationshipSearch);
-    document.getElementById('tiandao_relationships_select')?.addEventListener('change', relationshipPersonReset);
-    document.getElementById('tiandao_relationships_prev')?.addEventListener('click', () => { relationshipPage--; renderRelationshipArchive(); });
-    document.getElementById('tiandao_relationships_next')?.addEventListener('click', () => { relationshipPage++; renderRelationshipArchive(); });
+    document.getElementById('tiandao_characters_search')?.addEventListener('input', () => {
+        scheduleArchiveSearch('characters', renderCharacterArchive);
+    });
     const worldSearch = () => { worldPage = 0; scheduleArchiveSearch('world', renderWorldStory); };
     const worldReset = () => { worldPage = 0; renderWorldStory(); };
     document.getElementById('tiandao_world_search')?.addEventListener('input', worldSearch);
@@ -5656,7 +5619,8 @@ function ledgerFactCandidates(ctx, memoryData) {
 // 只切换已生成的卡片，目录滚动、物品展开和正在阅读的依据均留在原处。
 function selectLedgerCharacter(root, name, compare, jump) {
     const cards = [...root.querySelectorAll('[data-ledger-card]')];
-    const selected = cards.find(card => card.dataset.ledgerCard === (name || ledgerSelection));
+    const selected = cards.find(card => card.dataset.ledgerCard === (name || ledgerSelection))
+        || (!name ? cards.find(card => !card.hidden) : null);
     if (!selected) return;
     const body = document.getElementById('tiandao_widget_body');
     const bodyScroll = body?.scrollTop;
@@ -5925,18 +5889,22 @@ function buildLedgerHtml(memoryData, freshness = getLedgerFreshness(memoryData),
     }
     const delta = ledgerChanges(memoryData, entries, normalizedTodos);
     if (entries.length < 2) ledgerCompare = false;
+    const query = String(options.characterQuery || '').trim().normalize('NFKC').toLowerCase();
+    const matchingEntries = query ? entries.filter(([name, info]) =>
+        [name, info.canonicalName, ...(info.aliases || [])].some(term => typeof term === 'string' && term.normalize('NFKC').toLowerCase().includes(query))) : entries;
+    const visibleSelection = matchingEntries.some(([name]) => name === ledgerSelection) ? ledgerSelection : matchingEntries[0]?.[0];
     const directory = [false, true].map(away => {
-        const group = entries.filter(([, info]) => (info.present === false) === away);
+        const group = matchingEntries.filter(([, info]) => (info.present === false) === away);
         if (!group.length) return '';
         return `<div class="sw-ledger-group"><strong>${away ? '暂离场' : '当前在场'} · ${group.length}</strong>
-            ${group.map(([name, info]) => `<button type="button" data-ledger-person="${escapeHTML(name)}" aria-pressed="${ledgerSelection === name}">
+            ${group.map(([name, info]) => `<button type="button" data-ledger-person="${escapeHTML(name)}" aria-pressed="${visibleSelection === name}">
                 <b>${escapeHTML(characterDisplayName(name, info))}</b>
                 ${delta.changes.has(name) ? '<span class="sw-ledger-tag">变动</span>' : ''}
                 <small>${escapeHTML(info.location || '未知位置')}${away && info.lastSeenRound ? ` · R${escapeHTML(info.lastSeenRound)}` : ''}</small>
             </button>`).join('')}</div>`;
     }).join('');
 
-    for (const [name, info] of entries) {
+    for (const [name, info] of options.view === "overview" ? [] : matchingEntries) {
         const inventoryItems = Array.isArray(info.inventory) ? info.inventory : [];
         const placedItems = Array.isArray(info.placedItems) ? info.placedItems : [];
         const removedItems = Array.isArray(info.removedItemsLock) ? info.removedItemsLock : [];
@@ -6028,7 +5996,7 @@ function buildLedgerHtml(memoryData, freshness = getLedgerFreshness(memoryData),
             + escapeHTML([note.time, note.location, note.activity].filter(Boolean).join(' · ')) + '</div>').join('');
         const actionLabel = away ? '最后记录的行动' : '当前行动';
         const initial = escapeHTML(Array.from(String(displayName || "?"))[0] || "?");
-        const selected = ledgerSelection === name;
+        const selected = visibleSelection === name;
         const key = `${chatKey}::${name}`;
         const characterExpanded = !expandedCharacterCards.has(`collapsed:${key}`);
         const bodyId = `tiandao-char-body-${charCards.length}`;
@@ -6057,9 +6025,7 @@ function buildLedgerHtml(memoryData, freshness = getLedgerFreshness(memoryData),
                 <div id="${bodyId}" class="tiandao-char-body" ${characterExpanded ? "" : "hidden"}>
                     ${aliasHtml}
                     ${info.addressing ? `<div class="tiandao-char-alias">称呼：${escapeHTML(info.addressing)}</div>` : ''}
-                    <div class="sw-ledger-heading"><strong>当前姿态与位置</strong>
-                        ${settings.relationshipMemory ? '<button type="button" class="tiandao-btn tiandao-btn-sm" data-character-relations="' + escapeHTML(name) + '">查看人物关系</button>' : ''}
-                    </div>
+                    <div class="sw-ledger-heading"><strong>当前姿态与位置</strong></div>
                     <div class="sw-ledger-fields">
                         <div class="tiandao-char-prop"><b>所在位置</b>: ${escapeHTML(info.location || '未知位置')}${info.locationRound ? ` · R${escapeHTML(info.locationRound)}` : ''}</div>
                         <div class="tiandao-char-prop"><b>当前穿着</b>: ${escapeHTML(formatWearText(appearance.wear) || "未记录")}</div>
@@ -6071,6 +6037,7 @@ function buildLedgerHtml(memoryData, freshness = getLedgerFreshness(memoryData),
                     ${viewHtml}
                     ${worldProgressHtml}
                     ${characterTodosHtml}
+                    ${buildCharacterRelationships(options.relations, name, chars, settings.relationshipMemory)}
                     ${growthHtml}
                 </div>
             </div>
@@ -6078,11 +6045,11 @@ function buildLedgerHtml(memoryData, freshness = getLedgerFreshness(memoryData),
     }
 
     const todoPanel = buildLedgerTodoList(normalizedTodos, chars, memoryBusy, delta);
-    const selectedIndex = entries.findIndex(([name]) => name === ledgerSelection);
+    const selectedIndex = matchingEntries.findIndex(([name]) => name === visibleSelection);
     if (selectedIndex > 0) charCards.unshift(...charCards.splice(selectedIndex, 1));
     const range = delta.from ? `R${delta.from} → R${delta.round}` : delta.round ? `R${delta.round}` : '尚未同步';
     const changes = delta.count ? ` · ${delta.count} 项变化` : delta.from ? ' · 无变动' : '';
-    return `<section class="sw-ledger-overview" aria-label="总览">
+    const overview = `<section class="sw-ledger-overview" aria-label="总览">
         <div class="sw-ledger-heading sw-ledger-banner">
             <span class="sw-ledger-tag">${escapeHTML(range + changes)}</span>
             <span title="快照故事时间"><i class="fa-regular fa-clock" aria-hidden="true"></i> ${delta.oldTime ? `<s>${escapeHTML(delta.oldTime)}</s> → ` : ''}<strong>${escapeHTML(delta.time)}</strong></span>
@@ -6096,14 +6063,16 @@ function buildLedgerHtml(memoryData, freshness = getLedgerFreshness(memoryData),
             <div class="sw-ledger-stack">${buildLedgerChangesHtml(delta, chars)}</div>
             <div class="sw-ledger-stack">${buildLedgerReviews(records, ledgerFactCandidates(ctx, memoryData), memoryBusy)}${todoPanel}</div>
         </div>
-    </section>
-    <section class="sw-ledger-characters" aria-label="人物账本">${entries.length ? `
+    </section>`;
+    const characters = `
+    <section class="sw-ledger-characters" aria-label="人物账本">${matchingEntries.length ? `
         <aside class="sw-ledger-directory" aria-label="人物名录">${directory}</aside>
         <div class="sw-ledger-stack">
-            <div class="sw-ledger-heading"><strong>人物账本 · ${entries.length}</strong>
+            <div class="sw-ledger-heading"><strong>人物账本 · ${matchingEntries.length}</strong>
                 ${entries.length > 1 ? `<button type="button" class="tiandao-btn tiandao-btn-sm" data-ledger-compare aria-pressed="${ledgerCompare}">${ledgerCompare ? '单人详情' : '多人对照'}</button>` : ''}</div>
             <div class="sw-ledger-stack">${charCards.join('')}</div>
-        </div>` : '<div class="tiandao-empty-hint">暂无重要人物记录</div>'}</section>`;
+        </div>` : '<div class="tiandao-empty-hint">' + (query ? '没有匹配的人物' : '暂无重要人物记录') + '</div>'}</section>`;
+    return options.view === 'overview' ? overview : options.view === 'characters' ? characters : overview + characters;
 }
 
 async function deleteLedgerItem(characterName, itemKind, itemIndex, button = null) {
@@ -7455,7 +7424,7 @@ function bindSettingsUI() {
     bindCheck('tiandao_relationship_memory', 'relationshipMemory', () => {
         invalidateActiveSummaryWork('人物关系开关已变更');
         refreshPromptInjection('', { allowNetwork: false }).catch(() => {});
-        renderRelationshipArchive();
+        renderCharacterArchive();
     });
     bindInput('tiandao_world_mode', 'worldMode', false, () => {
         settings.worldMode = resolveWorldMode(settings);

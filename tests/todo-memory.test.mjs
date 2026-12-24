@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
     applyTodoChanges, isTodoActive, isTodoInvolved, isTodoKnown, mergeTodoList,
-    normalizeTodoList, pruneExpiredCompletedTodos, validateTodo,
+    normalizeTodoList, pruneExpiredCompletedTodos, validateTodo, expireTodosByStoryTime,
 } from '../todo-memory.js';
 import {
     applyStateChanges, buildChatMessageFingerprint, buildInjectedMemoryPrompt, buildNarrativeStoryView,
@@ -173,6 +173,21 @@ test('模型补丁严格验证整个批次，非法条目或互斥操作不会�
         assert.throws(() => applyTodoChanges(previous, patch, 3));
         assert.deepEqual(previous, before);
     }
+});
+
+test('只有可比较的明确故事时间越过期限才自动失效', () => {
+    const items = normalizeTodoList([
+        { id: 'past', text: '送信', due: '第3天' },
+        { id: 'same', text: '会合', due: '第4天' },
+        { id: 'relative', text: '回信', due: '尽快' },
+        { id: 'other-calendar', text: '取物', due: '2026-05-01' },
+    ]);
+    const expired = expireTodosByStoryTime(items, '第4天');
+    assert.equal(expired.find(todo => todo.id === 'past').status, 'expired');
+    assert.equal(expired.find(todo => todo.id === 'same').status, undefined);
+    assert.equal(expired.find(todo => todo.id === 'relative').status, undefined);
+    assert.equal(expired.find(todo => todo.id === 'other-calendar').status, undefined);
+    assert.deepEqual(expireTodosByStoryTime(items, '未知时间'), items);
 });
 
 function change(ledger, changes, round) {

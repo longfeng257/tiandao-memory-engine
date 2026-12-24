@@ -19,7 +19,6 @@ export function buildWidgetMarkup() {
                 </div>
                 <div class="tiandao-segmented-control" role="tablist" aria-label="溯微主导航">
                     <button type="button" id="tiandao_tab_ledger_btn" class="tiandao-segment-btn active" role="tab" aria-label="总览" aria-controls="tiandao_tab_ledger_content" aria-selected="true" tabindex="0"><i class="fa-solid fa-book-bookmark" aria-hidden="true"></i><span>总览</span></button>
-                    <button type="button" id="tiandao_tab_characters_btn" class="tiandao-segment-btn" role="tab" aria-label="人物" aria-controls="tiandao_tab_ledger_content" aria-selected="false" tabindex="-1"><i class="fa-solid fa-user-group" aria-hidden="true"></i><span>人物</span></button>
                     <button type="button" id="tiandao_tab_archive_btn" class="tiandao-segment-btn" role="tab" aria-label="档案" aria-controls="tiandao_tab_archive_content" aria-selected="false" tabindex="-1"><i class="fa-solid fa-compass" aria-hidden="true"></i><span>档案</span><span id="tiandao_review_count" class="tiandao-nav-count" hidden></span></button>
                     <button type="button" id="tiandao_tab_story_btn" class="tiandao-segment-btn" role="tab" aria-label="剧情" aria-controls="tiandao_tab_story_content" aria-selected="false" tabindex="-1"><i class="fa-solid fa-scroll" aria-hidden="true"></i><span>剧情</span></button>
                     <button type="button" id="tiandao_tab_debug_btn" class="tiandao-segment-btn" role="tab" aria-label="诊断" aria-controls="tiandao_tab_debug_content" aria-selected="false" tabindex="-1"><i class="fa-solid fa-wave-square" aria-hidden="true"></i><span>诊断</span></button>
@@ -58,7 +57,7 @@ export function buildWidgetMarkup() {
             </div>
             <div id="tiandao_widget_body" class="tiandao-card-body">
                 <!-- Tab 1: 状态看板 -->
-                <div id="tiandao_tab_ledger_content" data-view="ledger" class="tiandao-tab-page" role="tabpanel" aria-labelledby="tiandao_tab_ledger_btn">
+                <div id="tiandao_tab_ledger_content" class="tiandao-tab-page" role="tabpanel" aria-labelledby="tiandao_tab_ledger_btn">
                     <div id="tiandao_widget_body_inner" class="tiandao-ledger-list">
                         <!-- 动态内容 -->
                     </div>
@@ -172,7 +171,7 @@ export function buildWidgetMarkup() {
                     </div>
                     <nav class="tiandao-bookmarks" role="tablist" aria-label="档案分卷书签">
                         <button type="button" role="tab" id="tiandao_book_places" aria-controls="tiandao_places_panel" class="tiandao-bookmark active" aria-selected="true" tabindex="0">地点</button>
-                        <button type="button" role="tab" id="tiandao_book_relationships" aria-controls="tiandao_relationships_panel" class="tiandao-bookmark" aria-selected="false" tabindex="-1">关系</button>
+                        <button type="button" role="tab" id="tiandao_book_characters" aria-controls="tiandao_characters_panel" class="tiandao-bookmark" aria-selected="false" tabindex="-1">人物</button>
                         <button type="button" role="tab" id="tiandao_book_world" aria-controls="tiandao_world_panel" class="tiandao-bookmark" aria-selected="false" tabindex="-1">支线</button>
                         <button type="button" role="tab" id="tiandao_book_narrative" aria-controls="tiandao_narrative_panel" class="tiandao-bookmark" aria-selected="false" tabindex="-1">脉络</button>
                         <button type="button" role="tab" id="tiandao_book_facts" aria-controls="tiandao_facts_panel" class="tiandao-bookmark" aria-selected="false" tabindex="-1">事实</button>
@@ -189,16 +188,10 @@ export function buildWidgetMarkup() {
                             <button type="button" id="tiandao_places_next" class="tiandao-btn tiandao-btn-sm">下一页</button>
                         </div>
                     </section>
-                    <section class="tiandao-story-operations" id="tiandao_relationships_panel" role="tabpanel" aria-labelledby="tiandao_book_relationships" hidden>
-                        <h3 class="tiandao-book-heading"><span class="tiandao-sec-mark" aria-hidden="true"></span><span class="tiandao-sec-title">人物关系</span></h3>
-                        <input id="tiandao_relationships_search" type="search" class="tiandao-input tiandao-full-width" aria-label="搜索人物、关系、事项或依据" placeholder="搜索人物、关系、事项或依据" />
-                        <select id="tiandao_relationships_select" class="tiandao-select tiandao-full-width" aria-label="选择人物"></select>
-                        <div id="tiandao_relationships_list"></div>
-                        <div class="tiandao-action-grid">
-                            <button type="button" id="tiandao_relationships_prev" class="tiandao-btn tiandao-btn-sm">上一页</button>
-                            <span id="tiandao_relationships_count" class="tiandao-field-caption" role="status"></span>
-                            <button type="button" id="tiandao_relationships_next" class="tiandao-btn tiandao-btn-sm">下一页</button>
-                        </div>
+                    <section class="tiandao-story-operations" id="tiandao_characters_panel" role="tabpanel" aria-labelledby="tiandao_book_characters" hidden>
+                        <h3 class="tiandao-book-heading"><span class="tiandao-sec-mark" aria-hidden="true"></span><span class="tiandao-sec-title">人物档案</span></h3>
+                        <input id="tiandao_characters_search" type="search" class="tiandao-input tiandao-full-width" aria-label="搜索人物姓名或别名" aria-controls="tiandao_characters_list" placeholder="搜索人物姓名或别名" />
+                        <div id="tiandao_characters_list"></div>
                     </section>
                     <section class="tiandao-story-operations" id="tiandao_world_panel" role="tabpanel" aria-labelledby="tiandao_book_world" hidden>
                         <h3 class="tiandao-book-heading"><span class="tiandao-sec-mark" aria-hidden="true"></span><span class="tiandao-sec-title">幕后支线</span></h3>

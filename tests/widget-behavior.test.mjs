@@ -1953,7 +1953,8 @@ test('ledger directory selection and comparison survive refresh and reset on cha
     const html = h.api.buildLedgerHtml(memory);
     assert.match(html, /当前在场 · 1[\s\S]*暂离场 · 1/);
     assert.match(html, /data-ledger-card="引路人" hidden/);
-    assert.match(html, /data-character-relations="引路人"/);
+    assert.match(html, /data-ledger-person="引路人"/);
+    assert.doesNotMatch(html, /data-character-relations=/);
     h.nodes.set('tiandao_widget_body', { scrollTop: 50 });
     const cards = ['旅人', '引路人'].map(name => ({ dataset: { ledgerCard: name }, parentElement: { prepend() {} },
         querySelector: () => ({ getAttribute: () => 'true' }) }));

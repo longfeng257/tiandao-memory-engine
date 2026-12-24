@@ -43,7 +43,7 @@ test('an unterminated hidden block fails closed through the end of the source', 
 
 test('public relationship and place records cannot be attested by private-only quotations', () => {
     const source = '公开：阿绫在集市对沈舟说“我信你”。<private>阿绫背地里认定沈舟是卧底。</private>';
-    const relation = { from: '阿绫', to: '沈舟', kind: 'attitude', topic: '信任', status: 'active',
+    const relation = { from: '阿绫', to: '沈舟', kind: 'attitude', topic: '信任', state: '信任', status: 'active',
         visibility: 'public', knownBy: ['阿绫'], evidence: '阿绫背地里认定沈舟是卧底。' };
     assert.deepEqual(normalizeRelationNotes([relation], { sourceText: source, fromModel: true,
         characters: { 阿绫: {}, 沈舟: {} } }), []);

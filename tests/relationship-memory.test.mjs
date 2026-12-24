@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { buildRelationshipIndex, normalizeRelationNotes, outgoingRelationships, recallRelationships, relationshipHints } from '../relationship-memory.js';
+import { buildRelationshipIndex, normalizeRelationNotes, outgoingRelationships, projectRelationships, recallRelationships, relationshipHints } from '../relationship-memory.js';
 import { createEmptyMemoryData, DEFAULT_SETTINGS, summarizeSingleTurn, rollbackMemoryFromMessageIndex } from '../memory-engine.js';
 import { createMemoryBackup, parseMemoryBackup } from '../memory-backup.js';
 import { buildChatHistoryReplacement } from '../history-builder.js';
@@ -75,6 +75,30 @@ test('private aliases never activate public recall and private reverse evidence 
     assert.doesNotMatch(hints + JSON.stringify(result), /沈舟的密名|知情人|隐秘敌意|私密原文|沈舟 → 阿绫/);
 });
 
+test('semantic projection groups targets, separates privacy, deduplicates successive states, and excludes legacy action records', () => {
+    const publicFriend = { ...friend, topic: '信任', evidence: '阿绫信任沈舟。' };
+    const repeated = { ...publicFriend, evidence: '阿绫仍然信任沈舟。' };
+    const privateCurrent = { ...publicFriend, visibility: 'limited', knownBy: ['阿绫'], evidence: '阿绫私下仍信任沈舟。' };
+    const records = [publicFriend, repeated, privateCurrent, note({ kind: 'debt' }), note({ kind: 'promise', topic: '守约' })];
+    const projection = projectRelationships(buildRelationshipIndex([entry(1, ...records)], characters), '阿绫');
+    assert.equal(projection.length, 1);
+    assert.equal(projection[0].target.id, '沈舟');
+    assert.equal(projection[0].public.length, 1);
+    assert.equal(projection[0].private.length, 1);
+    assert.deepEqual(projection[0].public[0].states.map(state => state.text), ['信任']);
+    assert.deepEqual(projection[0].private[0].audience, { visibility: 'limited', knownBy: ['阿绫'] });
+    assert.ok(projection.flatMap(group => [...group.public, ...group.private]).every(item => !['debt', 'promise'].includes(item.kind)));
+    assert.deepEqual(projectRelationships(buildRelationshipIndex([entry(1, publicFriend)], characters), '不存在'), []);
+});
+
+test('new model extraction rejects debt and promise while legacy records remain readable', () => {
+    const legacy = [note(), note({ kind: 'promise', topic: '守约' })];
+    assert.deepEqual(normalizeRelationNotes(legacy, { fromModel: true }), []);
+    const index = buildRelationshipIndex([entry(1, ...legacy)], characters);
+    assert.equal(outgoingRelationships(index, '阿绫').length, 2);
+    assert.deepEqual(projectRelationships(index, '阿绫'), []);
+});
+
 test('both endpoints find directed debts with separate topics and complete change history', () => {
     const index = buildRelationshipIndex([entry(1, note(), note({ topic: '银钱' })), entry(3, note({ status: 'ended', evidence: '阿绫当众将铜印还给沈舟。' }))], characters);
     assert.equal(index.people.get('沈舟').edges.length, 2);
@@ -120,14 +144,14 @@ test('relationship extraction uses the same L0 request and rejects unquoted opti
     const calls = [];
     t.mock.method(globalThis, 'fetch', async (_url, options) => {
         calls.push(JSON.parse(options.body));
-        return new Response(JSON.stringify({ choices: [{ message: { content: JSON.stringify({ l0_summary: note().evidence, keywords: [],
-            relationNotes: [note(), note({ evidence: '虚构关系' })], stateUpdate: { version: 1, baseRound: 0, changes: {} } }) } }] }));
+        return new Response(JSON.stringify({ choices: [{ message: { content: JSON.stringify({ l0_summary: friend.evidence, keywords: [],
+            relationNotes: [friend, note(), { ...friend, evidence: '虚构关系' }], stateUpdate: { version: 1, baseRound: 0, changes: {} } }) } }] }));
     });
     for (const stateUpdateMode of ['with_summary', 'independent', 'main_response']) {
         const memory = createEmptyMemoryData();
         await summarizeSingleTurn({ ...DEFAULT_SETTINGS, relationshipMemory: true, stateUpdateMode, apiUrl: 'https://fixture.invalid/v1', apiKey: 'fixture', model: 'test' }, memory,
-            { roundNumber: 1, startMessageId: 0, endMessageId: 1, dialogueText: note().evidence, shouldCommit: () => true });
-        assert.deepEqual(memory.archivePool[0].relationNotes, [note()]);
+            { roundNumber: 1, startMessageId: 0, endMessageId: 1, dialogueText: friend.evidence, shouldCommit: () => true });
+        assert.deepEqual(memory.archivePool[0].relationNotes, [friend]);
     }
     assert.equal(calls.length, 3);
     assert.ok(calls.every(call => {

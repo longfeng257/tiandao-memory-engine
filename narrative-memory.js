@@ -2,7 +2,7 @@ import { isGenericCharacterAlias } from './character-memory.js';
 import { compareTime } from './world-story.js';
 import { publicEvidenceText } from './evidence-view.js';
 
-// The L0 is the only persistent source. Hints and recall have independent, per-request budgets.
+// Current sources are state archives. Old L0 notes remain readable for historical display.
 const MAX_NOTES = 12;
 const MAX_HINTS = 6;
 const MAX_HITS = 6;

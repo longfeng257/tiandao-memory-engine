@@ -14,6 +14,12 @@ function fixture(archive) {
     const memory = createEmptyMemoryData();
     memory.archivePool = archive;
     memory.levels[0] = [];
+    Object.defineProperty(memory, 'stateSync', { configurable: true, enumerable: true, get: () => ({
+        archives: archive.filter(item => item.narrativeNotes?.length && !item.legacyFixture).map(item => ({
+            version: 1, startMessageId: item.startMessageId, endMessageId: item.endMessageId,
+            roundRange: item.roundRange, signature: item.id, processed: ['narrativeNotes'], narrativeNotes: item.narrativeNotes,
+        })),
+    }) });
     return memory;
 }
 async function search(memory, query, generationEnd = Infinity, topK = 20) {
@@ -71,6 +77,11 @@ for (const channel of channels) {
         assert.ok(!(await search(memory, channel.query, 8)).ids.includes('round-1'));
     });
 }
+
+test('legacy L0 narrative association does not promote a summary', async () => {
+    const memory = fixture([row(1, '商队沿着山路出发。', { narrativeNotes: [clue()], legacyFixture: true })]);
+    assert.deepEqual((await search(memory, '铜印')).ids, []);
+});
 
 test('an in-place private narrative edit invalidates a previously public retrieval association', async () => {
     const note = clue(), memory = fixture([row(1, '商队沿着山路出发。', { narrativeNotes: [note] })]);

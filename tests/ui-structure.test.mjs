@@ -30,11 +30,12 @@ test("dashboard is focused on story state while diagnostics have their own tab",
     assert.match(indexSource, /id="tiandao_injection_preview"/);
 });
 
-test("main navigation has six compact, accessible tabs in one row", () => {
-    for (const id of ["tiandao_tab_ledger_btn", "tiandao_tab_characters_btn", "tiandao_tab_archive_btn", "tiandao_tab_story_btn", "tiandao_tab_debug_btn", "tiandao_tab_settings_btn"]) {
+test("main navigation has five compact, accessible tabs in one row", () => {
+    for (const id of ["tiandao_tab_ledger_btn", "tiandao_tab_archive_btn", "tiandao_tab_story_btn", "tiandao_tab_debug_btn", "tiandao_tab_settings_btn"]) {
         assert.match(indexSource, new RegExp(`id="${id}"[^>]*aria-label="[^"]+"`));
     }
-    assert.match(styleSource, /grid-template-columns:\s*repeat\(6,\s*minmax\(0,\s*1fr\)\)/);
+    assert.doesNotMatch(indexSource, /tiandao_tab_characters_btn/);
+    assert.match(styleSource, /grid-template-columns:\s*repeat\(5,\s*minmax\(0,\s*1fr\)\)/);
 });
 
 test("story browsing controls are grouped separately from batch operations", () => {
@@ -766,7 +767,7 @@ test("long-chat hot paths reuse normalized memory and cap raw scanning", () => {
 test('ledger render cache includes freshness even when stored state is unchanged', () => {
     assert.match(indexSource, /const ledgerFreshness = getLedgerFreshness\(memoryData\)/);
     assert.match(indexSource, /ledgerRenderKey = [^\n]*JSON\.stringify\(ledgerFreshness\)/);
-    assert.match(indexSource, /bodyInner\.innerHTML = buildLedgerHtml\(memoryData, ledgerFreshness, \{ includeFreshness: false \}\)/);
+    assert.match(indexSource, /bodyInner\.innerHTML = buildLedgerHtml\(memoryData, ledgerFreshness, \{ includeFreshness: false, view: "overview" \}\)/);
     assert.match(styleSource, /\.tiandao-ledger-freshness\.is-stale/);
     assert.match(indexSource, /eventTypes\.USER_MESSAGE_RENDERED, \(\) => \{[\s\S]{0,240}updateFloatingWidgetUI\(\)/);
 });

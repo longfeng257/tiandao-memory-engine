@@ -124,11 +124,11 @@ test("tab arrows, Home/End and click keep one tab stop and exactly one panel vis
     check(0);
 });
 
-test('overview and characters share a panel without hiding the selected view', async () => {
+test('main tabs each reveal only their own panel', async () => {
     const { element, node, ui } = harness();
     const list = element();
-    const ledger = node('ledger'), archive = node('archive');
-    const tabs = [ledger, ledger, archive].map(panel => {
+    const panels = ['ledger', 'archive', 'story'].map(id => node(id));
+    const tabs = panels.map(panel => {
         const tab = element();
         tab.setAttribute('role', 'tab');
         tab.setAttribute('aria-controls', panel.id);
@@ -138,9 +138,8 @@ test('overview and characters share a panel without hiding the selected view', a
     ui.bindWidgetTabs(list);
     for (const selected of [0, 1, 2, 0]) {
         await tabs[selected].fire('click');
-        assert.equal(ledger.hidden, selected === 2);
-        assert.equal(archive.hidden, selected !== 2);
-        assert.equal(tabs[selected].getAttribute('aria-selected'), 'true');
+        assert.deepEqual(panels.map(panel => panel.hidden), panels.map((_, i) => i !== selected));
+        assert.deepEqual(tabs.map(tab => tab.getAttribute('aria-selected')), tabs.map((_, i) => String(i === selected)));
     }
 });
 
@@ -333,7 +332,7 @@ test('main and nested tabs restore independent positions after layout clamps the
         return tabs;
     };
     const main = group([['tiandao_tab_ledger_btn', 'overview'], ['tiandao_tab_archive_btn', 'archive'], ['tiandao_tab_settings_btn', 'settings']]);
-    const archive = group([['tiandao_book_places', 'places'], ['tiandao_book_relationships', 'relationships']]);
+    const archive = group([['tiandao_book_places', 'places'], ['tiandao_book_characters', 'characters']]);
     const settings = group([['tiandao_settings_run_tab', 'run'], ['tiandao_settings_data_tab', 'data']]);
     document.querySelector = selector => (selector.includes('.tiandao-bookmarks') ? archive
         : selector.includes('.tiandao-subtabs') ? settings : main).find(tab => tab.getAttribute('aria-selected') === 'true');

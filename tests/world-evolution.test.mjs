@@ -225,7 +225,7 @@ test('summary requests wire world baseline goals, todos and public personality f
     assert.equal(requests.length, 1);
     const prompt = requests[0].messages.find(message => message.role === 'user').content;
     const payload = JSON.parse(prompt.split('【世界人物基准】\n')[1].split('\n')[0]);
-    assert.deepEqual(payload.factions, ['白鹭商会']);
+    assert.equal(payload.factions, undefined); // An old L0 does not register a current faction.
     assert.deepEqual(payload.offstage[0].goals, [{ thread: '修船', ...goal }]);
     assert.deepEqual(payload.offstage[0].todos, [{ text: '清点旧船木料', due: '第4天' }]);
     assert.deepEqual(payload.offstage[0].personality, [{ dimension: 'cognition', state: '公开核实后再动工' }]);

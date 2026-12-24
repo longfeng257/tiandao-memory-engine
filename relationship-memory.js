@@ -5,18 +5,25 @@ export const RELATION_KINDS = Object.freeze({ debt: '债务', promise: '承诺',
     family: '亲属', allegiance: '隶属', other: '其他关系' });
 
 export const RELATION_EXTRACTION_RULE = [
-    '人物关系档案开启。relationNotes 数组按剧情顺序记录已成立或明确改变的关系。没有变化时返回 []。',
-    '每项格式 {"from":"主体","to":"对象","kind":"debt","topic":"铜印","status":"active","visibility":"limited","knownBy":["明确知情者"],"evidence":"逐字原文短句"}。',
-    'from 是主体，to 是对象，均用本段正文出现的人名或独有旧称。债务从欠债人指向债主，归还后沿用相同方向。承诺从许诺者指向对象，态度从持有者指向对象。',
-    '每项只记单向关系。甲视乙为朋友、乙视甲为敌人可同时成立，分别记为甲→乙、乙→甲两条 attitude。禁止自动复制反向关系，只有原文明示反向事实才另记。变化或结束只作用于该方向的该事项。',
-    'kind 取 debt、promise、attitude、family、allegiance 或 other。topic 用稳定简短的事项名，同一对人的两笔债各用具体物件，信任程度的变化沿用同一主题。status 取 active 或 ended，明确还清、解除时写 ended。',
-    '每个方向独立判断 visibility 和 knownBy，禁止沿用反向的知情范围。只有原文明确为公开信息才标 public。私下承诺、单方心事、限定知情范围或公开性不明一律标 limited。knownBy 只列明确亲历、听见或得知的人，对象和玩家不自动知情，未知可留空。',
-    '逐字引用本段中直接证明该项变化的短句（每项最多 200 字，每段最多 32 项）。不把心理猜测、假设、传闻或署名当作关系证据。私密内容仅进限定记录，不写进公共摘要、公开关系或其证据。',
+    '人物关系档案开启。relationNotes 数组按剧情顺序记录有依据的语义关系或其明确转变。没有变化时返回 []。',
+    '每项格式 {"from":"主体","to":"对象","kind":"attitude","topic":"信任","state":"有点信任","status":"active","visibility":"limited","knownBy":["明确知情者"],"evidence":"逐字原文短句"}。',
+    '只记录人物之间已成立的语义关系：态度/信任、亲属、隶属、明确的其他关系。债务、承诺、一次性帮助/冲突/交谈、动作、任务、物品往来不属于关系档案。from 是关系持有者，to 是对象。',
+    '每项只记单向关系。甲信任乙、乙戒备甲可同时成立，分别记为甲→乙、乙→甲。禁止自动复制反向关系，只有原文明示反向事实才另记。变化或结束只作用于该方向的该关系。',
+    'kind 取 attitude、family、allegiance 或 other。topic 用稳定简短的关系面向，同一方向同一面向沿用同一主题。state 写 1–28 字的关系状态，例如陌生人、朋友、知心好友、家人、敌视、有点好感；不要复述原文或写具体动作。status 取 active 或 ended，只有关系明确解除时写 ended。',
+    '每个方向独立判断 visibility 和 knownBy，禁止沿用反向的知情范围。只有原文明确为公开信息才标 public。私下心事、限定知情范围或公开性不明一律标 limited。knownBy 只列明确亲历、听见或得知的人，对象和玩家不自动知情，未知可留空。',
+    '逐字引用本段中直接证明该项关系或变化的短句（每项最多 200 字，每段最多 32 项）。不把心理猜测、假设、传闻或署名当作关系证据。私密内容仅进限定记录，不写进公共摘要、公开关系或其证据。',
 ].join('\n');
 
 const fold = text => text.trim().normalize('NFKC').toLowerCase();
 const plainText = (value, limit) => typeof value === 'string' && Boolean(value.trim())
     && value.trim().length <= limit && !/[<>\u0000-\u001f]/u.test(value.trim());
+const actionLabel = /亲吻|接吻|唇吻|拥吻|舌吻|牵手|拥抱|抚摸|上床|借走|归还|许诺|答应|击打/u;
+const semanticLabel = /知心好友|挚友|好朋友|好友|朋友|陌生人|熟人|家人|亲人|亲属|兄妹|姐弟|兄弟|姐妹|父女|父子|母女|母子|夫妻|恋人|伴侣|师徒|同伴|盟友|敌人|敌对|敌视|有点好感|好感|信赖|不信任|信任|戒备|依赖|亲近|疏远|爱慕|暗恋|厌恶|轻蔑|尊敬|敬重|忠诚|效忠|隶属|绝交/u;
+const validState = value => plainText(value, 28) && !actionLabel.test(value) && !/[。；！？]/u.test(value);
+function legacyState(note) {
+    if (actionLabel.test(note.topic)) return '';
+    return note.evidence.match(semanticLabel)?.[0] || '';
+}
 const usableName = value => plainText(value, 100) && !isGenericCharacterAlias(value)
     && !/^(?:我|你|他|她|对方|自己|玩家|旁白|user|char|character|__proto__|constructor|prototype)$/i.test(value.trim());
 
@@ -42,7 +49,7 @@ function personKey(owners, name) {
     return matches.size === 1 ? matches.values().next().value : null;
 }
 
-export function normalizeRelationNotes(value, { sourceText, publicText, characters, strict = false, fromModel = false } = {}) {
+export function normalizeRelationNotes(value, { sourceText, publicText, characters, strict = false, fromModel = false, allowLegacyKinds = false } = {}) {
     const invalid = () => { if (strict) throw Error('人物关系档案格式无效'); };
     if (!Array.isArray(value) || value.length > 32) { invalid(); return []; }
     const owners = characterNames(characters), notes = [];
@@ -51,6 +58,9 @@ export function normalizeRelationNotes(value, { sourceText, publicText, characte
             || !plainText(raw.topic, 80) || !plainText(raw.evidence, 200) || !['active', 'ended'].includes(raw.status)
             || !['public', 'limited'].includes(raw.visibility) || !Array.isArray(raw.knownBy) || raw.knownBy.length > 16
             || !raw.knownBy.every(usableName)) { invalid(); continue; }
+        if (fromModel && !allowLegacyKinds && (['debt', 'promise'].includes(raw.kind) || actionLabel.test(raw.topic)
+            || (raw.state === undefined ? !legacyState(raw) : !validState(raw.state)))) continue;
+        if (raw.state !== undefined && !validState(raw.state)) { invalid(); continue; }
         const from = raw.from.trim(), to = raw.to.trim(), evidence = raw.evidence.trim();
         const knownBy = [...new Set(raw.knownBy.map(name => name.trim()))];
         const evidenceSource = sourceText === undefined ? undefined
@@ -62,7 +72,7 @@ export function normalizeRelationNotes(value, { sourceText, publicText, characte
         const toKey = fromModel || raw.toKey === undefined ? personKey(owners, to) : raw.toKey;
         if (!plainText(fromKey, 200) || !plainText(toKey, 200) || fold(fromKey) === fold(toKey) || fold(from) === fold(to)) { invalid(); continue; }
         notes.push({ from, to, fromKey, toKey, kind: raw.kind, topic: raw.topic.trim(), status: raw.status,
-            visibility: raw.visibility, knownBy, evidence });
+            visibility: raw.visibility, knownBy, evidence, ...(raw.state === undefined ? {} : { state: raw.state.trim() }) });
     }
     return notes;
 }
@@ -133,6 +143,46 @@ export function buildRelationshipIndex(archive, characters = {}, { generationEnd
     return { people, edges, owners, publicNames };
 }
 
+// Player-facing semantic projection. Legacy action/debt/promise records remain available via outgoingRelationships,
+// but are intentionally absent here. Limited records stay in a separate private bucket with their exact audience.
+export function projectRelationships(index, personId) {
+    if (typeof personId !== 'string' || !personId.trim()) return [];
+    const id = index.people.has(personId) ? personId : personKey(index.owners, personId);
+    const person = index.people.get(id);
+    if (!person) return [];
+    const groups = new Map();
+    for (const edge of person.outgoing) {
+        if (edge.source !== 'archive' || !['attitude', 'family', 'allegiance', 'other'].includes(edge.latest.note.kind)) continue;
+        const note = edge.latest.note;
+        if (!groups.has(edge.to.id)) groups.set(edge.to.id, { target: { id: edge.to.id, name: edge.to.name }, public: [], private: [] });
+        const buckets = new Set(edge.history.map(record => record.note.visibility === 'public' ? 'public'
+            : record.note.visibility === 'limited' ? 'private' : null).filter(Boolean));
+        for (const bucket of buckets) {
+            const states = [];
+            for (const record of edge.history) {
+                const current = record.note;
+                if (current.visibility !== bucketVisibility(bucket)) continue;
+                const text = current.state || legacyState(current);
+                if (!text) continue;
+                const previous = states.at(-1);
+                if (!previous || previous.text !== text || previous.status !== current.status) {
+                    states.push({ text, status: current.status, audience: { visibility: current.visibility,
+                        knownBy: Array.isArray(current.knownBy) ? current.knownBy.slice() : [] },
+                    roundRange: record.roundRange || '' });
+                }
+            }
+            if (!states.length) continue;
+            const latest = states.at(-1);
+            groups.get(edge.to.id)[bucket].push({ from: { id: edge.from.id, name: edge.from.name }, to: { id: edge.to.id, name: edge.to.name },
+                kind: note.kind, topic: note.topic, status: latest.status, states, audience: { ...latest.audience,
+                    knownBy: latest.audience.knownBy.slice() } });
+        }
+    }
+    return [...groups.values()].filter(group => group.public.length || group.private.length);
+}
+
+const bucketVisibility = bucket => bucket === 'public' ? 'public' : 'limited';
+
 // Archive UI only: includes limited notes and optional growth. Never use this for prompt injection.
 export function outgoingRelationships(index, personId) {
     if (typeof personId !== 'string' || !personId.trim()) return [];
@@ -162,8 +212,9 @@ function mentionedPeople(index, text) {
 export function recallRelationships(index, query) {
     const matches = mentionedPeople(index, query), hits = [];
     for (const edge of index.edges.values()) {
-        const { latest } = edge;
-        if (edge.source !== 'archive' || latest.note.visibility !== 'public') continue;
+        const latest = ['attitude', 'family', 'allegiance', 'other'].includes(edge.latest.note.kind)
+            ? edge.history.findLast(record => record.note.visibility === 'public') : edge.latest;
+        if (!latest || edge.source !== 'archive' || latest.note.visibility !== 'public') continue;
         const names = [matches.get(edge.from.id), matches.get(edge.to.id)].filter(Boolean);
         if (names.length) hits.push({ ...latest, names });
     }

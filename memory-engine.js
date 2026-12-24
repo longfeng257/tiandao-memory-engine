@@ -2,7 +2,7 @@ import { normalizeFarHistory, trimFarHistoryFromRound, invalidateFarHistoryRange
 import { parseStoryTime } from './story-clock.js';
 import { buildEvidenceView, containsPublicEvidence } from './evidence-view.js';
 import { buildSourceProvenance } from './source-provenance.js';
-import { buildLiveArchiveSource, normalizeLiveArchiveSource, getArchiveReadView, planArchiveExtraction, checkArchiveFields } from './live-archive.js';
+import { buildArchiveStateInstruction, buildLiveArchiveSource, normalizeLiveArchiveSource, getArchiveReadView, planArchiveExtraction, checkArchiveFields } from './live-archive.js';
 import { selectLexicalArchiveCandidates } from './archive-retrieval-index.js';
 import { cachedNarrativeGroups, cachedRecallNarrative, cachedBuildPlaceAtlas, cachedBuildRelationshipIndex } from './archive-index-cache.js';
 import { recallPlaces } from './place-memory.js';
@@ -10,7 +10,7 @@ import { extractionContext, extractionFacts, EXTRACTION_SCOPE_RULE } from './ext
 import { normalizeLongTermFacts, normalizeFactVectors, getActiveFacts, applyFactChanges, validateFactChanges, revokeFactSource, reconcileFactSourcesAfterDeletion, buildFactExtractionInstruction, buildFactSource, stageFactCandidates } from "./long-term-memory.js";
 export { getActiveFacts, applyFactChanges, validateFactChanges, factSignature, buildFactSource, editFact, deleteFact, mergeFactSources, revokeFactSource, stageFactCandidates } from "./long-term-memory.js";
 import { cleanMessageText, createPromptTextReader, isStoryMessage } from "./host-prompt.js";
-import { NARRATIVE_EXTRACTION_RULE, narrativeHints, normalizeNarrativeNotes, narrativeGroups } from './narrative-memory.js';
+import { narrativeHints, normalizeNarrativeNotes, narrativeGroups } from './narrative-memory.js';
 import { PLACE_EXTRACTION_RULE, normalizePlaceNotes, placeArchiveHints } from './place-memory.js';
 import { RELATION_EXTRACTION_RULE, normalizeRelationNotes, relationshipHints } from './relationship-memory.js';
 import { resolveWorldMode, worldExtractionRule, normalizeWorldNotes, normalizeWorldDecisions, worldStoryHints, worldStoryBaseline, worldStoryRecords, hasTimeJump } from './world-story.js';
@@ -69,7 +69,7 @@ export {
 
 import { CHARACTER_MEMORY_RULES, CHARACTER_CONTINUITY_RULES, normalizeCharacterMemory, normalizeGrowth, normalizeGrowthRemovals, mergeGrowth, formatGrowthRecall, shouldTrackCharacter, formatCharacterGrowth, rebaseGrowthStorage, isGenericCharacterAlias, characterDisplayName } from "./character-memory.js";
 export { formatCharacterGrowth, formatGrowthTimeline, characterDisplayName } from "./character-memory.js";
-import { normalizeTodoList, pruneExpiredCompletedTodos, mergeTodoList, applyTodoChanges, isTodoActive, isTodoKnown, isTodoInvolved, validateTodo } from './todo-memory.js';
+import { normalizeTodoList, pruneExpiredCompletedTodos, mergeTodoList, applyTodoChanges, isTodoActive, isTodoKnown, isTodoInvolved, validateTodo, expireTodosByStoryTime } from './todo-memory.js';
 export { normalizeTodoList, pruneExpiredCompletedTodos, mergeTodoList, isTodoActive, isTodoKnown, isTodoInvolved };
 export { collectHostBackgroundContext, recordActivatedWorldInfo, clearActivatedWorldInfo } from './host-context.js';
 
@@ -749,7 +749,7 @@ export function applyStateChanges(previous, payload, roundNumber = 0, sourceText
     const todos = applyTodoChanges(resolveTodoPeople(previous.todosAndPromises, identityChars),
         { ...patch, todosAdd: resolveTodoPeople(patch.todosAdd, identityChars) }, roundNumber);
     const ledger = normalizeStateLedger({ ...previous, ...(patch.time !== undefined ? { time: patch.time } : {}),
-        characters: chars, todosAndPromises: todos });
+        characters: chars, todosAndPromises: expireTodosByStoryTime(todos, patch.time !== undefined ? patch.time : previous.time) });
     return reviewBodyChanges(previous, ledger, patch.characters, sourceText);
 }
 
@@ -3529,10 +3529,10 @@ export function mergeStateLedger(oldLedger, parsedLedger, roundNumber = 0, sourc
         ? next.characters
         : null;
     const identityChars = characterIdentityIndex(previousChars, nextChars);
-    const mergedTodos = mergeTodoList(
+    const mergedTodos = expireTodosByStoryTime(mergeTodoList(
         resolveTodoPeople(previous.todosAndPromises, identityChars),
         resolveTodoPeople(next.todosAndPromises, identityChars), roundNumber,
-    );
+    ), asString(next.time, asString(previous.time, '')));
 
     if (!nextChars) {
         return reviewBodyChanges(previous, {
@@ -3865,6 +3865,18 @@ ${dialogueText}
     if (settings.longTermMemory === true) systemPrompt += '\n' + buildFactExtractionInstruction();
     const archivePlan = planArchiveExtraction(settings, working.stateSync?.archives, startRound, currentRound,
         turnInfo.archiveRounds, dialogueText);
+    delete archivePlan.narrativeNotes;
+    const narrativeSettings = { narrativeMemory: !summaryOnly && !turnInfo.skipNarrativeArchive && settings.narrativeMemory === true };
+    const stateCursor = getStateLedgerCursor(working);
+    const narrativeStartRound = Math.max(startRound, stateCursor.round + 1);
+    const narrativeRounds = turnInfo.archiveRounds?.filter(row => row.round >= narrativeStartRound && row.round <= currentRound);
+    const narrativeEvidence = narrativeSettings.narrativeMemory && (narrativeStartRound === startRound || narrativeRounds?.length)
+        ? buildEvidenceView(narrativeRounds?.length ? narrativeRounds.flatMap(row => row.sources) : dialogueText, settings) : null;
+    if (narrativeEvidence) {
+        const field = incrementalState ? 'stateUpdate.archive' : 'stateLedger.archive';
+        systemPrompt += '\n' + buildArchiveStateInstruction(narrativeSettings, { archiveLocation: field + ' 对象' })
+            + '\n只在 ' + field + ' 返回 narrativeNotes，仅提取第 ' + narrativeStartRound + ' 至 ' + currentRound + ' 轮变化。';
+    }
     const archiveFields = Object.keys(archivePlan);
     if (archiveFields.length) systemPrompt += '\n档案同步字段：' + JSON.stringify(Object.fromEntries(archiveFields.map(field => [field, []])))
         + '。以上数组与 l0_summary 同级，必须在根 JSON 返回每个启用字段；检查后没有变化返回空数组，不要省略字段。';
@@ -3879,10 +3891,10 @@ ${dialogueText}
         systemPrompt += '\n' + RELATION_EXTRACTION_RULE;
         userPrompt += relationshipHints(turnInfo.placeArchive ?? getArchiveReadView(working, startMessageId - 1), stateInputLedger.characters, dialogueText, startMessageId);
     }
-    const narrativeArchive = turnInfo.placeArchive ?? getArchiveReadView(working, startMessageId - 1);
+    const narrativeArchive = (turnInfo.placeArchive ?? getArchiveReadView(working, startMessageId - 1))
+        .filter(entry => entry.stateArchiveSource);
     const narrativeMemory = settings.narrativeMemory === true;
-    if (archivePlan.narrativeNotes) {
-        systemPrompt += '\n' + NARRATIVE_EXTRACTION_RULE;
+    if (narrativeEvidence) {
         userPrompt += narrativeHints(narrativeArchive, stripStateUpdateBlocks(dialogueText), startMessageId, { storyTime: stateInputLedger.time });
     }
     const worldMode = resolveWorldMode(settings);
@@ -3896,10 +3908,10 @@ ${dialogueText}
         const worldLedger = timeIntervalState.ledger;
         userPrompt += worldStoryBaseline(worldLedger.characters, registeredFactions, {
             todosAndPromises: worldLedger.todosAndPromises,
-            records: worldStoryRecords(narrativeArchive, startMessageId - 1),
+            records: worldStoryRecords(turnInfo.placeArchive ?? getArchiveReadView(working, startMessageId - 1), startMessageId - 1),
             includePersonality: true,
             storyTime: worldLedger.time,
-        }) + worldStoryHints(narrativeArchive, startMessageId, { dialogue: stripStateUpdateBlocks(dialogueText), storyTime: worldLedger.time });
+        }) + worldStoryHints(turnInfo.placeArchive ?? getArchiveReadView(working, startMessageId - 1), startMessageId, { dialogue: stripStateUpdateBlocks(dialogueText), storyTime: worldLedger.time });
     }
     if (settings.longTermMemory === true) userPrompt += '\n【归档时点已知长期事实（仅作去重和更正依据，不能照抄为新证据）】\n'
         + JSON.stringify(extractionFacts(getActiveFacts(factWorking, { generationEnd: endMessageId }).filter(fact => fact.visibility !== 'private'), promptContext).map(({ id, text, subjects, storyTime, visibility }) => ({ id, text, subjects, storyTime, visibility })));
@@ -4034,8 +4046,14 @@ ${dialogueText}
     const summaryState = parsedStateUpdate ? applyStateChanges(stateInputLedger, parsedStateUpdate, currentRound, growthSource(turnInfo))
         : (!summaryOnly && parsed.stateLedger ? mergeStateLedger(stateInputLedger, parsed.stateLedger, currentRound, growthSource(turnInfo)) : stateSource.ledger);
     const hasStateUpdate = !summaryOnly && Boolean(parsedStateUpdate || parsed.stateLedger);
+    const narrativeSource = hasStateUpdate && narrativeEvidence ? buildLiveArchiveSource(parsedStateUpdate || parsed.stateLedger,
+        narrativeSettings, { sourceText: narrativeEvidence.text, publicText: narrativeEvidence.publicText,
+            startMessageId: Math.max(startMessageId, stateCursor.endMessageId + 1), endMessageId,
+            roundRange: narrativeStartRound === currentRound ? String(currentRound) : narrativeStartRound + '-' + currentRound,
+            characters: summaryState.characters, storyTime: summaryState.time, signature: turnInfo.sourceFingerprint }) : null;
     if (hasStateUpdate) {
-        if (splitState) recordStateLedger(working, { endMessageId, roundNumber: currentRound, sourceFingerprint: turnInfo.sourceFingerprint }, summaryState);
+        if (splitState || narrativeSource) recordStateLedger(working, { endMessageId, roundNumber: currentRound,
+            sourceFingerprint: turnInfo.sourceFingerprint, archiveSource: narrativeSource }, summaryState);
         else working.stateLedger = summaryState;
     }
     const stateCutoff = hasStateUpdate
@@ -4049,7 +4067,8 @@ ${dialogueText}
     const archiveBase = previousArchived ? resolveStateLedgerAfterEntry(working, previousArchived) : previousStateLedger;
     const stateDelta = isStateKeyframe ? null : buildCurrentStateDelta(archiveBase || previousStateLedger, summaryState);
     const { processed, ...archiveNotes } = checkArchiveFields(parsed, settings, archivePlan, {
-        characters: summaryState.characters, storyTime: summaryState.time, allowWorldSimulation, factions: registeredFactions,
+        characters: summaryState.characters, storyTime: summaryState.time, allowWorldSimulation, factions: [...registeredFactions, ...(narrativeSource?.narrativeNotes || [])
+            .filter(note => note.kind === 'faction' && note.visibility === 'public').map(note => note.name)],
     });
     const l0Entry = {
         id: `L0_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
@@ -4062,7 +4081,7 @@ ${dialogueText}
         ...(processed.length ? { archiveProcessed: processed } : {}),
         ...archiveNotes,
         timestamp: Date.now(),
-        ...(splitState ? { stateMessageId: stateCutoff.endMessageId, stateRound: stateCutoff.round } : {}),
+        ...((splitState || narrativeSource) ? { stateMessageId: stateCutoff.endMessageId, stateRound: stateCutoff.round } : {}),
         // 每 20 轮保存完整关键帧，其余轮次只保存相对上一轮的状态差异。
         ...(isStateKeyframe
             ? { postStateSnapshot: deepClone(summaryState) }

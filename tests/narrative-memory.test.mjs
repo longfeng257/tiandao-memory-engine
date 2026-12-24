@@ -4,6 +4,7 @@ import { createEmptyMemoryData, DEFAULT_SETTINGS, normalizeMemoryData, rollbackM
 import { createMemoryBackup, parseMemoryBackup } from '../memory-backup.js';
 import { narrativeGroups, narrativeHints, normalizeNarrativeNotes, recallNarrative } from '../narrative-memory.js';
 import { buildChatHistoryReplacement } from '../history-builder.js';
+import { getArchiveReadView } from '../live-archive.js';
 import { mergeGrowth } from '../character-memory.js';
 
 const clue = (extra = {}) => ({ kind: 'clue', name: '铜钱', topic: '纹路', state: '刻有鸟纹', status: 'active',
@@ -58,10 +59,12 @@ test('同一总结请求提取脉络与独立势力，存储、备份、召回�
     const requests = [];
     const evidence = '漕帮在白鹭渡设立会馆。';
     const faction = clue({ kind: 'faction', name: '漕帮', topic: '驻地', tags: [], state: '会馆迁至白鹭渡', evidence });
-    const payload = { l0_summary: evidence, keywords: [], narrativeNotes: [clue(), faction, clue({ evidence: '不在原文' })],
+    const notes = [clue(), faction, clue({ evidence: '不在原文' })];
+    const payload = { l0_summary: evidence, keywords: [], narrativeNotes: [clue({ state: '不应存入根字段' })],
         worldNotes: [{ actorType: 'faction', actor: '漕帮', thread: '设馆', activity: '会馆开门', location: '白鹭渡', time: '第一天',
             stage: 'resolved', kind: 'observed', impact: 'routine', visibility: 'observable', observable: evidence, evidence }],
-        stateLedger: { time: '第一天', characters: {} }, stateUpdate: { version: 1, baseRound: 0, changes: {} } };
+        stateLedger: { time: '第一天', characters: {}, archive: { narrativeNotes: notes } },
+        stateUpdate: { version: 1, baseRound: 0, changes: {}, archive: { narrativeNotes: notes } } };
     t.mock.method(globalThis, 'fetch', async (_, options) => {
         requests.push(JSON.parse(options.body));
         return new Response(JSON.stringify({ choices: [{ message: { content: JSON.stringify(payload) } }] }));
@@ -71,19 +74,26 @@ test('同一总结请求提取脉络与独立势力，存储、备份、召回�
         await summarizeSingleTurn({ ...DEFAULT_SETTINGS, stateUpdateMode, narrativeMemory: true, worldMode: 'routine',
             apiUrl: 'https://fixture.invalid/v1', apiKey: 'fixture', model: 'test', summaryRetryCount: 0 }, memory,
         { roundNumber: 1, startMessageId: 0, endMessageId: 1, dialogueText: clue().evidence + evidence, shouldCommit: () => true });
-        assert.match(requests.at(-1).messages[0].content, /narrativeNotes/);
+        const prompt = requests.at(-1).messages[0].content;
         const saved = normalizeMemoryData(memory).archivePool[0];
-        assert.deepEqual(saved.narrativeNotes, [clue(), faction]);
+        assert.equal(saved.narrativeNotes, undefined);
+        if (stateUpdateMode === 'main_response') {
+            assert.doesNotMatch(prompt, /narrativeNotes/);
+            assert.equal(memory.stateSync, null);
+            continue;
+        }
+        assert.match(prompt, stateUpdateMode === 'independent' ? /stateUpdate.archive/ : /stateLedger.archive/);
+        assert.deepEqual(getArchiveReadView(memory).flatMap(item => item.narrativeNotes || []), [clue(), faction]);
         assert.equal(saved.worldNotes[0].actorType, 'faction');
         const backup = JSON.stringify(createMemoryBackup(memory, 'fixture', 123));
         const restored = parseMemoryBackup(backup, 'fixture').memory;
-        assert.deepEqual(restored.archivePool[0].narrativeNotes, saved.narrativeNotes);
+        assert.deepEqual(getArchiveReadView(restored).flatMap(item => item.narrativeNotes || []), [clue(), faction]);
         const chat = [...story(1), { is_user: true, mes: '去白鹭渡看看。' }];
         assert.match(byKind(assemble(restored, chat), 'narrative'), /漕帮/);
         assert.equal(byKind(assemble(restored, chat, { narrativeMemory: false }), 'narrative'), '');
         assert.equal(byKind(assemble(restored, chat.slice(0, 2), {}, { generationType: 'continue' }), 'narrative'), '');
         rollbackMemoryFromMessageIndex(restored, 1);
-        assert.equal(narrativeGroups(restored.archivePool).length, 0);
+        assert.equal(narrativeGroups(getArchiveReadView(restored)).length, 0);
     }
     assert.equal(requests.length, 3);
 });

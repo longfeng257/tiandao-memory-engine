@@ -8,7 +8,7 @@ import { formatRemovedItem, formatWearText, getStateLedgerAtMessage, getStateLed
 import { buildPlaceAtlas } from './place-memory.js';
 import { worldStoryRecords } from './world-story.js';
 
-const categories = { ...insightCategories, clue: '线索', chapter: '自然篇章', faction: '势力', experience: '个人经历与知情范围', compare: '今昔对照' };
+const categories = { ...insightCategories, clue: '线索', chapter: '自然篇章', faction: '势力', experience: '个人经历与知情范围', compare: '今昔对照', legacy: '旧 L0 脉络' };
 const entities = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
 const escape = value => String(value ?? '').replace(/[&<>"']/g, ch => entities[ch]);
 const fold = value => String(value ?? '').trim().normalize('NFKC').toLowerCase();
@@ -202,6 +202,7 @@ function categorySelect(kind, page, pages) {
 }
 
 const hints = {
+    legacy: '旧 L0 留存记录，仅供查阅，不作为当前状态或剧情召回。',
     graph: '箭头从主体指向对象。点人物聚焦。', chronicle: '按故事时间排列，时间不明时保留归档顺序。',
     check: '仅提示疑点，请对照两侧依据。不会自动修改。',
     compare: '仅对照留存记录。支线推演单列，不能据此认定人物知情或地点现状。',
@@ -218,9 +219,17 @@ export function renderNarrativeView(memory, { query = '', category = 'clue', ena
     const [key, pageNumber] = String(category).split(':');
     const kind = Object.hasOwn(categories, key) ? key : 'clue';
     const archivePool = Array.isArray(memory?.archivePool) ? memory.archivePool : [];
-    const data = { ...memory, archivePool };
+    const legacy = archivePool.filter(entry => !entry.stateArchiveSource && entry.narrativeNotes?.length);
+    const current = archivePool.map(entry => {
+        if (!entry.legacyNarrative || !entry.narrativeNotes) return entry;
+        const { narrativeNotes, ...rest } = entry;
+        return rest;
+    });
+    const data = { ...memory, archivePool: current };
     const projection = Object.hasOwn(insightCategories, kind) ? archiveInsights(data, kind, { person, scene })
-        : { cards: kind === 'compare' ? comparisonCards(data) : narrativeCards(archivePool, kind) };
+        : { cards: kind === 'compare' ? comparisonCards(data) : kind === 'legacy'
+            ? ['clue', 'chapter', 'faction', 'experience'].flatMap(key => narrativeCards(legacy, key))
+            : narrativeCards(current, kind) };
     const search = fold(query);
     const { count, segments } = segmentsFor(projection.cards, search, kind);
     const { items, page, pages } = paginateArchive(segments, Number(pageNumber) - 1);

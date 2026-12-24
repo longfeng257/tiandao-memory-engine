@@ -107,7 +107,7 @@ export const CURRENT_CHARACTER_STATE_RULES = [
 ].join('\n');
 
 export const GROWTH_TRANSITION_RULE = '沿用同一维度和 key，state 只写改变后的结果，before 只填有依据的旧状态，trigger 写转折事件，time 写原文明示的剧情时间，evidence 必须逐字摘取本段正文的连续原文短句，不用概述或旧证据。每项必填布尔 turningPoint，仅原文明示长期决定、明确转折或确立人生阶段/存在事实时为 true；单次表现填 false，只记暂态迹象。后续独立原文再次支持时沿用相同 state 和 key 并提供新引文，由插件判定稳定，不生成 phase、signal、support 或 history。可以动摇、退步或反复。单纯亲疏变化归人物关系，只有影响本人长期判断与行为的变化才记入成长。';
-export const TODO_RULES = '每件约定只写一次，ownerId 为主责人的账本键，participantIds 只列共同参与者，awareIds 只列额外知情者。counterparty 为约定对象，due 为明确期限，source 为简短依据。不默认玩家参与或知情，不用发言署名推测归属。未明确的字段用空字符串或空数组。私下约定不要写入公共摘要。';
+export const TODO_RULES = '只记录需要跨轮跟进、且原文明示的承诺或约定；普通意图、设想、建议、询问、未回应的要求、日常计划和仅有未决状态都不是承诺，不建待办。承诺须写成可判断完成的动作，保留明确主责、对象及原文期限；不得把故事截止时间改写成现实时间。ownerId 为主责人的账本键，participantIds 只列明确共同参与者，awareIds 只列明确额外知情者。不默认玩家参与或知情，不用发言署名推测归属。只有剧情时间与明确期限可按同一可比较格式确认已过期时才标记 expired；时间不可解析、历法不同或只有“尽快/之后”等相对表达时保留待办，不猜测过期。未明确的字段用空字符串或空数组。私下约定不要写入公共摘要。';
 
 export function buildStateUpdateInstruction(baseRound = 0, mainResponse = false, archiveSettings = null, archiveOptions = {}) {
     const payload = { version: 1, baseRound, changes: {

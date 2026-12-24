@@ -21,7 +21,7 @@ export function enabledArchiveCategories(settings = {}) {
         : resolveWorldMode(settings) !== 'off');
 }
 
-export function buildArchiveStateInstruction(settings = {}, { allowWorldSimulation = false } = {}) {
+export function buildArchiveStateInstruction(settings = {}, { allowWorldSimulation = false, archiveLocation = '与 changes 同级的 archive 对象' } = {}) {
     const enabled = enabledArchiveCategories(settings);
     if (!enabled.length) return '';
     const rules = [];
@@ -32,7 +32,7 @@ export function buildArchiveStateInstruction(settings = {}, { allowWorldSimulati
         rules.push(worldExtractionRule(resolveWorldMode(settings), { narrativeMemory: settings.narrativeMemory === true }));
         if (!allowWorldSimulation) rules.push('本次只读取已发生的正文变化，worldNotes 仅返回 kind=observed，不生成 kind=proposed。');
     }
-    rules.push('这些类别跟随本次状态请求检查，所有档案数组只放在与 changes 同级的 archive 对象内。每个启用字段都必须返回数组；检查后无变化返回空数组。证据必须来自本次剧情原文，不能用状态输出、旧档案或设定补造依据。人物知情范围、私密性和方向性沿用各类别规则。');
+    rules.push('这些类别跟随本次状态请求检查，所有档案数组只放在' + archiveLocation + '内。每个启用字段都必须返回数组；检查后无变化返回空数组。证据必须来自本次剧情原文，不能用状态输出、旧档案或设定补造依据。人物知情范围、私密性和方向性沿用各类别规则。');
     return rules.join('\n');
 }
 
@@ -140,15 +140,27 @@ export function liveArchiveId(source) {
 
 function noteIdentity(field, note) {
     if (field === 'placeNotes') return [note.kind, note.name, note.region, note.thread, note.state, note.evidence];
-    if (field === 'relationNotes') return [note.fromKey || note.from, note.toKey || note.to, note.kind, note.topic, note.status, note.evidence];
+    if (field === 'relationNotes') return [note.fromKey || note.from, note.toKey || note.to, note.kind, note.topic, note.status, note.visibility, note.knownBy, note.state, note.evidence];
     if (field === 'narrativeNotes') return [note.kind, note.name, note.topic, note.state, note.status, note.evidence];
     return [note.actorType, note.actor, note.thread, note.kind, note.activity, note.evidence];
 }
 
+const withoutLegacyNarrative = new WeakMap();
+
 /** Read-only projection shared by archive consumers. It never participates in L0 coverage or merges. */
-export function getArchiveReadView(memory, generationEnd = Infinity) {
+export function getArchiveReadView(memory, generationEnd = Infinity, { includeLegacyNarrative = false } = {}) {
     const entries = (memory?.archivePool || []).filter(item => item?.level === 0
-        && Number.isSafeInteger(item.endMessageId) && item.endMessageId <= generationEnd);
+        && Number.isSafeInteger(item.endMessageId) && item.endMessageId <= generationEnd)
+        .map(item => {
+            if (!item.narrativeNotes) return item;
+            if (includeLegacyNarrative) return { ...item, legacyNarrative: true };
+            const { narrativeNotes, ...current } = item;
+            const previous = withoutLegacyNarrative.get(item);
+            if (previous && Object.keys(previous).length === Object.keys(current).length
+                && Object.keys(current).every(key => Object.hasOwn(previous, key) && previous[key] === current[key])) return previous;
+            withoutLegacyNarrative.set(item, current);
+            return current;
+        });
     const stateArchives = [...(memory?.stateSync?.archives || []), ...(memory?.stateSync?.entries || []).flatMap(state => state.archiveSource ? [state.archiveSource] : [])];
     if (!stateArchives.length) return entries;
     // Both collections are normally chronological. Only compare with real overlapping L0s,
@@ -166,6 +178,7 @@ export function getArchiveReadView(memory, generationEnd = Infinity) {
         const filtered = {};
         for (const field of [...source.processed, ...(source.archiveIssues || [])]) {
             if (!source[field]?.length) continue;
+            if (field === 'narrativeNotes') { filtered[field] = source[field]; continue; }
             const identities = new Set();
             for (let i = first; i < summaries.length && summaries[i].startMessageId <= source.startMessageId; i++) {
                 const item = summaries[i];

@@ -82,7 +82,7 @@ function harness(count = 2) {
             runFactVectorSync, scheduleFactVectorSync, extractHistoryFacts, retryPendingSummarySave, getPendingSummarySave,
             resummarizeRoundInPlace, requestSummaryTaskStop, renderLongTermFacts, bindLongTermFactsUI,
             changeLongTermFact, registerMemoryEvents, memoryOperationBusy, bindSettingsUI, renderPlaceArchive,
-            renderNarrativeArchive, renderRelationshipArchive, renderWorldStory, changeWorldDecision, processSingleAiTurn, buildLedgerHtml,
+            renderNarrativeArchive, renderWorldStory, changeWorldDecision, processSingleAiTurn, buildLedgerHtml,
             pendingSaveCount: () => pendingSummarySaves.size + pendingStateSaves.size,
             confirm() { const ctx = getSTContext(); confirmedMemories.set(ctx.chatMetadata, clonePlainData(ctx.chatMetadata.tiandao_memory)); },
             invalidate() { invalidateActiveSummaryWork(); },
@@ -137,13 +137,22 @@ test('脉络面板绑定分类和搜索，切换聊天后清空搜索，开关�
     memory.archivePool.push({ id: 'dock', level: 0, roundRange: '1', startMessageId: 0, endMessageId: 1, text: '旧事',
         narrativeNotes: [{ kind: 'faction', name: '漕帮', topic: '驻地', state: '在南港', status: 'active', people: [],
             places: ['南港'], tags: [], evidence: '漕帮驻扎在南港。', visibility: 'public' }] });
+    engine.recordStateLedger(memory, { endMessageId: 3, roundNumber: 2, archiveSource: { version: 1, startMessageId: 2,
+        endMessageId: 3, roundRange: '2', signature: 'state-current', processed: ['narrativeNotes'],
+        narrativeNotes: [{ kind: 'faction', name: '盐帮', topic: '驻地', state: '迁至白鹭渡', status: 'active', people: [],
+            places: ['白鹭渡'], tags: [], evidence: '盐帮迁至白鹭渡。', visibility: 'public' }] } }, memory.stateLedger);
     h.api.getChatMemory();
     h.api.renderNarrativeArchive();
-    const category = { id: 'td-narrative-category', value: 'faction', focus() {} };
+    const category = { id: 'td-narrative-category', value: 'legacy', focus() {} };
     h.nodes.set(category.id, category);
     listeners.get('narrative_list:change')({ target: category });
+    assert.match(node('narrative_list').innerHTML, /旧 L0 脉络/);
     assert.match(node('narrative_list').innerHTML, /漕帮/);
-    node('narrative_search').value = '白鹭渡';
+    category.value = 'faction';
+    listeners.get('narrative_list:change')({ target: category });
+    assert.match(node('narrative_list').innerHTML, /盐帮/);
+    assert.doesNotMatch(node('narrative_list').innerHTML, /漕帮/);
+    node('narrative_search').value = '青石巷';
     listeners.get('narrative_search:input')();
     await new Promise(resolve => setTimeout(resolve, 130));
     assert.match(node('narrative_list').innerHTML, /没有匹配/);
@@ -170,7 +179,7 @@ test('the opt-in place panel, preview and generation see only saved notes from t
     assert.equal(node('place_memory').checked, false);
     ctx.chat.at(-2).mes = '回渡口看看';
     const memory = ctx.chatMetadata.tiandao_memory;
-    const notes = Array.from({ length: 9 }, (_, i) => ({ name: '白鹭渡', region: '南港', aliases: ['旧渡口'],
+    const notes = Array.from({ length: 21 }, (_, i) => ({ name: '白鹭渡', region: '南港', aliases: ['旧渡口'],
         kind: 'event', people: ['沈舟'], evidence: '白鹭渡的旧事' + i, thread: '', visibility: 'public' }));
     memory.archivePool.push({ id: 'dock', level: 0, roundRange: '1', startMessageId: 0, endMessageId: 1, text: '当地旧事', placeNotes: notes });
     h.api.getChatMemory();
@@ -179,10 +188,10 @@ test('the opt-in place panel, preview and generation see only saved notes from t
     assert.equal(h.settings.placeMemory, true);
     h.api.renderPlaceArchive();
     assert.match(node('places_select').innerHTML, /南港 \/ 白鹭渡/);
-    assert.match(node('places_list').innerHTML, /第 1 轮.*沈舟/);
-    assert.equal(node('places_count').textContent, '9 条 · 1/2 页');
+    assert.match(node('places_list').innerHTML, /<details class="sw-place-history"/);
+    assert.equal(node('places_count').textContent, '21 条 · 历史 1/3 页');
     listeners.get('places_next:click')();
-    assert.equal(node('places_count').textContent, '9 条 · 2/2 页');
+    assert.equal(node('places_count').textContent, '21 条 · 历史 2/3 页');
     node('places_search').value = '不存在的地点';
     listeners.get('places_search:input')();
     await new Promise(resolve => setTimeout(resolve, 130));
@@ -190,7 +199,7 @@ test('the opt-in place panel, preview and generation see only saved notes from t
     memory.archivePool[0].placeNotes.at(-1).evidence = '尚未保存的改动';
     for (const opts of [{ allowNetwork: false }, { coreChat: ctx.chat }]) {
         const result = await h.api.refreshPromptInjection('', opts);
-        assert.match(result.text, /白鹭渡的旧事8/);
+        assert.match(result.text, /白鹭渡的旧事20/);
         assert.doesNotMatch(result.text, /尚未保存的改动/);
     }
     node('place_memory').checked = false;
@@ -228,7 +237,7 @@ test('地点检查进度与选中地点最近记录分开，空结果、缺项�
         roundRange: String(n), signature: String(n), processed: ['placeNotes'] }));
     memory.stateSync = { version: 1, base: { round: 12, endMessageId: 23 }, entries: [{ round: 15, endMessageId: 29 }], archives: sources };
     assert.equal(progress(), '地点已检查至第 15 轮 · 此地最近记录：第 10–12 轮');
-    assert.equal(h.nodes.get('tiandao_places_count').textContent, '1 条 · 1/1 页');
+    assert.equal(h.nodes.get('tiandao_places_count').textContent, '1 条');
     sources[1].processed = [];
     assert.match(progress(), /至第 13 轮（第 14 轮待同步）/);
     sources[1].archiveIssues = ['placeNotes'];
@@ -338,45 +347,50 @@ test('world mode selector, review buttons, saved-only preview and failed-save ro
     assert.equal(node('world_count').textContent, '0 条 · 1/1 页');
 });
 
-test('relationship UI supports endpoint lookup, paging, local recall and isolation across chats', async t => {
-    const h = harness(3), { node, listeners } = worldDOM(h), memory = h.current().chatMetadata.tiandao_memory;
-    const external = t.mock.method(globalThis, 'fetch', () => assert.fail('relationship lookup is local'));
-    const relationNotes = Array.from({ length: 9 }, (_, i) => ({ from: '阿绫', to: '沈舟', fromKey: '阿绫', toKey: '沈舟', kind: 'debt',
-        topic: '铜印' + i, status: 'active', visibility: i === 0 ? 'limited' : 'public', knownBy: ['阿绫'], evidence: '借走铜印' + i }));
-    memory.archivePool = [{ id: 'e1', level: 0, text: '旧关系', roundRange: '1', startMessageId: 0, endMessageId: 1, relationNotes }];
-    h.api.getChatMemory(); h.current().chat.at(-2).mes = '沈舟回来了吗';
-    node('relationship_memory').checked = true; listeners.get('relationship_memory:change')();
-    h.api.renderRelationshipArchive();
-    node('relationships_select').value = '沈舟'; listeners.get('relationships_select:change')();
-    assert.doesNotMatch(node('relationships_list').innerHTML, /阿绫 → 沈舟/);
-
-    node('relationships_select').value = '阿绫'; listeners.get('relationships_select:change')();
-    assert.match(node('relationships_list').innerHTML, /阿绫 → 沈舟/);
-    assert.match(node('relationships_list').innerHTML, /限定知情 · 阿绫/);
-    assert.equal(node('relationships_count').textContent, '9 条 · 1/2 页');
-    listeners.get('relationships_next:click')();
-    assert.equal(node('relationships_count').textContent, '9 条 · 2/2 页');
-    memory.archivePool[0].relationNotes[1].evidence = '未保存关系';
-    const preview = await h.api.refreshPromptInjection();
-    assert.match(preview.text, /借走铜印1/);
-    assert.doesNotMatch(preview.text, /借走铜印0|未保存关系/);
-    h.switchTo({ ...fixture(), chatId: 'other' }); h.api.renderRelationshipArchive();
-    assert.equal(node('relationships_select').innerHTML, '');
-    assert.equal(external.mock.callCount(), 0);
+test('character cards show projected relationship state without original evidence, including off-ledger people', () => {
+    const h = harness(2), memory = h.current().chatMetadata.tiandao_memory;
+    h.settings.relationshipMemory = true;
+    memory.stateLedger.characters.阿绫 = { canonicalName: '阿绫', aliases: [], importance: 'core' };
+    memory.archivePool = [
+        { id: 'e1', level: 0, text: '阿绫当众信任沈舟，私下戒备沈舟。', roundRange: '1', startMessageId: 0, endMessageId: 1,
+            relationNotes: [
+                { from: '阿绫', to: '沈舟', fromKey: '阿绫', toKey: '沈舟', kind: 'attitude', topic: '信任', status: 'active',
+                    visibility: 'public', knownBy: [], state: '逐渐建立信任', evidence: '阿绫当众信任沈舟' },
+                { from: '阿绫', to: '沈舟', fromKey: '阿绫', toKey: '沈舟', kind: 'attitude', topic: '戒备', status: 'ended',
+                    visibility: 'limited', knownBy: ['阿绫'], state: '已不再戒备', evidence: '私下戒备沈舟' },
+            ] },
+        { id: 'e2', level: 0, text: '阿绫仍然信任沈舟。', roundRange: '2', startMessageId: 2, endMessageId: 3,
+            relationNotes: [{ from: '阿绫', to: '沈舟', fromKey: '阿绫', toKey: '沈舟', kind: 'attitude', topic: '信任', status: 'active',
+                visibility: 'public', knownBy: [], state: '仍然信任', evidence: '阿绫仍然信任沈舟' }] },
+    ];
+    const data = h.api.getChatMemory();
+    const index = relationships.buildRelationshipIndex(memory.archivePool, data.stateLedger.characters);
+    const html = h.api.buildLedgerHtml(data, undefined, { view: 'characters', relations: index, characterQuery: '' });
+    assert.match(html, /人物关系/);
+    assert.match(html, /沈舟/);
+    assert.match(html, /信任：<strong>仍然信任/);
+    assert.match(html, /关系历程 · 1 条/);
+    assert.match(html, /私下关系/);
+    assert.match(html, /戒备：<strong>已不再戒备<\/strong>/);
+    assert.match(html, /· 已结束/);
+    assert.match(html, /知情：阿绫/);
+    assert.doesNotMatch(html, /阿绫当众信任沈舟|私下戒备沈舟|触发依据|约定以铜印为凭/);
+    assert.doesNotMatch(html, /约定以铜印为凭/);
 });
 
 test('unconfirmed identity aliases cannot activate relationship recall', async () => {
     const h = harness(2), memory = h.current().chatMetadata.tiandao_memory;
     h.settings.relationshipMemory = true;
     memory.stateLedger.characters.沈舟 = { canonicalName: '沈舟', aliases: [], importance: 'core' };
-    memory.archivePool = [{ id: 'e1', level: 0, text: '借物旧事', roundRange: '1', startMessageId: 0, endMessageId: 1,
-        relationNotes: [{ from: '阿绫', to: '沈舟', fromKey: '阿绫', toKey: '沈舟', kind: 'debt', topic: '铜印', status: 'active',
-            visibility: 'public', knownBy: [], evidence: '当众借走铜印' }] }];
+    memory.archivePool = [{ id: 'e1', level: 0, text: '阿绫当众信任沈舟。', roundRange: '1', startMessageId: 0, endMessageId: 1,
+        relationNotes: [{ from: '阿绫', to: '沈舟', fromKey: '阿绫', toKey: '沈舟', kind: 'attitude', topic: '信任', status: 'active',
+            visibility: 'public', knownBy: [], evidence: '阿绫当众信任沈舟' }] }];
     h.api.getChatMemory();
     memory.stateLedger.characters.沈舟.aliases.push('未保存的新身份');
     assert.doesNotMatch((await h.api.refreshPromptInjection('未保存的新身份')).text, /【人物关系/);
     assert.match((await h.api.refreshPromptInjection('沈舟')).text, /【人物关系/);
 });
+
 
 test('真实归档入口保留超过 200 人的账本，按需加载与备份不丢离场人物', async t => {
     const h = harness(1), memory = h.current().chatMetadata.tiandao_memory;
