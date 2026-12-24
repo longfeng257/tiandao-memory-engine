@@ -72,9 +72,13 @@ export function planArchiveExtraction(settings, archives, start, end, roundSourc
 
 export function checkArchiveFields(payload, settings, plan, context) {
     const result = {}, processed = [], issues = [];
+    const requiredFields = new Set(Array.isArray(context.requiredFields) ? context.requiredFields : []);
     for (const [field, evidence] of Object.entries(plan)) {
         const raw = payload?.[field];
-        if (raw === undefined) continue;
+        if (raw === undefined) {
+            if (requiredFields.has(field)) issues.push(field);
+            continue;
+        }
         if (!Array.isArray(raw)) { issues.push(field); continue; }
         try {
             const factions = [...(context.factions || []), ...(result.narrativeNotes || [])
@@ -85,16 +89,45 @@ export function checkArchiveFields(payload, settings, plan, context) {
             else issues.push(field);
         } catch { issues.push(field); }
     }
-    if (issues.length) result.archiveIssues = issues;
+    if (issues.length) result.archiveIssues = [...new Set(issues)];
     return { ...result, processed };
 }
 
+// Remove stale narrative data after a successful rebuild while preserving other archive categories.
+export function invalidateNarrativeArchiveRange(stateSync, startMessageId, endMessageId) {
+    if (!stateSync || !Number.isSafeInteger(startMessageId) || !Number.isSafeInteger(endMessageId)
+        || endMessageId < startMessageId) return false;
+    let changed = false;
+    const invalidate = source => {
+        if (!source || !Number.isSafeInteger(source.startMessageId) || !Number.isSafeInteger(source.endMessageId)
+            || source.endMessageId < startMessageId || source.startMessageId > endMessageId) return source;
+        const hasNarrative = source.processed?.includes('narrativeNotes')
+            || source.archiveIssues?.includes('narrativeNotes') || source.narrativeNotes?.length;
+        if (!hasNarrative) return source;
+        changed = true;
+        return { ...source,
+            processed: (source.processed || []).filter(field => field !== 'narrativeNotes'),
+            archiveIssues: [...new Set([...(source.archiveIssues || []).filter(field => field !== 'narrativeNotes'), 'narrativeNotes'])],
+            narrativeNotes: [],
+        };
+    };
+    if (Array.isArray(stateSync.archives)) stateSync.archives = stateSync.archives.map(invalidate);
+    if (Array.isArray(stateSync.entries)) {
+        stateSync.entries = stateSync.entries.map(entry => entry?.archiveSource
+            ? { ...entry, archiveSource: invalidate(entry.archiveSource) } : entry);
+    }
+    return changed;
+}
+
 export function buildLiveArchiveSource(payload, settings, context = {}) {
-    if (!isRecord(payload?.archive)) return null;
+    const requiredFields = Array.isArray(context.requiredFields)
+        ? context.requiredFields : settings.narrativeMemory === true ? ['narrativeNotes'] : [];
+    if (!isRecord(payload?.archive) && !requiredFields.length) return null;
     const sourceText = String(context.sourceText || '');
     const evidence = { text: sourceText, publicText: context.publicText ?? sourceText };
     const plan = Object.fromEntries(enabledArchiveCategories(settings).map(field => [field, evidence]));
-    const checked = checkArchiveFields(payload.archive, settings, plan, context);
+    const checked = checkArchiveFields(isRecord(payload?.archive) ? payload.archive : {}, settings, plan,
+        { ...context, requiredFields });
     if (!checked.processed.length && !checked.archiveIssues) return null;
     try {
         return normalizeLiveArchiveSource({ version: 1, startMessageId: context.startMessageId,

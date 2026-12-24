@@ -4050,7 +4050,8 @@ ${dialogueText}
         narrativeSettings, { sourceText: narrativeEvidence.text, publicText: narrativeEvidence.publicText,
             startMessageId: Math.max(startMessageId, stateCursor.endMessageId + 1), endMessageId,
             roundRange: narrativeStartRound === currentRound ? String(currentRound) : narrativeStartRound + '-' + currentRound,
-            characters: summaryState.characters, storyTime: summaryState.time, signature: turnInfo.sourceFingerprint }) : null;
+            characters: summaryState.characters, storyTime: summaryState.time, signature: turnInfo.sourceFingerprint,
+            requiredFields: ['narrativeNotes'] }) : null;
     if (hasStateUpdate) {
         if (splitState || narrativeSource) recordStateLedger(working, { endMessageId, roundNumber: currentRound,
             sourceFingerprint: turnInfo.sourceFingerprint, archiveSource: narrativeSource }, summaryState);

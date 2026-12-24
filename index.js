@@ -73,7 +73,7 @@ import { hostRoleplayNames } from './roleplay-context.js';
 import { clearDryRunPrompts, publishDryRunPrompts } from "./prompt-bridge.js";
 import { buildWidgetMarkup } from "./widget-template.js";
 import { normalizeNarrativeNotes } from './narrative-memory.js';
-import { buildLiveArchiveSource, getArchiveReadView, liveArchiveId } from './live-archive.js';
+import { buildLiveArchiveSource, getArchiveReadView, invalidateNarrativeArchiveRange, liveArchiveId } from './live-archive.js';
 import { buildEvidenceView } from './evidence-view.js';
 import { renderNarrativeView } from './narrative-view.js';
 import { paginateArchive } from "./archive-view-ui.js";
@@ -1788,6 +1788,9 @@ async function resummarizeRoundInPlace(
             .filter(note => note.kind === 'proposed' || resolveWorldMode(settings) === 'off');
         if (retained.length) replacement.worldNotes = [...retained, ...(replacement.worldNotes || [])];
         if (target.worldDecisions) replacement.worldDecisions = clonePlainData(target.worldDecisions);
+    }
+    if (memoryData.stateSync) {
+        invalidateNarrativeArchiveRange(memoryData.stateSync, groupStartMessageId, groupEndMessageId);
     }
     replaceL0Entry(memoryData, target, replacement);
     memoryData.longTermFacts = working.longTermFacts;

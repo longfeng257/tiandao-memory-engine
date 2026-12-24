@@ -8,7 +8,7 @@ import { createEmptyMemoryData, normalizeMemoryData, applyStateChanges, ensureLi
 import { readMainResponseState, stripStateUpdateBlocks, parseStateUpdateJson, buildStateUpdateInstruction, stripStateUpdateMessage } from '../state-protocol.js';
 import { preparePromptHistory } from '../host-prompt.js';
 import { buildChatHistoryReplacement } from '../history-builder.js';
-import { getArchiveReadView } from '../live-archive.js';
+import { getArchiveReadView, buildLiveArchiveSource, planArchiveExtraction, invalidateNarrativeArchiveRange } from '../live-archive.js';
 import { createMemoryBackup, parseMemoryBackup } from '../memory-backup.js';
 const SETTINGS = { ...DEFAULT_SETTINGS, apiUrl: 'https://example.invalid/v1', apiKey: 'test', model: 'test', enableRetrieval: false, useEmbeddingApi: false, summaryRetryCount: 0 };
 const patch = (changes = {}, baseRound = 0) => ({ version: 1, baseRound, changes });
@@ -367,6 +367,37 @@ test('live narrative status sources remain distinct from legacy L0 narrative his
     assert.equal(view.flatMap(item => item.narrativeNotes || []).length, 1);
     assert.equal(getArchiveReadView(memory, Infinity, { includeLegacyNarrative: true }).filter(item => item.legacyNarrative).length, 1);
     assert.equal(view.filter(item => item.stateArchiveSource).length, 1);
+});
+
+test('rebuilding a range invalidates only overlapping live narrative sources', () => {
+    const note = { kind: 'clue', name: '旧线索', topic: '旧状态', state: '已过期', status: 'active', people: [],
+        places: [], tags: [], evidence: '旧线索仍在。', visibility: 'public' };
+    const outsideNote = { ...note, name: '保留线索', evidence: '保留线索仍在。' };
+    const overlapping = { version: 1, startMessageId: 0, endMessageId: 1, roundRange: '1', signature: 'overlap',
+        processed: ['narrativeNotes', 'placeNotes'], narrativeNotes: [note], placeNotes: [] };
+    const outside = { version: 1, startMessageId: 2, endMessageId: 3, roundRange: '2', signature: 'outside',
+        processed: ['narrativeNotes'], narrativeNotes: [outsideNote] };
+    const memory = fixture();
+    memory.stateSync = { version: 1, base: { endMessageId: -1, round: 0, ledger: structuredClone(memory.stateLedger) },
+        entries: [{ endMessageId: 1, round: 1, archiveSource: overlapping }], archives: [overlapping, outside], lastError: null };
+    assert.equal(invalidateNarrativeArchiveRange(memory.stateSync, 0, 1), true);
+    assert.deepEqual(memory.stateSync.archives[0].narrativeNotes, []);
+    assert.deepEqual(memory.stateSync.archives[0].processed, ['placeNotes']);
+    assert.deepEqual(memory.stateSync.archives[0].archiveIssues, ['narrativeNotes']);
+    assert.deepEqual(memory.stateSync.entries[0].archiveSource.archiveIssues, ['narrativeNotes']);
+    assert.deepEqual(getArchiveReadView(memory).flatMap(item => item.narrativeNotes || []).map(item => item.name), ['保留线索']);
+});
+
+test('missing narrativeNotes becomes a repairable archive issue', () => {
+    const settings = { ...DEFAULT_SETTINGS, narrativeMemory: true };
+    const source = buildLiveArchiveSource({ changes: {} }, settings, {
+        sourceText: '甲继续前进。', publicText: '甲继续前进。', startMessageId: 0, endMessageId: 1,
+        roundRange: '1', signature: 'missing-narrative', requiredFields: ['narrativeNotes'],
+    });
+    assert.deepEqual(source.processed, []);
+    assert.deepEqual(source.archiveIssues, ['narrativeNotes']);
+    const plan = planArchiveExtraction(settings, [source], 1, 1, [{ round: 1, sources: ['甲继续前进。'] }], '甲继续前进。');
+    assert.deepEqual(plan.narrativeNotes.missing, [1]);
 });
 
 test('swiping a state-only round rolls state back even before the first grouped L0 exists', () => {
