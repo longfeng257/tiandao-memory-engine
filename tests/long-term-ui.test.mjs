@@ -16,6 +16,7 @@ import * as recovery from '../recovery-store.js';
 import * as persistence from '../host-persistence.js';
 import * as roleplayContext from '../roleplay-context.js';
 import * as archiveIndexCache from '../archive-index-cache.js';
+import * as archiveRecords from '../archive-records.js';
 import * as liveArchive from '../live-archive.js';
 import * as evidence from '../evidence-view.js';
 import { createSummaryTaskGate } from '../task-gate.js';
@@ -41,7 +42,7 @@ function harness(count = 2) {
     const settings = { ...engine.DEFAULT_SETTINGS, enabled: true, longTermMemory: true, enableRetrieval: false,
         autoHideOldMessages: false, vectorRawMemory: false, useEmbeddingApi: false, embeddingModel: 'mock' };
     const nodes = new Map();
-    const scope = vm.createContext({ ...engine, ...facts, ...places, ...relationships, ...world, ...vectors, ...history, ...recovery, ...persistence, ...roleplayContext, ...archiveIndexCache, ...liveArchive, ...evidence, paginateArchive,
+    const scope = vm.createContext({ ...engine, ...facts, ...places, ...relationships, ...world, ...vectors, ...history, ...recovery, ...persistence, ...roleplayContext, ...archiveIndexCache, ...archiveRecords, ...liveArchive, ...evidence, paginateArchive,
         renderNarrativeView, normalizeNarrativeNotes,
         createSummaryTaskGate, createDebouncedTask, createPromptTextReader, AbortController, structuredClone, setTimeout, clearTimeout, console,
         document: { getElementById: id => nodes.get(id) }, window: {}, SillyTavern: { getContext: () => current },
@@ -77,12 +78,13 @@ function harness(count = 2) {
         renderSummaryProgress = () => {};
         syncHiddenMessagesState = () => {};
         flushSettingInputs = () => {};
+        const showStatus = updateStatusBar;
         updateStatusBar = text => status.push(text);
-        globalThis.api = { getChatMemory, getPlanningMemory, overwriteMemoryData, saveChatMemory, refreshPromptInjection,
+        globalThis.api = { getChatMemory, getPlanningMemory, overwriteMemoryData, saveChatMemory, refreshPromptInjection, showStatus,
             runFactVectorSync, scheduleFactVectorSync, extractHistoryFacts, retryPendingSummarySave, getPendingSummarySave,
             resummarizeRoundInPlace, requestSummaryTaskStop, renderLongTermFacts, bindLongTermFactsUI,
-            changeLongTermFact, registerMemoryEvents, memoryOperationBusy, bindSettingsUI, renderPlaceArchive,
-            renderNarrativeArchive, renderWorldStory, changeWorldDecision, processSingleAiTurn, buildLedgerHtml,
+            changeLongTermFact, registerMemoryEvents, memoryOperationBusy, bindSettingsUI, renderPlaceArchive, saveArchiveRecord, bindArchiveRecordUI,
+            renderNarrativeArchive, renderWorldStory, changeWorldDecision, processSingleAiTurn, buildLedgerHtml, bindArchiveRecordUI,
             pendingSaveCount: () => pendingSummarySaves.size + pendingStateSaves.size,
             confirm() { const ctx = getSTContext(); confirmedMemories.set(ctx.chatMetadata, clonePlainData(ctx.chatMetadata.tiandao_memory)); },
             invalidate() { invalidateActiveSummaryWork(); },
@@ -192,6 +194,11 @@ test('the opt-in place panel, preview and generation see only saved notes from t
     assert.equal(node('places_count').textContent, '21 条 · 历史 1/3 页');
     listeners.get('places_next:click')();
     assert.equal(node('places_count').textContent, '21 条 · 历史 2/3 页');
+    node('places_search').value = '旧事0';
+    h.api.renderPlaceArchive();
+    assert.match(node('places_list').innerHTML, /匹配的记录[\s\S]*旧事0/);
+    assert.doesNotMatch(node('places_list').innerHTML, /旧事20|历史留痕/);
+    assert.equal(node('places_count').textContent, '1 条');
     node('places_search').value = '不存在的地点';
     listeners.get('places_search:input')();
     await new Promise(resolve => setTimeout(resolve, 130));
@@ -272,10 +279,176 @@ test('地点面板归并带中点前缀的同地点、标明当前/此前状态�
     assert.equal((selectHtml.match(/<option\b/g) || []).length, 1);
     assert.match(selectHtml, /中央大教堂 \/ 专属告解室/);
     assert.doesNotMatch(listHtml, /别名 · 中央大教堂·专属告解室/);
-    assert.match(listHtml, /第 4-6 轮 · 持续状态 · 当前状态/);
-    assert.match(listHtml, /第 1-3 轮 · 地点变迁 · 此前状态/);
+    assert.match(listHtml, /时间不详[\s\S]*人物[\s\S]*阿斯塔[\s\S]*事件[\s\S]*当前状态/);
+    assert.match(listHtml, /此前状态/);
+    assert.doesNotMatch(listHtml, /第 [\d-]+ 轮|专属告解室|他的左臂/);
     assert.equal((listHtml.match(/撞翻了矮脚铜烛台旁的一只银质香炉/g) || []).length, 1);
-    assert.match(listHtml, /查看原文依据/);
+    assert.doesNotMatch(listHtml, /查看原文依据/);
+});
+
+test('短时结果提示消失时一并清除标题和朗读区，后续错误提示有独立时长', () => {
+    const h = harness(), label = {}, announcement = {}, timers = new Map();
+    const bar = { style: {}, querySelector: () => label, classList: { toggle() {} } };
+    h.nodes.set('tiandao_status_bar', bar);
+    h.nodes.set('tiandao_status_announcement', announcement);
+    h.scope.setTimeout = (callback, delay) => { timers.set(delay, callback); return delay; };
+    h.scope.clearTimeout = id => timers.delete(id);
+    h.api.showStatus('已应用 2 项修改');
+    assert.equal(announcement.textContent, '已应用 2 项修改');
+    assert.equal(bar.style.display, 'flex');
+    timers.get(3500)();
+    assert.equal(bar.style.display, 'none');
+    assert.deepEqual([label.textContent, bar.title, announcement.textContent], ['', '', '']);
+    h.api.showStatus('已应用 2 项修改');
+    h.api.showStatus('保存失败', true);
+    assert.equal(timers.has(3500), false);
+    assert.equal(announcement.textContent, '保存失败');
+    timers.get(9000)();
+    assert.equal(announcement.textContent, '');
+});
+
+test('档案委托点击覆盖编辑取消、校验、删除确认与保存失败重试', async () => {
+    const h = harness(1), memory = h.current().chatMetadata.tiandao_memory, listeners = new Map();
+    h.nodes.set('tiandao_tab_archive_content', { addEventListener(type, listener) { listeners.set(type, listener); } });
+    h.api.bindArchiveRecordUI();
+    const entry = { id: 'ui-archive', level: 0, roundRange: '1', startMessageId: 0, endMessageId: 1,
+        placeNotes: [{ name: '广场', people: ['甲'], time: '九月初一', kind: 'event', visibility: 'public',
+            event: '铜像揭幕', evidence: '广场铜像揭幕。' }] };
+    memory.archivePool.push(entry); memory.levels[0].push(structuredClone(entry));
+    h.nodes.set('tiandao_places_panel', { hidden: false });
+    for (const id of ['search', 'select', 'progress', 'list', 'prev', 'count', 'next']) {
+        h.nodes.set('tiandao_places_' + id, { value: '', textContent: '', innerHTML: '', hidden: false });
+    }
+    h.api.renderPlaceArchive();
+    const key = h.nodes.get('tiandao_places_list').innerHTML.match(/data-archive-key="([^"]+)"/)?.[1];
+    assert.ok(key);
+    let editor;
+    const row = { dataset: { archiveField: 'placeNotes', archiveKey: key }, children: [{ hidden: false }],
+        insertAdjacentHTML(_position, html) {
+            assert.match(html, /data-archive-input="event"/);
+            editor = { removed: false, alert: { textContent: '' }, inputs: [
+                { dataset: { archiveInput: 'time' }, value: '九月初一' },
+                { dataset: { archiveInput: 'people' }, value: '甲' },
+                { dataset: { archiveInput: 'event' }, value: '' },
+            ], querySelectorAll: () => editor.inputs,
+            querySelector(selector) { return selector === '[role="alert"]' ? editor.alert : null; },
+            remove() { editor.removed = true; } };
+        },
+        querySelector(selector) {
+            if (selector === '.sw-record-fields') return editor && !editor.removed ? editor : null;
+            if (selector === '[data-archive-input]') return editor?.inputs[0];
+            return { focus() {} };
+        } };
+    const click = action => listeners.get('click')({ target: { closest: () => ({
+        dataset: { archiveAction: action }, disabled: false, closest: () => row,
+    }) } });
+    await click('edit');
+    assert.equal(row.children[0].hidden, true, h.status.at(-1));
+    await click('cancel');
+    assert.equal(editor.removed, true);
+    assert.equal(row.children[0].hidden, false);
+
+    await click('edit');
+    await click('save');
+    assert.match(editor.alert.textContent, /事件格式无效/);
+    assert.equal(entry.placeNotes[0].event, '铜像揭幕');
+    editor.inputs[2].value = '铜像落成';
+    h.fail(true);
+    await click('save');
+    assert.ok(editor.alert.textContent);
+    assert.equal(entry.placeNotes[0].event, '铜像揭幕');
+    h.fail(false);
+    await click('save');
+    assert.equal(memory.archivePool[0].placeNotes[0].event, '铜像落成', `${editor.alert.textContent} ${h.status.at(-1)}`);
+
+    h.api.renderPlaceArchive();
+    row.dataset.archiveKey = h.nodes.get('tiandao_places_list').innerHTML.match(/data-archive-key="([^"]+)"/)?.[1];
+    await click('delete');
+    assert.match(h.confirmations.at(-1), /确定删除这条地点记录/);
+    assert.equal(memory.archivePool[0].placeNotes, undefined);
+});
+
+test('档案条目编辑与删除走宿主确认，失败回退、切换聊天后旧按钮失效', async () => {
+    const h = harness(1), ctx = h.current(), memory = ctx.chatMetadata.tiandao_memory;
+    const ui = worldDOM(h);
+    const original = { ...worldNote(), decision: 'pending' };
+    const entry = { id: 'record-a', level: 0, roundRange: '1', startMessageId: 0, endMessageId: 1, text: '广场新建雕像。',
+        placeNotes: [{ name: '广场', people: ['甲'], time: '九月初一', kind: 'event', visibility: 'public',
+            event: '广场新建雕像', evidence: '甲与同伴目睹广场新建雕像。' }],
+        worldNotes: [original], worldDecisions: [{ id: original.id, decision: 'accepted', atMessageId: 1 }] };
+    memory.archivePool.push(entry);
+    memory.levels[0].push(structuredClone(entry));
+    memory.lastProcessedRound = 1;
+    memory.lastProcessedMessageId = 1;
+    for (const id of ['panel', 'search', 'select', 'progress', 'list', 'prev', 'count', 'next']) {
+        h.nodes.set('tiandao_places_' + id, { value: '', textContent: '', innerHTML: '', hidden: false });
+    }
+    const html = () => { h.api.renderPlaceArchive(); return h.nodes.get('tiandao_places_list').innerHTML; };
+    const key = () => html().match(/data-archive-key="([^"]+)"/)?.[1];
+    const first = key();
+    assert.ok(first);
+    assert.match(html(), /时间<\/b>九月初一[\s\S]*人物<\/b>甲[\s\S]*事件<\/b>新建雕像[\s\S]*编辑[\s\S]*删除/);
+    assert.doesNotMatch(html(), /同伴|广场|第 1 轮|依据/);
+    h.fail(true);
+    await assert.rejects(h.api.saveArchiveRecord('placeNotes', first, { event: '不应写入' }));
+    assert.equal(key(), first);
+    assert.doesNotMatch(JSON.stringify(memory), /不应写入/);
+    h.fail(false);
+    await h.api.saveArchiveRecord('placeNotes', first, { time: '九月初二', people: '甲、乙', event: '雕像落成' });
+    assert.match(html(), /九月初二.*甲、乙.*雕像落成/);
+    assert.equal(memory.levels[0][0].placeNotes[0].event, '雕像落成');
+    assert.equal(memory.archivePool[0].text, '广场新建雕像。');
+    await assert.rejects(h.api.saveArchiveRecord('placeNotes', first, null), /记录已变更/);
+    const second = key();
+    await h.api.saveArchiveRecord('placeNotes', second, null);
+    h.api.renderPlaceArchive();
+    assert.equal(h.nodes.get('tiandao_places_count').textContent, '');
+    assert.equal(memory.archivePool[0].placeNotes, undefined);
+    assert.equal(memory.levels[0][0].placeNotes, undefined);
+    h.api.renderWorldStory();
+    assert.equal(ui.node('world_list').innerHTML, '');
+    ui.node('world_filter').value = 'resolved';
+    h.api.renderWorldStory();
+    const done = ui.node('world_list').innerHTML;
+    assert.match(done, /已完成/);
+    assert.doesNotMatch(done, /触发依据|三日后。/);
+    const worldKey = done.match(/data-archive-key="([^"]+)"/)[1];
+    await h.api.saveArchiveRecord('worldNotes', worldKey, null);
+    assert.deepEqual(Array.from(memory.archivePool[0].worldDecisions || []), []);
+    assert.equal(memory.archivePool[0].worldNotes, undefined);
+    h.switchTo({ ...fixture(1), chatId: 'other' });
+    await assert.rejects(h.api.saveArchiveRecord('placeNotes', second, null), /记录已变更/);
+    assert.ok(h.saves() >= 4);
+});
+
+test('总览同轮显示完整档案、事实、人物成长与称呼，旧轮和引文不混入', () => {
+    const h = harness(2), memory = h.current().chatMetadata.tiandao_memory;
+    Object.assign(h.settings, { worldMode: 'review', placeMemory: true, relationshipMemory: true, narrativeMemory: true });
+    const common = { time: '申时', characters: { 沈舟: { location: '南港', present: false } }, todosAndPromises: [] };
+    engine.recordStateLedger(memory, { roundNumber: 1, endMessageId: 1, archiveSource: { version: 1,
+        signature: 'one', roundRange: '1', startMessageId: 0, endMessageId: 1, processed: ['placeNotes'],
+        placeNotes: [{ name: '旧城', kind: 'event', evidence: '旧城失火', visibility: 'public' }] } }, common);
+    const next = copy(common);
+    next.characters.沈舟.addressing = '称她为阿绫';
+    next.characters.沈舟.growth = [{ key: '夜行', dimension: 'cognition', state: '敢走夜路', sourceRound: 2, evidence: '隐藏引文' }];
+    const placeNotes = Array.from({ length: 12 }, (_, i) => ({ name: '新城', kind: 'event',
+        event: '揭幕第' + i + '尊雕像', evidence: '隐藏引文' + i, visibility: 'public' }));
+    engine.recordStateLedger(memory, { roundNumber: 2, endMessageId: 3, archiveSource: { version: 1,
+        signature: 'two', roundRange: '2', startMessageId: 2, endMessageId: 3,
+        processed: ['placeNotes', 'relationNotes', 'worldNotes', 'narrativeNotes'], placeNotes,
+        relationNotes: [{ from: '沈舟', to: '阿绫', kind: 'attitude', topic: '信任', state: '成为好友',
+            status: 'active', visibility: 'limited', knownBy: [], evidence: '隐藏引文' }],
+        worldNotes: [worldNote({ decision: 'accepted' })],
+        narrativeNotes: [{ name: '古书', topic: '作者', kind: 'clue', status: 'active', visibility: 'public',
+            state: '重新发现手稿', people: [], places: [], tags: [], evidence: '隐藏引文' }] } }, next);
+    facts.applyFactChanges(memory, [{ op: 'add', text: '确认继承人' }],
+        { kind: 'history', roundRange: '2', startMessageId: 2, endMessageId: 3, signature: 's2' });
+    const overview = h.api.buildLedgerHtml(memory, undefined, { view: 'overview' });
+    for (const text of ['本轮档案变化 · 16', '称她为阿绫', '敢走夜路', '成为好友', '重新发现手稿', '沈舟修好了渡船', '确认继承人']) {
+        assert.ok(overview.includes(text), text);
+    }
+    assert.equal(overview.match(/尊雕像/g).length, 12);
+    assert.doesNotMatch(overview, /旧城失火|隐藏引文/);
 });
 
 function worldDOM(h) {
@@ -309,6 +482,47 @@ test('a live proposal can be reviewed before L0 and a later decision rewinds eve
     assert.equal(decision(3), 'rejected');
     assert.equal(engine.rollbackMemoryFromMessageIndex(memory, 2), true);
     assert.equal(decision(3), 'pending');
+});
+
+test('重复支线编号不会把已完成记录带回当前列表，隐藏的主线也不会让按钮变得可审批', async () => {
+    const h = harness(2), { node } = worldDOM(h), memory = h.current().chatMetadata.tiandao_memory;
+    h.settings.worldMode = 'review';
+    memory.archivePool = [{ id: 'e1', level: 0, text: '三日后。', roundRange: '1', startMessageId: 0, endMessageId: 1,
+        worldNotes: [worldNote({ decision: 'accepted' }), worldNote({ id: 'pending', thread: '收集木料' })] },
+        { id: 'e2', level: 0, text: '又过了一天。', roundRange: '2', startMessageId: 2, endMessageId: 3,
+            worldNotes: [worldNote({ decision: 'accepted', stage: 'active', thread: '修桥', activity: '修桥进行中' }),
+                worldNote({ id: 'pending', thread: '替旅人去找人' })] }];
+    memory.levels[0] = structuredClone(memory.archivePool);
+    h.api.renderWorldStory();
+    const list = node('world_list').innerHTML;
+    assert.match(list, /修桥进行中/);
+    assert.match(list, /收集木料/);
+    assert.match(list, /待审阅 · 幕后推演 · 拟完成/);
+    assert.doesNotMatch(list, /替旅人去找人|已完成|data-world-action/);
+    const overview = h.api.buildLedgerHtml(memory, undefined, { view: 'overview' });
+    assert.match(overview, /记录 ID 重复，暂不能审批/);
+    assert.doesNotMatch(overview, /data-ledger-review="accepted"|替旅人去找人/);
+    assert.equal(await h.api.changeWorldDecision('pending', 'accepted'), false);
+    assert.equal(h.saves(), 0);
+});
+
+test('人物卡上可编辑进行中的支线，完成后离开人物卡并进入已完成筛选', async () => {
+    const h = harness(1), { node } = worldDOM(h), memory = h.current().chatMetadata.tiandao_memory;
+    h.settings.worldMode = 'review';
+    memory.stateLedger.characters.沈舟 = { present: false, location: '北城' };
+    memory.archivePool = [{ id: 'e1', level: 0, text: '三日后。', roundRange: '1', startMessageId: 0, endMessageId: 1,
+        worldNotes: [worldNote({ stage: 'active', activity: '正在选木料', decision: 'accepted' })] }];
+    memory.levels[0] = structuredClone(memory.archivePool);
+    const card = () => h.api.buildLedgerHtml(memory, undefined, { view: 'characters' });
+    const key = card().match(/data-archive-field="worldNotes" data-archive-key="([^"]+)"/)?.[1];
+    assert.ok(key);
+    await h.api.saveArchiveRecord('worldNotes', key, { stage: 'resolved', activity: '渡船已修复' });
+    assert.doesNotMatch(card(), /正在选木料|渡船已修复/);
+    h.api.renderWorldStory();
+    node('world_filter').value = 'resolved';
+    h.api.renderWorldStory();
+    assert.match(node('world_list').innerHTML, /渡船已修复.*已完成/);
+    assert.equal(memory.levels[0][0].worldNotes[0].stage, 'resolved');
 });
 
 test('world mode selector, review buttons, saved-only preview and failed-save rollback work through the UI', async () => {
@@ -410,7 +624,7 @@ test('真实归档入口保留超过 200 人的账本，按需加载与备份不
     assert.doesNotMatch(plan.text, /凭证218/);
 });
 
-test('latest-turn summary produces offstage progress through the normal handler and displays it on the character card', async t => {
+test('completed offstage progress appears once in the round overview and leaves the active character card', async t => {
     const h = harness(1), ctx = h.current(), memory = ctx.chatMetadata.tiandao_memory;
     h.settings.worldMode = 'routine';
     Object.assign(h.settings, { apiUrl: 'https://fixture.invalid/v1', apiKey: 'fixture', model: 'test' });
@@ -422,7 +636,8 @@ test('latest-turn summary produces offstage progress through the normal handler 
     assert.equal(await h.api.processSingleAiTurn(1), true);
     assert.equal(world.worldStoryRecords(memory.archivePool)[0].note.decision, 'accepted');
     assert.match(h.api.buildLedgerHtml(memory), /最后记录的行动/);
-    assert.match(h.api.buildLedgerHtml(memory), /已采用幕后进展.*沈舟修好了渡船/);
+    assert.match(h.api.buildLedgerHtml(memory, undefined, { view: 'overview' }), /沈舟修好了渡船.*已完成/);
+    assert.doesNotMatch(h.api.buildLedgerHtml(memory, undefined, { view: 'characters' }), /沈舟修好了渡船/);
     assert.equal(fetch.mock.callCount(), 1);
 });
 

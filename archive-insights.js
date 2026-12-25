@@ -2,12 +2,13 @@
 import { characterDisplayName, GROWTH_DIMENSIONS, normalizeGrowth } from './character-memory.js';
 import { applyStateDelta, getStateLedgerCursor, ledgerItemIdentity, parseRoundRange } from './memory-engine.js';
 import { narrativeGroups, stateHasEvidence } from './narrative-memory.js';
-import { buildPlaceAtlas, PLACE_KINDS } from './place-memory.js';
+import { buildPlaceAtlas, placeEventText, PLACE_KINDS } from './place-memory.js';
 import { buildRelationshipIndex, RELATION_KINDS } from './relationship-memory.js';
 import { isTodoActive, normalizeTodoList } from './todo-memory.js';
 import { compareTime, currentWorldThreads, worldEvolutionDetails, worldStoryRecords } from './world-story.js';
 import { compareStoryTime, parseStoryTime } from './story-clock.js';
 import { buildArchiveEventIndex } from './archive-events.js';
+import { growthRecord } from './archive-records.js';
 import { buildSourceProvenance } from './source-provenance.js';
 
 export const insightCategories = { focus: '剧情焦点', timeline: '个人时间线', graph: '关系图', chronicle: '世界大事年表', check: '剧情矛盾核对' };
@@ -18,7 +19,8 @@ const join = (...values) => values.filter(Boolean).join(' · ');
 const list = values => Array.isArray(values) ? values.join('、') : '';
 const field = (key, text) => text ? `${key}：${text}` : '';
 const round = n => n ? `第 ${n} 轮` : '';
-const stamp = r => round(r.roundRange) || (r.endMessageId >= 0 ? `消息 #${r.endMessageId}` : '');
+const editable = (field, record, row) => Object.assign(row, { field, record });
+const prefix = (label, row) => editable(row.field, row.record, [label, ...row]);
 const card = (badge, title, ...main) => ({ badge, title, main, history: [] });
 const nameOf = (chars, id) => characterDisplayName(id, Object.hasOwn(chars, id) ? chars[id] : undefined);
 const reference = ref => ref && join(kinds[ref.kind], ref.name, ref.topic);
@@ -33,31 +35,34 @@ export function noteRow(record) {
     const { note, note: { trigger } } = record;
     const conditions = trigger && join(field('人物', list(trigger.people)), field('物品', list(trigger.items)),
         field('地点', list(trigger.places)), field('不早于', trigger.notBefore), field('先解决', list(trigger.resolved?.map(reference))));
-    return [join(stamp(record), status(note), perspectives[note.perspective], note.visibility === 'public' ? '公开' : '私密'), note.state,
-        field('发生', note.occurredAt), field('获知', note.knownAt), field('知情范围', note.scope || (note.visibility === 'private' || note.kind === 'experience' ? '未明确' : '')),
+    return editable('narrativeNotes', record, [join(note.occurredAt, status(note), perspectives[note.perspective],
+        note.visibility === 'public' ? '公开' : '私密'), field('涉及人物', list(note.people)), note.state,
+        field('获知', note.knownAt), field('知情范围', note.scope || (note.visibility === 'private' || note.kind === 'experience' ? '未明确' : '')),
         field('前因', reference(note.cause)), field('触发条件', conditions), field('遗留影响', note.impact),
-        field('涉及人物', list(note.people)), field('地点', list(note.places)), field('标签', list(note.tags)), field('原文依据', note.evidence)];
+        field('地点', list(note.places)), field('标签', list(note.tags))]);
 }
 
 export function placeRow(record, label) {
     const { note } = record;
-    return [join(label, stamp(record), PLACE_KINDS[note.kind]), note.evidence, field('当时地名', join(note.region, note.parent, note.name)),
-        note.state && field(join(record.isCurrent ? '最近记录' : '当时', note.stateKey), note.state),
-        field('涉及人物', list(note.people)), field('约定', note.thread)];
+    return editable('placeNotes', record, [join(label, note.time || '时间不详', PLACE_KINDS[note.kind]),
+        field('人物', list(note.people) || '未记名'), placeEventText(note)]);
 }
 
 export function worldRow(record) {
     const { note } = record, proposed = note.kind === 'proposed';
-    return [join(proposed ? '已采纳推演' : '支线原文', stamp(record), note.occurredAt || note.time, note.location,
-        note.stage === 'resolved' ? '已结束' : '进行中', note.visibility === 'hidden' ? '幕后' : '可观察'),
-    note.activity, ...worldEvolutionDetails(note), field('外部迹象', note.observable), field('传达', join(note.knownAt, note.channel)),
-    field('知情者', list(note.knownBy)), field('传至', list(note.knownIn)), field(proposed ? '推演触发依据' : '原文依据', note.evidence)];
+    return editable('worldNotes', record, [join(note.occurredAt || note.time, proposed ? '已采纳推演' : '正文支线',
+        note.location, note.stage === 'resolved' ? '已完成' : '进行中', note.visibility === 'hidden' ? '幕后' : '可观察'),
+        note.activity, ...worldEvolutionDetails(note), note.observable !== note.activity && field('外部迹象', note.observable),
+        field('传达', join(note.knownAt, note.channel)), field('知情者', list(note.knownBy)), field('传至', list(note.knownIn))]);
 }
 
 function relationRow(record) {
     const { note } = record;
-    return [join(stamp(record), note.status === 'ended' ? '已结束' : '有效', note.visibility === 'public' ? '公开' : '限定'),
-        note.state || note.evidence, field('明确知情', list(note.knownBy)), note.state && field('依据', note.evidence)];
+    const row = [join(note.status === 'ended' ? '已结束' : '有效', note.visibility === 'public' ? '公开' : '限定'),
+        note.state || note.topic, field('明确知情', list(note.knownBy))];
+    if (note.kind !== 'growth') return editable('relationNotes', record, row);
+    const [entry] = normalizeGrowth([record.growth]);
+    return entry ? editable('growth', growthRecord(note.from, entry, entry), row) : row;
 }
 
 function graph(index, person) {
@@ -82,29 +87,29 @@ function focus(memory, scene, index, atlas, groups, world) {
     const places = [...new Set(scene?.places?.length ? scene.places : here.map(id => chars[id].location).filter(Boolean))];
     const active = groups.map(group => group.records.at(-1)).filter(r => !['resolved', 'ended'].includes(r.note.status))
         .sort((a, b) => b.endMessageId - a.endMessageId);
-    const sceneRows = active.filter(r => r.note.kind === 'chapter').map(r => [join(r.note.name, r.note.topic), ...noteRow(r)]);
+    const sceneRows = active.filter(r => r.note.kind === 'chapter').map(r => prefix(join(r.note.name, r.note.topic), noteRow(r)));
     const cards = [];
     if (ledger.time || places.length || here.length || sceneRows.length) {
         cards.push({ ...card('当前场景', join(ledger.time, list(places)) || '场景',
-            [join('账本', round(getStateLedgerCursor(memory).round)), field('在场', list(here.map(id => nameOf(chars, id)))) || '未明确在场人物'],
+            ['账本', field('在场', list(here.map(id => nameOf(chars, id)))) || '未明确在场人物'],
             ...sceneRows.slice(0, 1)), history: sceneRows.slice(1), row: row => row, label: '其他篇章' });
     }
     const reviews = [];
     for (const todo of normalizeTodoList(ledger.todosAndPromises).filter(isTodoActive)) {
         const owners = [...new Set([todo.ownerId, ...(todo.participantIds || [])].filter(Boolean))];
-        reviews.push([join('待办', round(todo.sourceRound), list(owners.map(id => nameOf(chars, id))), todo.counterparty),
-            todo.text, field('期限', todo.due), field('依据', todo.source)]);
+        reviews.push(editable('todo', { note: todo }, [join('待办', list(owners.map(id => nameOf(chars, id))), todo.counterparty),
+            todo.text, field('期限', todo.due)]));
     }
-    for (const r of active) if (r.note.kind === 'clue') reviews.push([join('未解线索', r.note.name, r.note.topic), ...noteRow(r)]);
+    for (const r of active) if (r.note.kind === 'clue') reviews.push(prefix(join('未解线索', r.note.name, r.note.topic), noteRow(r)));
     for (const { latest, from, to } of index.edges.values()) {
         const { kind, status, topic } = latest.note;
-        if (status === 'active' && ['debt', 'promise'].includes(kind)) reviews.push([join(RELATION_KINDS[kind], `${from.name} → ${to.name}`, topic), ...relationRow(latest)]);
+        if (status === 'active' && ['debt', 'promise'].includes(kind)) reviews.push(prefix(join(RELATION_KINDS[kind], `${from.name} → ${to.name}`, topic), relationRow(latest)));
     }
     for (const threads of atlas.promises.values()) for (const r of threads.values()) {
         if (r.note.kind === 'promise') reviews.push(placeRow(r, '地点约定'));
     }
-    for (const r of currentWorldThreads(world)) {
-        if (r.note.stage === 'active') reviews.push([join('支线', r.note.actor, r.note.thread), ...worldRow(r)]);
+    for (const r of currentWorldThreads(world, { includeRecords: true })) {
+        if (r.note.stage === 'active') reviews.push(prefix(join('支线', r.note.actor, r.note.thread), worldRow(r)));
     }
     if (reviews.length) cards.push({ ...card('未完成复查', `${reviews.length} 项`, ...reviews.slice(0, 2)),
         history: reviews.slice(2), row: row => row, label: '其余事项' });
@@ -154,16 +159,16 @@ function portraitHistory(memory, id) {
     return [...frames].sort(([a], [b]) => (a || Infinity) - (b || Infinity));
 }
 
-export function growthRows(info, chars) {
+export function growthRows(info, chars, person) {
     const rows = [];
     for (const entry of normalizeGrowth(info?.growth)) {
         const label = join(GROWTH_DIMENSIONS[entry.dimension], entry.key !== entry.dimension && entry.key, nameOf(chars, entry.target));
         for (const point of [...(entry.history || []), entry, entry.signal].filter(Boolean)) {
             const phase = point === entry.signal ? '新迹象' : point.phase === 'tentative' ? '待观察' : point.phase === 'stable' ? '已稳定' : '';
-            rows.push({ n: point.sourceRound, label, row: [join('成长', phase, label, round(point.sourceRound), point.time),
+            const row = [join('成长', phase, label, point.time),
                 point.before ? `${point.before} → ${point.state}` : point.state, field('契机', point.trigger), field('情境', point.situation),
-                field('习惯', point.behavior), field('公开原因', point.publicReason), field('残留影响', point.residue),
-                field('依据', point.evidence), field('此前依据', point.support?.evidence)] });
+                field('习惯', point.behavior), field('公开原因', point.publicReason), field('残留影响', point.residue)];
+            rows.push({ n: point.sourceRound, label, row: editable('growth', growthRecord(person, entry, point), row) });
         }
     }
     return rows;
@@ -208,14 +213,14 @@ function timeline(memory, person, index, atlas, groups, world) {
                 if (!value || value === previous?.[key]) continue;
                 const source = info[key + 'Round'] || n;
                 cards.push({ n: source, ...card(badge, previous?.[key] ? `${previous[key]} → ${value}` : value,
-                    [join(round(source), '账本'), field('依据', info[key + 'Evidence'])]) });
+                    ['账本']) });
             }
             previous = info;
         }
-        for (const { n, label, row } of growthRows(chars[active], chars)) cards.push({ n, ...card('成长与习惯', label, row) });
+        for (const { n, label, row } of growthRows(chars[active], chars, active)) cards.push({ n, ...card('成长与习惯', label, row) });
         for (const todo of normalizeTodoList(memory.stateLedger?.todosAndPromises)) {
             if (todo.ownerId !== active && !todo.participantIds?.includes(active)) continue;
-            cards.push({ n: todo.sourceRound, ...card('约定', todo.text, [join(round(todo.sourceRound), isTodoActive(todo) ? '未完成' : '已结束', todo.due), todo.source]) });
+            cards.push({ n: todo.sourceRound, ...card('约定', todo.text, editable('todo', { note: todo }, [join(isTodoActive(todo) ? '未完成' : '已结束', todo.due)])) });
         }
     }
     cards.sort((a, b) => (a.n || Infinity) - (b.n || Infinity));
@@ -285,7 +290,7 @@ function checks(memory, index, atlas, world, groups) {
         const growth = normalizeGrowth(info.growth);
         const inspectGrowth = (point, aspect) => {
             if (point?.sourceRound > 0 && !hasGrowthSource(point.sourceRound)) {
-                cards.push(card('成长依据轮次待核', name, [join(aspect, round(point.sourceRound), point.state), point.evidence]));
+                cards.push(card('成长依据轮次待核', name, [aspect, point.state]));
             }
             for (const previous of point?.history || []) inspectGrowth(previous, aspect);
             if (point?.support) inspectGrowth(point.support, aspect + ' · 独立依据');
@@ -299,7 +304,7 @@ function checks(memory, index, atlas, world, groups) {
         const last = exits[0];
         if (last?.note.kind === 'left' && last.endMessageId <= cursor.endMessageId && info.locationRound > 0
             && parseRoundRange(last.roundRange).start > info.locationRound && [...last.place.aliases].some(alias => fold(alias) === fold(info.location))) {
-            cards.push(card('离开后位置待核', name, [join('账本位置', round(info.locationRound), info.location), info.locationEvidence], placeRow(last)));
+            cards.push(card('离开后位置待核', name, [join('账本位置', round(info.locationRound), info.location)], placeRow(last)));
         }
         for (const r of world) {
             const note = r.note;
@@ -308,7 +313,7 @@ function checks(memory, index, atlas, world, groups) {
                 || fold(note.location) === fold(info.location)) continue;
             const aliases = atlas.places.some(p => [info.location, note.location].every(loc => [...p.aliases].some(a => fold(a) === fold(loc))));
             if (!aliases) cards.push(card('同一时刻地点不同', name,
-                [join(ledger, memory.stateLedger.time, info.location), info.locationEvidence], worldRow(r)));
+                [join(ledger, memory.stateLedger.time, info.location)], worldRow(r)));
         }
     }
 
@@ -335,7 +340,6 @@ function checks(memory, index, atlas, world, groups) {
         const event = eventIndex.eventsById.get(issue.eventId);
         const title = issue.code === 'dangling-cause' ? '前因引用待核' : '前置条件引用待核';
         const main = [issue.detail];
-        if (event?.evidence) main.push(['原文依据', event.evidence]);
         cards.push(card(title, join(event?.name, event?.topic, issue.roundRange), ...main));
     }
     if (eventIndex.issues.length > 30) cards.push(card('因果引用待核', `${eventIndex.issues.length - 30} 项未展开`));
@@ -344,7 +348,7 @@ function checks(memory, index, atlas, world, groups) {
         const note = record.note;
         if (note.visibility === 'public' && !stateHasEvidence(note.state, note.evidence)) {
             cards.push(card('公开结论待核', join(kinds[note.kind], note.name, note.topic, round(record.roundRange)),
-                note.state, field('原文依据', note.evidence)));
+                note.state));
         }
     }
     for (const record of world) {
@@ -352,7 +356,7 @@ function checks(memory, index, atlas, world, groups) {
         if (note.kind === 'observed' && note.visibility === 'observable' && note.observable
             && !note.evidence.includes(note.observable)) {
             cards.push(card('公开迹象待核', join(note.actor, note.thread, round(record.roundRange)),
-                note.observable, field('原文依据', note.evidence)));
+                note.observable));
         }
         if (noteTime && parseStoryTime(noteTime) && compareStoryTime(noteTime, memory.stateLedger?.time) === 'incomparable') {
             cards.push(card('世界时间无法比较', join(note.actor, note.thread, round(record.roundRange)),
@@ -381,7 +385,7 @@ function checks(memory, index, atlas, world, groups) {
     for (const todo of normalizeTodoList(memory.stateLedger?.todosAndPromises).filter(isTodoActive)) {
         if (todo.sourceRound > 0 && cursor.round - todo.sourceRound >= 30) {
             cards.push(card('长期未推进待办', join(round(todo.sourceRound), todo.ownerId && nameOf(chars, todo.ownerId)),
-                todo.text, field('期限', todo.due), field('最近依据', todo.source)));
+                todo.text, field('期限', todo.due)));
         }
     }
     return cards;
@@ -396,7 +400,7 @@ export function archiveInsights(memory, kind, { person = '', scene } = {}) {
     if (kind === 'graph') return graph(index, person);
     const atlas = buildPlaceAtlas(archive, generationEnd);
     const world = worldStoryRecords(archive, generationEnd).filter(r => r.note.decision === 'accepted');
-    const groups = narrativeGroups(archive, generationEnd, chars);
+    const groups = narrativeGroups(archive, generationEnd, chars, { includeRecords: true });
     if (kind === 'check') return { cards: checks(memory, index, atlas, world, groups) };
     if (kind === 'timeline') return timeline(memory, person, index, atlas, groups, world);
     if (kind === 'chronicle') return { cards: chronicle(groups, world, atlas) };

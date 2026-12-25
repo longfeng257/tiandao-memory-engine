@@ -16,6 +16,8 @@ import * as longTermMemory from "../long-term-memory.js";
 import * as factVectors from "../fact-vectors.js";
 import * as roleplayContext from "../roleplay-context.js";
 import * as archiveIndexCache from '../archive-index-cache.js';
+import * as archiveRecords from '../archive-records.js';
+import * as world from '../world-story.js';
 import * as liveArchive from '../live-archive.js';
 import * as evidence from '../evidence-view.js';
 import { createSummaryTaskGate } from "../task-gate.js";
@@ -85,7 +87,7 @@ function harness({ renderTimeline = false, nativeSync = false, events = false } 
     };
     installStorage(current);
     const scope = vm.createContext({
-        ...cleanup, ...engine, ...recovery, ...history, ...hostPrompt, ...stateProtocol, ...hostPersistence, ...visibility, ...bridge, ...memoryBackup, ...longTermMemory, ...factVectors, ...roleplayContext, ...archiveIndexCache, ...liveArchive, ...evidence, createSummaryTaskGate, createDebouncedTask,
+        ...cleanup, ...engine, ...recovery, ...history, ...hostPrompt, ...stateProtocol, ...hostPersistence, ...visibility, ...bridge, ...memoryBackup, ...longTermMemory, ...factVectors, ...roleplayContext, ...archiveIndexCache, ...archiveRecords, ...liveArchive, ...world, ...evidence, createSummaryTaskGate, createDebouncedTask,
         window: {}, SillyTavern: { getContext: () => current },
         document: { getElementById: id => nodes.get(id) || null },
         FileReader: Reader, confirm: (...args) => confirmFn(...args), console,
@@ -1884,7 +1886,8 @@ test('overview covers the full cast while character cards retain their own promi
     assert.match(overview, /本轮变化 · 2/);
     assert.match(overview, /4 未完成/);
     assert.doesNotMatch(overview, /仅知情|data-todo-scope|data-todo-viewer-select|我参与的/);
-    assert.match(overview, /共同巡城[\s\S]*私下赴约[\s\S]*私密依据[\s\S]*其他未完成 · 2[\s\S]*修城门[\s\S]*旧档待办/);
+    assert.match(overview, /共同巡城[\s\S]*私下赴约[\s\S]*其他未完成 · 2[\s\S]*修城门[\s\S]*旧档待办/);
+    assert.doesNotMatch(overview, /私密依据/);
     assert.equal(overview.match(/共同巡城/g).length, 1);
     const [traveler, guard] = characters.split('data-ledger-card="守卫"');
     assert.match(traveler, /共同巡城/);
@@ -1971,7 +1974,7 @@ test('ledger directory selection and comparison survive refresh and reset on cha
     assert.match(h.api.buildLedgerHtml(h.current().chatMetadata.tiandao_memory), /data-ledger-card="引路人" hidden/);
 });
 
-test("character growth shows non-relationship transitions with evidence and rounds collapsed per entry", () => {
+test("character growth shows editable transitions without quotes or round labels", () => {
     const h = harness();
     const memory = h.current().chatMetadata.tiandao_memory;
     memory.stateLedger.characters.旅人.inventory = ["铜钥匙"];
@@ -1984,16 +1987,14 @@ test("character growth shows non-relationship transitions with evidence and roun
     }];
     const html = h.api.buildLedgerHtml(memory);
     assert.match(html, /<details class="tiandao-char-growth" open><summary>成长轨迹 · 1 项<\/summary>/);
-    const entries = [...html.matchAll(/<div class="tiandao-char-growth-entry">([\s\S]*?)<\/details>\s*<\/div>/g)];
-    assert.equal(entries.length, 1);
-    const [state, evidence] = entries[0][1].split(/<details class="tiandao-char-growth-evidence" data-fold="[^"]+">/);
+    const state = html.split('<div class="tiandao-char-growth-entry">')[1].split('</details>')[0];
+    assert.match(state, /data-archive-field="growth"/);
     assert.match(state, /<b>价值与动机 · 处理承诺<\/b>/);
     assert.match(state, /只凭感觉答应<\/span>\s*<span class="tiandao-growth-arrow"[^>]*>→<\/span>\s*<strong>先确认代价，再作承诺<\/strong>/);
     assert.match(state, /契机：询问新约定的条件/);
     assert.match(state, /第三日/);
     assert.doesNotMatch(state, /依据：|查看依据/);
-    assert.match(evidence, /<summary>查看依据<\/summary>/);
-    assert.match(evidence, /询问新约定的条件后才同意同行/);
+    assert.doesNotMatch(state, /第 12 轮|询问新约定的条件后才同意同行/);
     assert.doesNotMatch(html, /<img src=x|<卷宗>|<林舟>|导师 &lt;/);
     assert.match(html, /随身道具/);
     assert.match(html, /铜钥匙/);
@@ -3243,7 +3244,7 @@ test('reorganizeCurrentRoundState in main_response mode re-reads embedded state 
     assert.equal(engine.getStateLedgerCursor(memory).round, 1);
 });
 
-test('cleanup preview shows diff badges and records persistent applied notice after saving', async () => {
+test('cleanup preview shows diff badges and leaves no persistent applied notice after saving', async () => {
     const { h, ui } = cleanupFixture();
     const appliedNode = { hidden: true, textContent: '' };
     h.nodes.set('tiandao_cleanup_applied', appliedNode);
@@ -3252,8 +3253,8 @@ test('cleanup preview shows diff badges and records persistent applied notice af
     assert.match(ui.results.innerHTML, /将应用/);
     assert.match(ui.results.innerHTML, /tiandao-cleanup-diff-tag/);
     await ui.apply.click();
-    assert.equal(appliedNode.hidden, false);
-    assert.match(appliedNode.textContent, /已应用 1 项梳理修改/);
+    assert.equal(appliedNode.hidden, true);
+    assert.equal(appliedNode.textContent, '');
 });
 
 for (const synced of [false, true]) {

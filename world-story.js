@@ -25,6 +25,7 @@ export function worldExtractionRule(mode, { narrativeMemory = false } = {}) {
         : 'actor 沿用世界人物基准中的人物键或其本名、别名。';
     return [
         '【世界剧情追踪与离场推进】本次模式为' + WORLD_MODES[mode] + '。worldNotes 数组返回本段已发生的支线变化及有依据的离场推演，无变化返回 []，最多 12 项。',
+        '支线只记玩家不在现场且未参与的独立场外事件，observed 与 proposed 均适用。禁止记录玩家本人、与玩家同行互动、围绕玩家的任务或约定、为玩家做事、玩家在场的主线。人物须已离场，势力须独立行动；仅改成第三人称也不算支线。无法确认时返回 []。完成、失败或放弃时沿用原 thread 写一次 resolved，不再重复推进。',
         '格式 {"actor":"沿用人物账本键","thread":"稳定事项名","activity":"该事项此时的具体进展","location":"进展发生的地点，未知留空","time":"正文故事时间或相对时间","stage":"active","kind":"proposed","impact":"routine","visibility":"hidden","observable":"可以在后续剧情自然呈现的外部迹象，缺少感知渠道留空","evidence":"本段触发进展的逐字原文短句"}。',
         '本段可以完全没有世界变化，不能为了每轮都有进展而强行推进。先从本段找明确故事时间流逝、到期约定或具体因果触发，再判断是否足以推演人物推进已有目标；角色离开镜头后可以工作、旅行、休息、调查或处理自己的关系，但只能按故事经过的时间推进，现实等待和聊天轮数不能充当经过几天的依据。没有明确触发、动机或合理行动时间时返回 []。同一触发只处理一次；历史补档、重总结、重放状态、恢复存档和预览均不得生成 proposed。',
         actorRule + 'thread 沿用同一事项名，activity 写完整最新结果。stage 取 active 或 resolved。已经完成的事项不反复发生。',
@@ -144,12 +145,85 @@ function continuityFields(raw) {
     return fields;
 }
 
+// Only names used by the player at or before the source are known to a historical read.
+export function playerNamesThrough(chat, primaryName, end = Infinity) {
+    const names = new Set();
+    const add = name => { if (typeof name === 'string' && name.trim()) names.add(name.trim()); };
+    add(primaryName);
+    for (let i = 0; i <= end && i < (chat?.length || 0); i++) {
+        if (chat[i]?.is_user) add(chat[i].name);
+    }
+    return [...names];
+}
+
+// Resolve the player's ledger key and aliases once for a batch. A proposal's trigger
+// can be a time skip in the main scene, so inspect the proposed action separately.
+export function worldPlayerNames(characters = {}, names = []) {
+    const values = new Set(['玩家', '{{user}}', ...[names].flat().filter(name => typeof name === 'string' && name.trim())]);
+    for (const name of [...values]) {
+        const key = ledgerActorKey(characters, name);
+        if (!key) continue;
+        const info = characters[key];
+        for (const alias of [key, info?.canonicalName, ...(info?.aliases || [])]) {
+            if (typeof alias === 'string' && alias.trim() && ledgerActorKey(characters, alias) === key) values.add(alias);
+        }
+    }
+    return [...new Set([...values].map(fold))];
+}
+
+// First-person narration can omit the player's name. Do not treat 自我 or 忘我
+// as a participant, or a time jump in a proposal's evidence as its action.
+const playerReference = /玩家|\{\{user\}\}|(?<![自忘])你(?!们好)|(?<![自忘故敌])我[们的]|(?<!\p{Script=Han})我(?![方军国校])|(?:与|跟|为|给|向|等|陪|和|替|对|帮|帮助|找|叫|邀|见|救|把|将|带|送|护|接|拉|随|让|派|请|通知|委托|看望|照顾)(?:着|了|上|到|住)?我/u;
+
+export function involvesPlayer(note, names) {
+    const parts = [note.actor, note.thread, note.activity, note.observable, note.location,
+        ...Object.values(note.goal || {}), ...Object.values(note.effects || {}),
+        ...(Array.isArray(note.knownBy) ? note.knownBy : []), note.kind === 'observed' && note.evidence];
+    return parts.some(value => {
+        if (typeof value !== 'string') return false;
+        const text = fold(value);
+        return playerReference.test(text)
+            || names.some(name => {
+                if (/^[a-z0-9_]+$/.test(name)) return text.split(/[^a-z0-9_]+/).includes(name);
+                if (text.includes(name) && name.length > 1) return true;
+                if (name.length !== 1 || !text.includes(name)) return false;
+                const escaped = name.replace(/[.*+?^${}()|[\\]\\]/g, '\\$&');
+                return new RegExp(`(?:^|[，。！？；：、\\s])${escaped}(?:[，。！？；：、\\s]|$)|(?:带|陪|替|给|为|找|救|护|接|送|帮|帮助|邀|通知|委托)${escaped}(?:去|来|回|到|上|下|着|了|做|办|看|找|送|救|护|接)?`, 'u').test(text);
+            });
+    });
+}
+
+// Historical notes may predate offstage-only extraction. Never mutate their saved
+// source or let a hidden duplicate turn an ambiguous decision into an approval.
+export function filterWorldArchive(archive, characters, names) {
+    const players = worldPlayerNames(characters, names);
+    const hidden = new Set();
+    const view = archive.map(entry => {
+        if (!entry?.worldNotes?.length) return entry;
+        const worldNotes = entry.worldNotes.filter(note => {
+            if (!involvesPlayer(note, players)) return true;
+            hidden.add(note.id);
+            return false;
+        });
+        return worldNotes.length === entry.worldNotes.length ? entry : { ...entry, worldNotes };
+    });
+    if (!hidden.size) return archive;
+    return view.map(entry => {
+        const blocked = entry?.worldNotes?.filter(note => hidden.has(note.id)).map(note => note.id);
+        const decisions = entry?.worldDecisions?.filter(change => !hidden.has(change.id));
+        if (!blocked?.length && decisions?.length === entry?.worldDecisions?.length) return entry;
+        return { ...entry, ...(blocked?.length ? { blockedWorldIds: blocked } : {}),
+            ...(decisions ? { worldDecisions: decisions } : {}) };
+    });
+}
+
 export function normalizeWorldNotes(value, { strict = false, sourceText, characters = {}, factions = [], storyTime,
-    mode = 'off', fromModel = false } = {}) {
+    mode = 'off', fromModel = false, userName, onSkip } = {}) {
     const invalid = () => { if (strict) throw Error('世界剧情记录格式无效'); };
     if (!Array.isArray(value) || (fromModel && value.length > 12)) { invalid(); return []; }
     const evidenceSource = sourceText === undefined ? undefined : publicEvidenceText(sourceText);
     const result = [];
+    const playerNames = fromModel ? worldPlayerNames(characters, userName) : [];
     for (const raw of value) {
         if (!raw || !text(raw.actor, 200) || !text(raw.thread, 100) || !text(raw.activity, 500)
             || !text(raw.location, 200, true) || !text(raw.time ?? raw.occurredAt, 200, true) || !text(raw.evidence, 300)
@@ -170,13 +244,15 @@ export function normalizeWorldNotes(value, { strict = false, sourceText, charact
             && evidenceSource !== undefined && !evidenceSource.includes(raw.observable.trim())) continue;
         let actor = raw.actor.trim();
         if (fromModel) {
+            if (involvesPlayer(raw, playerNames)) { onSkip?.(); continue; }
             if (occurrenceTime && storyTime && compareStoryTime(occurrenceTime, storyTime) === 'after') continue;
             if (fields.actorType === 'faction') {
                 if (!Array.isArray(factions) || !factions.some(name => typeof name === 'string' && name.trim() === actor)
                     || typeof evidenceSource !== 'string' || !evidence.includes(actor) || evidence === actor) continue;
             } else {
                 actor = ledgerActorKey(characters, raw.actor);
-                if (!actor || (raw.kind === 'proposed' && characters[actor]?.present !== false)) continue;
+                if (!actor) continue;
+                if (characters[actor]?.present === true || (raw.kind === 'proposed' && characters[actor]?.present !== false)) { onSkip?.(); continue; }
             }
             // Never silently drop a restriction and turn a private delivery into local news.
             const audience = [...(fields.knownBy ?? []), ...(fields.knownIn ?? [])];
@@ -220,6 +296,7 @@ export function worldStoryRecords(archive = [], generationEnd = Infinity) {
         for (const note of entry.worldNotes || []) {
             const record = { note: { ...note }, sourceId: entry.id, endMessageId: entry.endMessageId,
                 roundRange: entry.roundRange, decisionEndMessageId: entry.endMessageId };
+            if (entry.blockedWorldIds?.includes(note.id)) record.ambiguousId = true;
             records.push(record);
             if (!recordsById.has(note.id)) recordsById.set(note.id, []);
             recordsById.get(note.id).push(record);
@@ -228,11 +305,14 @@ export function worldStoryRecords(archive = [], generationEnd = Infinity) {
             if (change.atMessageId >= entry.endMessageId && change.atMessageId <= generationEnd) decisions.push(change);
         }
     }
+    for (const matches of recordsById.values()) {
+        if (matches.length > 1) for (const record of matches) record.ambiguousId = true;
+    }
     for (const change of decisions.sort((a, b) => a.atMessageId - b.atMessageId)) {
         const matches = recordsById.get(change.id);
         // Approval IDs are stable selectors, not hints. Duplicate source IDs cannot
         // safely identify which record the player reviewed, so preserve both unchanged.
-        if (matches?.length !== 1) continue;
+        if (!matches || matches[0].ambiguousId) continue;
         const record = matches[0];
         if (record.note.kind === 'observed' || record.endMessageId > change.atMessageId) continue;
         record.note.decision = change.decision;
@@ -241,7 +321,7 @@ export function worldStoryRecords(archive = [], generationEnd = Infinity) {
     return records;
 }
 
-export function currentWorldThreads(records) {
+export function currentWorldThreads(records, { includeRecords = false } = {}) {
     const threads = new Map();
     for (const record of records) {
         const { note } = record;
@@ -257,7 +337,8 @@ export function currentWorldThreads(records) {
             const prior = previous.note.goal;
             if (prior && previous.note.stage === 'active' && (note.goal
                 ? fold(prior.target) === fold(note.goal.target) : note.stage === 'active')) {
-                threads.set(key, { ...record, note: { ...note, goal: { ...prior, ...note.goal } } });
+                threads.set(key, { ...record, note: { ...note, goal: { ...prior, ...note.goal } },
+                    ...(includeRecords ? { sourceNote: note } : {}) });
                 continue;
             }
         }

@@ -26,16 +26,17 @@ test('native category selector, accessible counts and distinct empty states', ()
     assert.equal(view([], '__proto__'), html);
 });
 
-test('clue status follows the last source, while earlier tags, people and evidence stay searchable', () => {
+test('clue status follows the last source, while earlier tags, people and locations stay searchable without quotes', () => {
     const archive = [source(5, note({ status: 'resolved', state: '确认为真品' })),
         source(1, note({ tags: ['ABC'], places: ['西湖'], people: ['阮红'], evidence: '早年的纸条' })),
         source(3, note({ name: '封条', evidence: '封条仍在。' })), { ...source(6, note({ state: '越级数据' })), level: 1 }];
     const before = structuredClone(archive);
     assert.doesNotMatch(view(archive, 'clue', '未解'), /铜印|确认为真品/);
     assert.doesNotMatch(view(archive, 'clue', '已解'), /封条/);
-    for (const query of ['  ａｂｃ ', '阮红', '西湖', '早年的纸条']) {
+    for (const query of ['  ａｂｃ ', '阮红', '西湖']) {
         const html = view(archive, 'clue', query);
-        assert.match(html, /已解[\s\S]*确认为真品[\s\S]*<details open>[\s\S]*第 1 轮[\s\S]*早年的纸条/);
+        assert.match(html, /已解[\s\S]*确认为真品[\s\S]*<details open>[\s\S]*西湖/);
+        assert.doesNotMatch(html, /早年的纸条|第 1 轮/);
         assert.doesNotMatch(html, /越级数据|封条/);
     }
     assert.deepEqual(archive, before);
@@ -56,7 +57,7 @@ test('private perspectives remain player-readable without converting participant
         const archive = [source(1, note({ kind: 'experience', name: '沈云', topic: '密函', evidence: '沈云只见封皮。',
             people: ['阮红'], visibility: 'private', perspective, scope: '只见封皮' }))];
         const html = view(archive, 'experience', label);
-        assert.match(html, /私密[\s\S]*知情范围：只见封皮[\s\S]*涉及人物：阮红/);
+        assert.match(html, /私密[\s\S]*涉及人物：阮红[\s\S]*知情范围：只见封皮/);
         assert.doesNotMatch(html, /知情人：阮红/);
         assert.equal(narrativeHints(archive, '沈云密函', 4), '');
     }
@@ -66,13 +67,12 @@ test('escapes source text and metadata and never interpolates arbitrary search o
     const archive = [{ ...source(1, note({ name: 'A & B', evidence: `"甲"和'乙'` })), roundRange: '<svg onload=alert()>' }];
     const html = view(archive, '"><script>');
     assert.match(html, /A &amp; B/);
-    assert.match(html, /&quot;甲&quot;和&#39;乙&#39;/);
-    assert.match(html, /&lt;svg onload=alert\(\)&gt;/);
+    assert.doesNotMatch(html, /&quot;甲|乙|&lt;svg|原文依据/);
     assert.doesNotMatch(html + view(archive, 'clue', '<script>'), /<svg|<script>/);
     assert.match(compare({ stateLedger: ledger('</div><img src=x>') }), /&lt;\/div&gt;&lt;img src=x&gt;/);
 });
 
-test('uses the preceding live snapshot and separates growth history, including old evidence', () => {
+test('uses the preceding live snapshot and separates growth history, without redisplaying old evidence', () => {
     const memory = { stateLedger: ledger('初始'), lastProcessedRound: 1, lastProcessedMessageId: 1, archivePool: [] };
     recordStateLedger(memory, { roundNumber: 2, endMessageId: 3 }, ledger('北城'));
     recordStateLedger(memory, { roundNumber: 3, endMessageId: 5 }, ledger('南城', { canonicalName: '顾青', growth: [
@@ -81,10 +81,11 @@ test('uses the preceding live snapshot and separates growth history, including o
     ] }));
     const before = structuredClone(memory);
     const html = compare(memory);
-    assert.match(html, /顾青[\s\S]*账本旧快照 · 第 2 轮[\s\S]*北城[\s\S]*当前账本 · 第 3 轮[\s\S]*南城/);
-    assert.match(html, /最早留存 · 第 1 轮[\s\S]*初始/);
+    assert.match(html, /顾青[\s\S]*账本旧快照[\s\S]*北城[\s\S]*当前账本[\s\S]*南城/);
+    assert.match(html, /最早留存[\s\S]*初始/);
     assert.match(html, /畏黑 → 敢走夜路[\s\S]*契机：得了灯笼/);
-    assert.match(compare(memory, '日落便停'), /<details open>[\s\S]*日落便停/);
+    assert.doesNotMatch(html, /日落便停|第 \d+ 轮/);
+    assert.match(compare(memory, '畏黑'), /<details open>[\s\S]*畏黑/);
     assert.deepEqual(memory, before);
 });
 
@@ -95,8 +96,8 @@ test('replays archived deltas at the actual ledger round, ignores future snapsho
         entry(6, { postStateSnapshot: ledger('未来地点') }),
     ] };
     const html = compare(memory, '旧址');
-    assert.match(html, /账本旧快照 · 第 3 轮[\s\S]*旧址[\s\S]*今址/);
-    assert.match(html, /最早留存 · 第 2 轮[\s\S]*老城/);
+    assert.match(html, /账本旧快照[\s\S]*旧址[\s\S]*今址/);
+    assert.match(html, /最早留存[\s\S]*老城/);
     assert.doesNotMatch(html, /未来地点/);
     assert.match(compare({ ...memory, archivePool: [] }), /无可用旧快照/);
 });
@@ -120,8 +121,9 @@ test('honors branch decisions, labels adopted proposals and never mixes them int
         { id: '借小船', decision: 'accepted', atMessageId: 3 }, { id: '否决项', decision: 'rejected', atMessageId: 3 },
     ] })];
     const html = view(archive, 'compare');
-    assert.match(html, /已采纳推演[\s\S]*幕后[\s\S]*借小船[\s\S]*推演触发依据：雨停了/);
-    assert.match(html, /支线原文[\s\S]*归还船只/);
+    assert.match(html, /已采纳推演[\s\S]*幕后[\s\S]*借小船/);
+    assert.doesNotMatch(html, /雨停了|触发依据/);
+    assert.match(html, /正文支线[\s\S]*归还船只/);
     assert.doesNotMatch(html, /待审项|否决项/);
     assert.doesNotMatch(view(archive.slice(0, 1), 'compare'), /借小船/);
 });
@@ -132,7 +134,7 @@ test('large archives paginate without hiding older matches, even within a single
     assert.match(view(many, 'clue:2'), /value="clue:2" selected/);
     assert.match(view(many, 'clue:9999'), /物证【0】/);
     assert.match(view(many, 'clue', '物证【0】'), /1 项 · 第 1\/1 页/);
-    const history = many.map((_, i) => source(i + 1, note({ evidence: `线索【${i}】` })));
+    const history = many.map((_, i) => source(i + 1, note({ state: `线索【${i}】` })));
     assert.doesNotMatch(view(history), /线索【0】/);
     assert.match(view(history, 'clue:3'), /线索【0】/);
     assert.match(view(history, 'clue', '线索【0】'), /<details open>[\s\S]*线索【0】/);

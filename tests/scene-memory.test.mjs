@@ -128,6 +128,14 @@ test('重逢取实际离场的增量时点，保留当时公开单向承诺和�
     assert.deepEqual(buildSceneContext(input).reunions, []);
 });
 
+test('重逢回忆引用手改后的地点事件，避免再次播报未修改的原文', () => {
+    const input = fixture();
+    input.memory.archivePool[0].placeNotes[0].event = '一起重修码头';
+    const text = buildSceneContext(input).reunions[0].text;
+    assert.match(text, /一起重修码头/);
+    assert.doesNotMatch(text, /修复石桥/);
+});
+
 test('历史关系改为限定后不复述老版本，未公开地点、无关双方的经历不加入', () => {
     const input = fixture();
     input.memory.archivePool[2].relationNotes.push(relation('归还玉佩', { visibility: 'limited' }));

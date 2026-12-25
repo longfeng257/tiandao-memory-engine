@@ -147,7 +147,7 @@ export async function reviewMemoryCleanup(plan, readSource, request, checkActive
             !Object.hasOwn(parts, key) || !value || typeof value !== 'object' || Array.isArray(value))) {
             throw Error(`第 ${entry.roundRange} 轮核对结果格式不符，未应用任何修改`);
         }
-        if (archive && result.archive) reviewArchiveCleanup(memory, entry, scopes, sourceText, result.archive, rows, warnings);
+        if (archive && result.archive) reviewArchiveCleanup(memory, entry, scopes, sourceText, result.archive, rows, warnings, turn.playerNames ?? turn.userName);
         if (checkLedger) sources.push({ round: turn.roundNumber, entry, sourceText, payload: result.ledger || {} });
     }
     if (sources.length) reviewLedgerCleanup(memory, scopes, sources, rows, warnings, plan.history);

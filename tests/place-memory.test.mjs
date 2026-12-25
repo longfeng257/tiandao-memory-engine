@@ -69,18 +69,18 @@ test('archives follow L0 removal, source round remapping, backup, recovery and r
     assert.throws(() => parseMemoryBackup(JSON.stringify(backup), 'signature'), /地点档案/);
 });
 
-test('place observations piggyback on each L0 mode and private, unsupported or unquoted entries never enter the atlas', async t => {
-    const inputs = [], good = note('白鹭渡', 'seen', '沈舟来到白鹭渡。');
+test('important place events piggyback on each L0 mode and private, unsupported or unquoted entries never enter the atlas', async t => {
+    const inputs = [], good = note('白鹭渡', 'event', '沈舟在白鹭渡见证复航。');
     t.mock.method(globalThis, 'fetch', async (_url, opts) => {
         inputs.push(JSON.parse(opts.body).messages);
-        const payload = { l0_summary: '沈舟来到白鹭渡。', keywords: ['白鹭渡'], stateUpdate: { version: 1, baseRound: 0, changes: {} },
+        const payload = { l0_summary: good.evidence, keywords: ['白鹭渡'], stateUpdate: { version: 1, baseRound: 0, changes: {} },
             placeNotes: [good, good, { ...good, visibility: 'private' }, { ...good, evidence: '某段不存在的正文' },
                 { ...good, evidence: '机器数据内的证据' }, { ...good, name: '王城' }, { ...good, people: ['不存在'] }, { ...good, kind: 'unsupported' }] };
         return new Response(JSON.stringify({ choices: [{ message: { content: JSON.stringify(payload) } }] }));
     });
     for (const stateUpdateMode of ['with_summary', 'main_response', 'independent']) {
         const memory = createEmptyMemoryData();
-        await summarizeSingleTurn({ ...settings, stateUpdateMode }, memory, turn(1, '沈舟来到白鹭渡。<suwei_state>机器数据内的证据</suwei_state>'));
+        await summarizeSingleTurn({ ...settings, stateUpdateMode }, memory, turn(1, good.evidence + '<suwei_state>机器数据内的证据</suwei_state>'));
         assert.deepEqual(normalizeMemoryData(memory).archivePool[0].placeNotes, [good]);
     }
     assert.ok(inputs.every(messages => messages[0].content.includes('placeNotes')));

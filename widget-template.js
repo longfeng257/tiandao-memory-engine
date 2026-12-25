@@ -132,7 +132,6 @@ export function buildWidgetMarkup() {
                 <div id="tiandao_tab_archive_content" class="tiandao-tab-page" role="tabpanel" aria-labelledby="tiandao_tab_archive_btn" hidden>
                     <div class="tiandao-cleanup">
                         <button type="button" id="tiandao_cleanup_open" class="tiandao-btn tiandao-btn-sm" aria-controls="tiandao_cleanup_panel">重新梳理 · 保留剧情</button>
-                        <p id="tiandao_cleanup_applied" class="tiandao-cleanup-applied" role="status" hidden></p>
                         <section id="tiandao_cleanup_panel" aria-labelledby="tiandao_cleanup_open" hidden>
                             <div class="tiandao-cleanup-range" role="group" aria-label="梳理轮次">
                                 <div class="tiandao-cleanup-fields">
@@ -178,7 +177,7 @@ export function buildWidgetMarkup() {
                     </nav>
                     <section class="tiandao-story-operations" id="tiandao_places_panel" role="tabpanel" aria-labelledby="tiandao_book_places">
                         <h3 class="tiandao-book-heading"><span class="tiandao-sec-mark" aria-hidden="true"></span><span class="tiandao-sec-title">地点留痕</span></h3>
-                        <input id="tiandao_places_search" type="search" class="tiandao-input tiandao-full-width" aria-label="搜索地点、区域或人物" placeholder="搜索地点、区域或人物" />
+                        <input id="tiandao_places_search" type="search" class="tiandao-input tiandao-full-width" aria-label="搜索地点、人物、时间或事件" placeholder="搜索地点、区域或人物" />
                         <select id="tiandao_places_select" class="tiandao-select tiandao-full-width" aria-label="选择地点"></select>
                         <div id="tiandao_places_progress" class="tiandao-field-caption" role="status"></div>
                         <div id="tiandao_places_list"></div>
@@ -202,11 +201,12 @@ export function buildWidgetMarkup() {
                             <option value="autonomous">全面自动推进</option>
                             <option value="review">先审阅再采用</option>
                         </select>
-                        <p class="tiandao-field-caption">随状态更新，按故事时间推进。幕后内容供玩家查看，可感知进展在采用后进入后续剧情。</p>
+                        <p class="tiandao-field-caption">只追踪玩家未参与的场外事件。已完成支线可在筛选中回看。</p>
                         <input id="tiandao_world_search" type="search" class="tiandao-input tiandao-full-width" aria-label="搜索人物、地点或支线" placeholder="搜索人物、地点或支线" />
                         <select id="tiandao_world_filter" class="tiandao-select tiandao-full-width" aria-label="筛选剧情进展">
                             <option value="current">当前进展与待审阅</option>
                             <option value="pending">等待审阅</option>
+                            <option value="resolved">已完成</option>
                             <option value="all">全部变化记录</option>
                         </select>
                         <div id="tiandao_world_list"></div>
@@ -217,7 +217,7 @@ export function buildWidgetMarkup() {
                         </div>
                     </section>
                     <section class="tiandao-story-operations" id="tiandao_narrative_panel" role="tabpanel" aria-labelledby="tiandao_book_narrative" hidden>
-                        <input id="tiandao_narrative_search" type="search" class="tiandao-input tiandao-full-width" aria-label="搜索当前脉络分类" aria-controls="tiandao_narrative_list" placeholder="搜索本分类的人物、事项或依据" />
+                        <input id="tiandao_narrative_search" type="search" class="tiandao-input tiandao-full-width" aria-label="搜索当前脉络分类" aria-controls="tiandao_narrative_list" placeholder="搜索本分类的人物、事项或地点" />
                         <div id="tiandao_narrative_list"></div>
                     </section>
                     <section class="tiandao-story-operations" id="tiandao_facts_panel" role="tabpanel" aria-labelledby="tiandao_book_facts" hidden>
@@ -416,7 +416,7 @@ export function buildWidgetMarkup() {
                                 <span class="tiandao-toggle-label">启用世界档案 · 地点</span>
                                 <input id="tiandao_place_memory" type="checkbox" class="tiandao-checkbox" />
                             </label>
-                            <p class="tiandao-field-caption">随状态更新记录地点和约定，按地名或别名本地召回。依据见「档案 → 地点」。</p>
+                            <p class="tiandao-field-caption">在「档案 → 地点」查看当地变迁、重要事件和约定。</p>
                         </div>
                         <div class="tiandao-card-panel">
                             <label class="tiandao-toggle-row">

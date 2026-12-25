@@ -151,7 +151,7 @@ function normalizeNote(raw, sourceText, { characters, fromModel = false } = {}) 
 }
 
 // Optional model data can fail per item without retrying the paid summary. Imports may request all-or-nothing validation.
-export function normalizeNarrativeNotes(value, { sourceText, publicText, strict = false, characters, fromModel = false } = {}) {
+export function normalizeNarrativeNotes(value, { sourceText, publicText, strict = false, characters, fromModel = false, sourceNotes } = {}) {
     const invalid = () => { if (strict) throw Error('叙事档案 narrativeNotes 格式或原文依据无效'); };
     if (!Array.isArray(value) || value.length > MAX_NOTES) { invalid(); return []; }
     const notes = [], seen = new Set();
@@ -160,13 +160,16 @@ export function normalizeNarrativeNotes(value, { sourceText, publicText, strict 
         const note = normalizeNote(raw, raw?.visibility === 'public' ? publicText : sourceText, { characters, fromModel });
         if (!note) { invalid(); continue; }
         const key = JSON.stringify(note);
-        if (!seen.has(key)) { notes.push(note); seen.add(key); }
+        if (seen.has(key)) continue;
+        notes.push(note);
+        seen.add(key);
+        sourceNotes?.set(note, raw);
     }
     return notes;
 }
 
 // Player-facing history includes private sources. Never send this view directly to a model.
-export function narrativeGroups(archive, generationEnd = Infinity, characters = {}) {
+export function narrativeGroups(archive, generationEnd = Infinity, characters = {}, { includeRecords = false } = {}) {
     if (!Array.isArray(archive) || (generationEnd !== Infinity && !Number.isSafeInteger(generationEnd))) return [];
     const sources = archive.filter(entry => entry?.level === 0 && entry.narrativeNotes?.length
         && Number.isSafeInteger(entry.startMessageId) && entry.startMessageId >= 0
@@ -175,14 +178,18 @@ export function narrativeGroups(archive, generationEnd = Infinity, characters = 
             || (Number.isSafeInteger(entry.stateMessageId) && entry.stateMessageId >= -1 && entry.stateMessageId <= generationEnd)))
         .sort((a, b) => a.endMessageId - b.endMessageId);
     const groups = new Map();
-    for (const { narrativeNotes, roundRange, endMessageId, visibility } of sources) {
-        for (const note of normalizeNarrativeNotes(narrativeNotes, { characters })) {
+    // Keep the pre-projection source only for player edits. Resolve aliases before
+    // deduplication and do not send unprojected records to retrieval consumers.
+    const sourceNotes = includeRecords ? new WeakMap() : undefined;
+    for (const { narrativeNotes, roundRange, endMessageId, visibility, id: sourceId } of sources) {
+        for (const note of normalizeNarrativeNotes(narrativeNotes, { characters, sourceNotes })) {
             if (visibility !== undefined && visibility !== 'public') note.visibility = 'private';
             const { kind, name, topic } = note;
             const id = identity(note);
             if (!groups.has(id)) groups.set(id, { kind, name, topic, ownerEntityId: note.ownerEntityId, records: [] });
             const group = groups.get(id);
-            group.records.push({ note, roundRange, endMessageId });
+            group.records.push({ note, roundRange, endMessageId, sourceId,
+                ...(includeRecords ? { sourceNote: sourceNotes.get(note) } : {}) });
             group.name = name;
             if (note.ownerEntityId) group.ownerEntityId = note.ownerEntityId;
         }

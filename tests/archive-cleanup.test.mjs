@@ -9,8 +9,8 @@ const relation = { from: '阿绫', to: '沈舟', fromKey: '阿绫', toKey: '沈�
     visibility: 'public', knownBy: ['阿绫', '沈舟'], evidence: '阿绫当众向沈舟借了铜印。' };
 const ended = { ...relation, status: 'ended', evidence: '阿绫当众把铜印还给沈舟。' };
 const reverse = { ...relation, from: '沈舟', to: '阿绫', fromKey: '沈舟', toKey: '阿绫', evidence: '沈舟又向阿绫借了铜印。' };
-const place = { name: '北渡口', region: '', aliases: [], kind: 'seen', people: ['阿绫'], thread: '',
-    visibility: 'public', evidence: '阿绫到了北渡口。' };
+const place = { name: '北渡口', region: '', aliases: [], kind: 'event', people: ['阿绫'], thread: '',
+    visibility: 'public', evidence: '阿绫在北渡口见证了新桥落成。' };
 const observed = { id: 'w1', actor: '阿绫', thread: '找船', activity: '找到渡船', location: '北渡口', time: '', stage: 'resolved',
     kind: 'observed', impact: 'routine', visibility: 'observable', observable: '船靠岸了', evidence: '阿绫找到了渡船。', decision: 'accepted' };
 const proposed = { ...observed, id: 'w2', kind: 'proposed', decision: 'pending', activity: '幕后推演', thread: '未采纳的猜测' };

@@ -3,7 +3,7 @@ import { normalizeFarHistory } from './far-history.js';
 import { getActiveFacts } from './long-term-memory.js';
 import { formatPlaceHit, recallPlaces } from './place-memory.js';
 import { RELATION_KINDS, recallRelationships } from './relationship-memory.js';
-import { resolveWorldMode, worldProgressForPrompt, worldDirectorPrompt } from './world-story.js';
+import { resolveWorldMode, worldProgressForPrompt, worldDirectorPrompt, filterWorldArchive, playerNamesThrough } from './world-story.js';
 import { cachedBuildPlaceAtlas, cachedRecallNarrative, cachedBuildRelationshipIndex, cachedWorldStoryRecords } from './archive-index-cache.js';
 import { buildStateUpdateInstruction, stripStateUpdateMessage, stripStateUpdateBlocks } from "./state-protocol.js";
 import { cleanMessageText } from './host-prompt.js';
@@ -11,6 +11,7 @@ import { publicEvidenceText } from './evidence-view.js';
 import { planMemoryInjections } from './memory-plan.js';
 import { buildSourceProvenance } from './source-provenance.js';
 import { getArchiveReadView } from './live-archive.js';
+import { playerArchiveView } from './archive-records.js';
 import { ledgerItemIdentity, sanitizeSummaryFlourish, buildInjectedMemoryPrompt, buildRoundMessageIndex, computeHiddenMessageCutoff, estimatePromptTokens, numOr, parseRoundRange, getL0CoverageRanges, hasSummaryFacts, isRoundRangeCovered, resolveStateLedgerAfterEntry, getStateLedgerAtMessage, resolveStateUpdateMode } from "./memory-engine.js";
 
 const hasHistoricalFacts = hasSummaryFacts;
@@ -327,6 +328,7 @@ export function buildChatHistoryReplacement(memory, fullChat, coreChat, settings
     const relationshipQuery = [options.relationshipQuery, sceneQuery].filter(Boolean).join('\n');
     const placeQuery = [options.placeQuery, sceneQuery].filter(Boolean).join('\n');
     const archiveReadView = getArchiveReadView(memory, narrativeEnd);
+    const playerArchive = playerArchiveView(memory, playerNamesThrough(fullChat, primaryName, narrativeEnd), { archive: archiveReadView });
     const narrativeHits = settings.narrativeMemory === true ? cachedRecallNarrative(archiveReadView, {
         generationEnd: narrativeEnd, cacheOwner: memory.archivePool, primaryName, roleplayNames: options.roleplayNames, characters: ledger?.characters || {}, scene: sceneEnabled
             ? { ...scene, storyTime: ledger?.time, loaded: participants, presentPeople: participants,
@@ -347,7 +349,8 @@ export function buildChatHistoryReplacement(memory, fullChat, coreChat, settings
     for (const { note, roundRange, endMessageId } of relationshipHits) {
         const text = '【人物关系 · 第 ' + roundRange + ' 轮】\n' + note.from + ' → ' + note.to + ' · '
             + RELATION_KINDS[note.kind] + ' · ' + note.topic + ' · ' + (note.status === 'ended' ? '已结束' : '当时成立')
-            + (duplicate(roundRange, note.evidence) ? '' : '\n' + note.evidence) + '\n仅表示主体对对象的单向关系，不推断反向关系，也不默认对象或玩家知情。后续正文的关系变化优先。';
+            + (note.state ? ' · ' + note.state : duplicate(roundRange, note.evidence) ? '' : '\n' + note.evidence)
+            + '\n仅表示主体对对象的单向关系，不推断反向关系，也不默认对象或玩家知情。后续正文的关系变化优先。';
         events.push({ position: endMessageId + 0.35, sequence: events.length, message: narrator(text, 'relationship', roundRange) });
     }
     const worldMode = resolveWorldMode(settings);
@@ -356,7 +359,8 @@ export function buildChatHistoryReplacement(memory, fullChat, coreChat, settings
         events.push({ position: -0.75, sequence: events.length, message: narrator(worldDirectorPrompt(worldMode), 'world_director', null) });
         const roundOfIndex = index => roundIndex.roundByIndex.get(index)
             ?? roundIndex.aiTurns.findLast(turn => turn.idx <= index)?.round ?? 0;
-        const records = cachedWorldStoryRecords(archiveReadView, narrativeEnd, memory.archivePool);
+        const worldView = filterWorldArchive(archiveReadView, ledger?.characters, playerNamesThrough(fullChat, primaryName, narrativeEnd));
+        const records = cachedWorldStoryRecords(worldView, narrativeEnd, memory.archivePool);
         for (const record of worldProgressForPrompt(records, { round: roundOfIndex(narrativeEnd), roundOfIndex,
             scene: sceneEnabled ? { ...scene, present: participants } : undefined, storyTime: ledger?.time, primaryName })) {
             const { note, roundRange } = record;
@@ -372,7 +376,7 @@ export function buildChatHistoryReplacement(memory, fullChat, coreChat, settings
                 sequence: events.length, message: narrator(text, 'world', roundRange) });
         }
     }
-    const placeAtlas = settings.placeMemory === true && placeQuery.trim() ? scene.placeContext?.atlas ?? cachedBuildPlaceAtlas(archiveReadView, narrativeEnd, memory.archivePool) : null;
+    const placeAtlas = settings.placeMemory === true && placeQuery.trim() ? scene.placeContext?.atlas ?? cachedBuildPlaceAtlas(playerArchive, narrativeEnd, memory.archivePool) : null;
     // Prefer the player's actual wording, including aliases, to inferred nearby locations.
     const directPlaces = placeAtlas && options.placeQuery ? recallPlaces(placeAtlas, options.placeQuery, scene.placeContext) : [];
     const placeHits = directPlaces.length || !placeAtlas ? directPlaces : recallPlaces(placeAtlas, placeQuery, scene.placeContext);

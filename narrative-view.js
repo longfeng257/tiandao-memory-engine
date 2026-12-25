@@ -1,4 +1,4 @@
-// Read-only archive projection. No prompt construction, DOM state or cross-chat cache.
+// Archive projection with optional actions supplied by the widget. No prompt construction, DOM state or cross-chat cache.
 import { paginateArchive } from './archive-view-ui.js';
 import { narrativeGroups } from './narrative-memory.js';
 import { characterDisplayName } from './character-memory.js';
@@ -15,10 +15,9 @@ const fold = value => String(value ?? '').trim().normalize('NFKC').toLowerCase()
 const join = (...values) => values.filter(Boolean).join(' · ');
 const list = values => Array.isArray(values) ? values.join('、') : '';
 const field = (label, value) => value ? `${label}：${value}` : '';
-const round = range => range ? `第 ${range} 轮` : '';
 
 function narrativeCards(archive, kind) {
-    const groups = narrativeGroups(archive).filter(group => group.kind === kind && group.records.length);
+    const groups = narrativeGroups(archive, Infinity, {}, { includeRecords: true }).filter(group => group.kind === kind && group.records.length);
     groups.sort((a, b) => kind === 'chapter' ? a.records[0].endMessageId - b.records[0].endMessageId
         : b.records.at(-1).endMessageId - a.records.at(-1).endMessageId);
     return groups.map(({ name, topic, records }) => {
@@ -84,13 +83,13 @@ function firstPortraits(memory, cursor) {
 function portrait(label, source, id) {
     const chars = source?.ledger?.characters;
     const info = chars && Object.hasOwn(chars, id) ? chars[id] : null;
-    const heading = join(label, round(source?.round), source?.ledger?.time);
+    const heading = join(label, source?.ledger?.time);
     if (!info) return [heading, source ? '未记录此人' : '无可用旧快照'];
     return [heading, join(characterDisplayName(id, info), info.present === false ? '暂离场' : info.present === true ? '在场' : '', info.location),
         field('别名', list(info.aliases)), field('行动', info.statusAndAction), field('身体状态', info.bodyStatus),
         field('衣着', info.wear && formatWearText(info.wear)), field('随身物品', list(info.inventory)),
         field('放置物品', list(info.placedItems)), field('已卸下', list(info.removedItemsLock?.map(formatRemovedItem))),
-        field('称呼', info.addressing), field('位置依据', info.locationEvidence), field('称呼依据', info.addressingEvidence)];
+        field('称呼', info.addressing)];
 }
 
 function comparisonCards(memory) {
@@ -109,7 +108,7 @@ function comparisonCards(memory) {
         if (first && first.round !== previous?.round) main.push(portrait('最早留存', first, id));
         main.push(portrait('账本旧快照', previous, id), portrait('当前账本', current, id));
         cards.push({ title: join(name, name !== id && id), badge: '人物', main,
-            history: growthRows(person, chars).sort((a, b) => b.n - a.n), row: point => point.row, label: '成长轨迹' });
+            history: growthRows(person, chars, id).sort((a, b) => b.n - a.n), row: point => point.row, label: '成长轨迹' });
     }
     for (const place of buildPlaceAtlas(archive).places) {
         const { records, region, name, aliases } = place;
@@ -158,9 +157,11 @@ function segmentsFor(cards, query, kind) {
     return { count, segments };
 }
 
-function renderRow([meta, text, ...fields]) {
+function renderRow(row, actions) {
+    const [meta, ...fields] = typeof row === 'string' ? [row] : row;
+    const controls = row.field && actions ? actions(row.field, row.record) : '';
     return `<div class="sw-narrative-row"><div class="sw-narrative-meta">${escape(meta)}</div>
-        <div>${escape(text)}</div>${fields.filter(Boolean).map(value => `<div>${escape(value)}</div>`).join('')}</div>`;
+        ${fields.filter(Boolean).map(value => `<div>${escape(value)}</div>`).join('')}${controls}</div>`;
 }
 
 function edgeHeading({ from, to, label, active }) {
@@ -176,13 +177,13 @@ function personSelect({ people, active }, kind) {
         <select class="tiandao-select" id="td-narrative-person">${options.join('')}</select></div>`;
 }
 
-function renderCard({ card, history, start, open, part }) {
+function renderCard({ card, history, start, open, part }, actions) {
     const rows = history.slice(start, start + segmentSize);
     const heading = card.edge ? edgeHeading(card.edge) : `<h4>${card.badge ? `<span class="sw-narrative-badge">${escape(card.badge)}</span>` : ''}${escape(card.title)}</h4>`;
     return `<article class="tiandao-card-panel">${heading}
-        <div class="sw-narrative-main">${card.main.map(renderRow).join('')}</div>
+        <div class="sw-narrative-main">${card.main.map(row => renderRow(row, actions)).join('')}</div>
         ${rows.length ? `<details${open ? ' open' : ''}><summary>${join(open ? '匹配的' + card.label : card.label, `${history.length} 条`, part)}</summary>
-            ${rows.map(item => renderRow(card.row(item))).join('')}</details>` : ''}</article>`;
+            ${rows.map(item => renderRow(card.row(item), actions)).join('')}</details>` : ''}</article>`;
 }
 
 function categorySelect(kind, page, pages) {
@@ -204,7 +205,7 @@ function categorySelect(kind, page, pages) {
 const hints = {
     legacy: '旧 L0 留存记录，仅供查阅，不作为当前状态或剧情召回。',
     graph: '箭头从主体指向对象。点人物聚焦。', chronicle: '按故事时间排列，时间不明时保留归档顺序。',
-    check: '仅提示疑点，请对照两侧依据。不会自动修改。',
+    check: '仅提示疑点，请对照两侧记录。不会自动修改。',
     compare: '仅对照留存记录。支线推演单列，不能据此认定人物知情或地点现状。',
     clue: '按最近记录标注状态。搜索“未解”或“已解”可筛选线索。',
     experience: '涉及人物不一定知情。个人看法、误解和听闻均按原记录展示。',
@@ -215,7 +216,7 @@ const emptyStates = {
     compare: '暂无可对照的账本、地点或已采纳支线记录。',
 };
 
-export function renderNarrativeView(memory, { query = '', category = 'clue', enabled = false, person = '', scene } = {}) {
+export function renderNarrativeView(memory, { query = '', category = 'clue', enabled = false, person = '', scene, actions } = {}) {
     const [key, pageNumber] = String(category).split(':');
     const kind = Object.hasOwn(categories, key) ? key : 'clue';
     const archivePool = Array.isArray(memory?.archivePool) ? memory.archivePool : [];
@@ -235,11 +236,11 @@ export function renderNarrativeView(memory, { query = '', category = 'clue', ena
     const { items, page, pages } = paginateArchive(segments, Number(pageNumber) - 1);
     const hint = hints[kind];
     const empty = search ? '没有匹配的记录。请更换关键词或分类。' : emptyStates[kind]
-        || `暂无${categories[kind]}记录。${enabled ? '新归档有相关依据时会显示在这里。' : '开启脉络记录后，从新归档开始收录。'}`;
+        || `暂无${categories[kind]}记录。${enabled ? '有新进展时会显示在这里。' : '开启脉络记录后，从新归档开始收录。'}`;
     return `<section class="sw-narrative" data-view="${kind}" aria-label="脉络">
         <div class="sw-narrative-tools">${categorySelect(kind, page, pages)}
             <span role="status">${count} 项 · 第 ${page + 1}/${pages} 页</span></div>
         ${personSelect(projection, kind)}
         ${hint ? `<div class="sw-narrative-meta">${hint}</div>` : ''}
-        ${items.length ? items.map(renderCard).join('') : `<div class="tiandao-empty-hint">${empty}</div>`}</section>`;
+        ${items.length ? items.map(item => renderCard(item, actions)).join('') : `<div class="tiandao-empty-hint">${empty}</div>`}</section>`;
 }

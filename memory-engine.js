@@ -13,7 +13,7 @@ import { cleanMessageText, createPromptTextReader, isStoryMessage } from "./host
 import { narrativeHints, normalizeNarrativeNotes, narrativeGroups } from './narrative-memory.js';
 import { PLACE_EXTRACTION_RULE, normalizePlaceNotes, placeArchiveHints } from './place-memory.js';
 import { RELATION_EXTRACTION_RULE, normalizeRelationNotes, relationshipHints } from './relationship-memory.js';
-import { resolveWorldMode, worldExtractionRule, normalizeWorldNotes, normalizeWorldDecisions, worldStoryHints, worldStoryBaseline, worldStoryRecords, hasTimeJump } from './world-story.js';
+import { resolveWorldMode, worldExtractionRule, normalizeWorldNotes, normalizeWorldDecisions, worldStoryHints, worldStoryBaseline, worldStoryRecords, hasTimeJump, filterWorldArchive, playerNamesThrough } from './world-story.js';
 export { cleanMessageText } from "./host-prompt.js";
 import { buildStateUpdateInstruction, parseStateUpdateJson, stripStateUpdateBlocks, CURRENT_CHARACTER_STATE_RULES, TODO_RULES, GROWTH_TRANSITION_RULE } from "./state-protocol.js";
 import { safeParseJSON, SUMMARY_FACTS_ONLY_RULE, sanitizeSummaryFlourish } from "./summary-sanitizer.js";
@@ -798,7 +798,7 @@ export async function extractStateChanges(settings, ledger, turn, options = {}) 
     const startRound = turn.startRound ?? turn.roundNumber;
     const endRound = turn.endRound ?? turn.roundNumber;
     const archiveSource = buildLiveArchiveSource(payload, settings, {
-        sourceText: evidence.text, publicText: evidence.publicText, characters: next.characters,
+        sourceText: evidence.text, publicText: evidence.publicText, userName: turn.playerNames ?? turn.userName, characters: next.characters,
         startMessageId: turn.startMessageId, endMessageId: turn.endMessageId,
         roundRange: turn.roundRange || (startRound === endRound ? String(endRound) : `${startRound}-${endRound}`),
         signature: turn.sourceFingerprint, allowWorldSimulation: options.allowWorldSimulation === true,
@@ -3883,16 +3883,16 @@ ${dialogueText}
     for (const [field, scope] of Object.entries(archivePlan)) {
         if (scope.partial) systemPrompt += '\n' + field + ' 仅提取第 ' + scope.missing.join('、') + ' 轮的新记录，其他轮已处理，不得重复。';
     }
+    const priorArchive = turnInfo.placeArchive ?? getArchiveReadView(working, startMessageId - 1);
     if (archivePlan.placeNotes) {
         systemPrompt += '\n' + PLACE_EXTRACTION_RULE;
-        userPrompt += placeArchiveHints(turnInfo.placeArchive ?? getArchiveReadView(working, startMessageId - 1), dialogueText, startMessageId);
+        userPrompt += placeArchiveHints(priorArchive, dialogueText, startMessageId);
     }
     if (archivePlan.relationNotes) {
         systemPrompt += '\n' + RELATION_EXTRACTION_RULE;
-        userPrompt += relationshipHints(turnInfo.placeArchive ?? getArchiveReadView(working, startMessageId - 1), stateInputLedger.characters, dialogueText, startMessageId);
+        userPrompt += relationshipHints(priorArchive, stateInputLedger.characters, dialogueText, startMessageId);
     }
-    const narrativeArchive = (turnInfo.placeArchive ?? getArchiveReadView(working, startMessageId - 1))
-        .filter(entry => entry.stateArchiveSource);
+    const narrativeArchive = priorArchive.filter(entry => entry.stateArchiveSource);
     const narrativeMemory = settings.narrativeMemory === true;
     if (narrativeEvidence) {
         userPrompt += narrativeHints(narrativeArchive, stripStateUpdateBlocks(dialogueText), startMessageId, { storyTime: stateInputLedger.time });
@@ -3906,12 +3906,13 @@ ${dialogueText}
         systemPrompt += '\n' + worldExtractionRule(worldMode, { narrativeMemory });
         if (!allowWorldSimulation) systemPrompt += '\n本次为历史整理，只提取 kind=observed 的正文进展。';
         const worldLedger = timeIntervalState.ledger;
+        const worldArchive = filterWorldArchive(priorArchive, worldLedger.characters, turnInfo.playerNames ?? userName);
         userPrompt += worldStoryBaseline(worldLedger.characters, registeredFactions, {
             todosAndPromises: worldLedger.todosAndPromises,
-            records: worldStoryRecords(turnInfo.placeArchive ?? getArchiveReadView(working, startMessageId - 1), startMessageId - 1),
+            records: worldStoryRecords(worldArchive, startMessageId - 1),
             includePersonality: true,
             storyTime: worldLedger.time,
-        }) + worldStoryHints(turnInfo.placeArchive ?? getArchiveReadView(working, startMessageId - 1), startMessageId, { dialogue: stripStateUpdateBlocks(dialogueText), storyTime: worldLedger.time });
+        }) + worldStoryHints(worldArchive, startMessageId, { dialogue: stripStateUpdateBlocks(dialogueText), storyTime: worldLedger.time });
     }
     if (settings.longTermMemory === true) userPrompt += '\n【归档时点已知长期事实（仅作去重和更正依据，不能照抄为新证据）】\n'
         + JSON.stringify(extractionFacts(getActiveFacts(factWorking, { generationEnd: endMessageId }).filter(fact => fact.visibility !== 'private'), promptContext).map(({ id, text, subjects, storyTime, visibility }) => ({ id, text, subjects, storyTime, visibility })));
@@ -4068,7 +4069,8 @@ ${dialogueText}
     const archiveBase = previousArchived ? resolveStateLedgerAfterEntry(working, previousArchived) : previousStateLedger;
     const stateDelta = isStateKeyframe ? null : buildCurrentStateDelta(archiveBase || previousStateLedger, summaryState);
     const { processed, ...archiveNotes } = checkArchiveFields(parsed, settings, archivePlan, {
-        characters: summaryState.characters, storyTime: summaryState.time, allowWorldSimulation, factions: [...registeredFactions, ...(narrativeSource?.narrativeNotes || [])
+        characters: summaryState.characters, storyTime: summaryState.time, userName: turnInfo.playerNames ?? userName,
+        placeTime: roundCount === 1 ? summaryState.time : '', allowWorldSimulation, factions: [...registeredFactions, ...(narrativeSource?.narrativeNotes || [])
             .filter(note => note.kind === 'faction' && note.visibility === 'public').map(note => note.name)],
     });
     const l0Entry = {
@@ -4352,7 +4354,9 @@ export async function retrieveRelevantArchivedMemories(settings, memoryData, que
         scene: graphScene, characters: ledger.characters, includeSourceNote: true });
     for (const group of cachedNarrativeGroups(archiveReadView, generationEnd, memoryData.archivePool, ledger.characters)) {
         const record = group.records.at(-1), note = record.note;
-        if (note.visibility === 'public' && narrativeHits.some(hit => hit.sourceNote === note)) {
+        // Legacy L0 notes remain readable, but only live state archives can promote a summary.
+        if (record.sourceId?.startsWith('state-archive:') && note.visibility === 'public'
+            && narrativeHits.some(hit => hit.sourceNote === note)) {
             addGraph(record, [note.name, note.topic, ...note.tags]);
         }
     }
@@ -5049,6 +5053,7 @@ export async function backfillExistingChatHistory(
                     roundNumber, startRound: firstTurn.round, endRound: roundNumber,
                     startMessageId: firstTurn.window.startMessageId, endMessageId: msgIdx,
                     userName: safeUserName, charName: safeCharName, dialogueText, hostContext, archiveRounds,
+                    playerNames: resolveWorldMode(settings) !== 'off' ? playerNamesThrough(chatMessages, safeUserName, msgIdx) : undefined,
                     onRetry: typeof onRetry === "function" ? (attempt, total, error) => onRetry(attempt, total, error, roundNumber) : null,
                     shouldCommit: () => !signal?.aborted && !(typeof shouldAbort === "function" && shouldAbort())
                         && (typeof shouldCommitTurn !== "function" || shouldCommitTurn())

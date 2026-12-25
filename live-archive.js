@@ -37,14 +37,15 @@ export function buildArchiveStateInstruction(settings = {}, { allowWorldSimulati
 }
 
 function normalizeNotes(field, value, context) {
-    if (field === 'placeNotes') return normalizePlaceNotes(value, { sourceText: context.publicText });
+    if (field === 'placeNotes') return normalizePlaceNotes(value, { sourceText: context.publicText,
+        fromModel: true, storyTime: context.placeTime, onSkip: context.onSkip });
     if (field === 'relationNotes') return normalizeRelationNotes(value, { sourceText: context.text, publicText: context.publicText,
         characters: context.characters || {}, fromModel: true });
     if (field === 'narrativeNotes') return normalizeNarrativeNotes(value, { sourceText: context.text, publicText: context.publicText,
         characters: context.characters || {}, fromModel: true });
     return normalizeWorldNotes(value, { sourceText: context.publicText, characters: context.characters || {},
         factions: context.factions || [], storyTime: context.storyTime || '',
-        mode: resolveWorldMode(context.settings), fromModel: true })
+        mode: resolveWorldMode(context.settings), fromModel: true, userName: context.userName, onSkip: context.onSkip })
         .filter(note => note.kind === 'observed' || context.allowWorldSimulation === true);
 }
 
@@ -83,9 +84,12 @@ export function checkArchiveFields(payload, settings, plan, context) {
         try {
             const factions = [...(context.factions || []), ...(result.narrativeNotes || [])
                 .filter(note => note.kind === 'faction' && note.visibility === 'public').map(note => note.name)];
-            const notes = normalizeNotes(field, raw, { ...context, ...evidence, settings, factions });
+            // Intentionally omitted routine activity counts as checked, unlike invalid evidence.
+            let skipped = 0;
+            const notes = normalizeNotes(field, raw, { ...context, ...evidence, settings, factions,
+                onSkip: () => skipped++ });
             if (notes.length) result[field] = notes;
-            if (!raw.length || notes.length === raw.length) processed.push(field);
+            if (!raw.length || notes.length + skipped === raw.length) processed.push(field);
             else issues.push(field);
         } catch { issues.push(field); }
     }
@@ -127,7 +131,7 @@ export function buildLiveArchiveSource(payload, settings, context = {}) {
     const evidence = { text: sourceText, publicText: context.publicText ?? sourceText };
     const plan = Object.fromEntries(enabledArchiveCategories(settings).map(field => [field, evidence]));
     const checked = checkArchiveFields(isRecord(payload?.archive) ? payload.archive : {}, settings, plan,
-        { ...context, requiredFields });
+        { ...context, placeTime: /^\d+$/.test(context.roundRange) ? context.storyTime : '', requiredFields });
     if (!checked.processed.length && !checked.archiveIssues) return null;
     try {
         return normalizeLiveArchiveSource({ version: 1, startMessageId: context.startMessageId,
@@ -171,54 +175,77 @@ export function liveArchiveId(source) {
     return `state-archive:${source?.startMessageId ?? ''}:${source?.endMessageId ?? ''}:${source?.signature ?? ''}`;
 }
 
+// Shared by the read projection and manual edits of suppressed live copies.
+export function archiveNoteIdentity(field, note) {
+    return JSON.stringify(noteIdentity(field, note));
+}
+
 function noteIdentity(field, note) {
-    if (field === 'placeNotes') return [note.kind, note.name, note.region, note.thread, note.state, note.evidence];
+    if (field === 'placeNotes') return [note.kind, note.name, note.region, note.parent, note.thread, note.state, note.evidence, note.event];
     if (field === 'relationNotes') return [note.fromKey || note.from, note.toKey || note.to, note.kind, note.topic, note.status, note.visibility, note.knownBy, note.state, note.evidence];
     if (field === 'narrativeNotes') return [note.kind, note.name, note.topic, note.state, note.status, note.evidence];
     return [note.actorType, note.actor, note.thread, note.kind, note.activity, note.evidence];
 }
 
-const withoutLegacyNarrative = new WeakMap();
-
 /** Read-only projection shared by archive consumers. It never participates in L0 coverage or merges. */
 export function getArchiveReadView(memory, generationEnd = Infinity, { includeLegacyNarrative = false } = {}) {
-    const entries = (memory?.archivePool || []).filter(item => item?.level === 0
-        && Number.isSafeInteger(item.endMessageId) && item.endMessageId <= generationEnd)
-        .map(item => {
-            if (!item.narrativeNotes) return item;
-            if (includeLegacyNarrative) return { ...item, legacyNarrative: true };
-            const { narrativeNotes, ...current } = item;
-            const previous = withoutLegacyNarrative.get(item);
-            if (previous && Object.keys(previous).length === Object.keys(current).length
-                && Object.keys(current).every(key => Object.hasOwn(previous, key) && previous[key] === current[key])) return previous;
-            withoutLegacyNarrative.set(item, current);
-            return current;
-        });
+    const rawEntries = (memory?.archivePool || []).filter(item => item?.level === 0
+        && Number.isSafeInteger(item.endMessageId) && item.endMessageId <= generationEnd);
     const stateArchives = [...(memory?.stateSync?.archives || []), ...(memory?.stateSync?.entries || []).flatMap(state => state.archiveSource ? [state.archiveSource] : [])];
-    if (!stateArchives.length) return entries;
-    // Both collections are normally chronological. Only compare with real overlapping L0s,
-    // never scan every earlier state record for every turn in a long chat.
-    const summaries = entries.slice().sort((a, b) => a.endMessageId - b.endMessageId);
-    stateArchives.sort((a, b) => a.startMessageId - b.startMessageId);
-    let first = 0;
+    const uniqueStateArchives = [];
     const seenSources = new Set();
-    for (const source of stateArchives) {
+    for (const source of stateArchives.sort((a, b) => a.startMessageId - b.startMessageId || a.endMessageId - b.endMessageId)) {
         if (!source || source.endMessageId > generationEnd) continue;
         const sourceKey = JSON.stringify([source.startMessageId, source.endMessageId, source.signature]);
         if (seenSources.has(sourceKey)) continue;
         seenSources.add(sourceKey);
+        uniqueStateArchives.push(source);
+    }
+    const narrativeIdentities = new Map();
+    const summariesByEnd = rawEntries.slice().sort((a, b) => a.endMessageId - b.endMessageId);
+    let summaryStart = 0;
+    for (const source of uniqueStateArchives) {
+        while (summaryStart < summariesByEnd.length && summariesByEnd[summaryStart].endMessageId < source.startMessageId) summaryStart++;
+        for (let i = summaryStart; i < summariesByEnd.length && summariesByEnd[i].startMessageId <= source.startMessageId; i++) {
+            const summary = summariesByEnd[i];
+            if (summary.endMessageId < source.endMessageId || !summary.narrativeNotes?.length || !source.narrativeNotes?.length) continue;
+            let identities = narrativeIdentities.get(summary);
+            if (!identities) narrativeIdentities.set(summary, identities = new Set());
+            for (const note of source.narrativeNotes) identities.add(archiveNoteIdentity('narrativeNotes', note));
+        }
+    }
+    const entries = rawEntries.map(item => {
+        if (!item.narrativeNotes) return item;
+        if (includeLegacyNarrative) return { ...item, legacyNarrative: true };
+        const identities = narrativeIdentities.get(item);
+        if (!identities) return item;
+        const narrativeNotes = item.narrativeNotes.filter(note => !identities.has(archiveNoteIdentity('narrativeNotes', note)));
+        if (narrativeNotes.length === item.narrativeNotes.length) return item;
+        if (narrativeNotes.length) return { ...item, narrativeNotes };
+        const { narrativeNotes: omitted, ...current } = item;
+        return current;
+    });
+    if (!uniqueStateArchives.length) return entries;
+    // Both collections are normally chronological. Only compare with real overlapping L0s,
+    // never scan every earlier state record for every turn in a long chat.
+    const summaries = entries.slice().sort((a, b) => a.endMessageId - b.endMessageId);
+    let first = 0;
+    for (const source of uniqueStateArchives) {
         while (first < summaries.length && summaries[first].endMessageId < source.startMessageId) first++;
         const filtered = {};
         for (const field of [...source.processed, ...(source.archiveIssues || [])]) {
             if (!source[field]?.length) continue;
-            if (field === 'narrativeNotes') { filtered[field] = source[field]; continue; }
+            if (field === 'narrativeNotes' && includeLegacyNarrative) {
+                filtered[field] = source[field];
+                continue;
+            }
             const identities = new Set();
             for (let i = first; i < summaries.length && summaries[i].startMessageId <= source.startMessageId; i++) {
                 const item = summaries[i];
                 if (item.endMessageId < source.endMessageId) continue;
-                for (const note of item[field] || []) identities.add(JSON.stringify(noteIdentity(field, note)));
+                for (const note of item[field] || []) identities.add(archiveNoteIdentity(field, note));
             }
-            const notes = source[field].filter(note => !identities.has(JSON.stringify(noteIdentity(field, note))));
+            const notes = source[field].filter(note => !identities.has(archiveNoteIdentity(field, note)));
             if (notes.length) filtered[field] = notes;
         }
         if (!Object.keys(filtered).length && !source.worldDecisions?.length) continue;

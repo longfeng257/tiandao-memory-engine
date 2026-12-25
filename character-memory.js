@@ -361,7 +361,7 @@ export function formatGrowthRecall(info = {}, characters = {}, {
     return lines.map(line => '\n    - ' + line).join('');
 }
 
-export function formatGrowthTimeline(info = {}, characters = {}) {
+export function formatGrowthTimeline(info = {}, characters = {}, { includeRecords = false } = {}) {
     const rows = [];
     for (const entry of normalizeGrowth(info.growth)) {
         if (entry.dimension === 'relationship') continue;
@@ -369,7 +369,7 @@ export function formatGrowthTimeline(info = {}, characters = {}) {
             + (entry.key === entry.dimension || entry.key === GROWTH_DIMENSIONS[entry.dimension] ? '' : ' · ' + entry.key);
         // Newest first within an aspect also resolves ties for legacy / unknown rounds.
         for (const point of [entry.signal, entry, ...(entry.history || []).slice().reverse()].filter(Boolean)) {
-            rows.push({ label, before: point.before || '', state: growthState(point), trigger: point.trigger || '',
+            rows.push({ label, ...(includeRecords ? { entry, point } : {}), before: point.before || '', state: growthState(point), trigger: point.trigger || '',
                 time: point.time || '', evidence: point.evidence, sourceRound: point.sourceRound });
         }
     }

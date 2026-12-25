@@ -39,10 +39,10 @@ function sourceTokens(archive, end, kind) {
     const tokens = [], field = { place: 'placeNotes', narrative: 'narrativeNotes', relationship: 'relationNotes', world: 'worldNotes' }[kind];
     for (const entry of archive) {
         if (!eligible(entry, end, kind)) continue;
-        const data = [entry.startMessageId, entry.endMessageId, entry.roundRange, entry[field]];
+        const data = [entry.id, entry.startMessageId, entry.endMessageId, entry.roundRange, entry[field]];
         if (kind === 'place' || kind === 'narrative' || kind === 'relationship') data.push(entry.visibility);
         if (kind === 'place' || kind === 'narrative') data.push(entry.stateMessageId);
-        if (kind === 'world') data.push(entry.id, entry.worldDecisions);
+        if (kind === 'world') data.push(entry.worldDecisions, entry.blockedWorldIds);
         const next = signature(data), previous = entries[kind].get(entry);
         if (previous?.signature === next) tokens.push(previous);
         else {
@@ -132,8 +132,7 @@ export function cachedRecallNarrative(archive, options = {}) {
 export function cachedBuildRelationshipIndex(archive = emptyArchive, characters = {}, options = {}, cacheOwner = archive) {
     const { generationEnd = Infinity, includeGrowth = false } = options;
     const identities = Object.entries(characters).map(([key, info]) => [key, info.canonicalName, info.aliases,
-        ...(includeGrowth ? [(info.growth || []).filter(growth => growth.dimension === 'relationship')
-            .map(growth => [growth.target, growth.key, growth.evidence, growth.state, growth.sourceRound])] : [])]);
+        ...(includeGrowth ? [(info.growth || []).filter(growth => growth.dimension === 'relationship')] : [])]);
     return cached('relationship', archive, generationEnd, signature([Boolean(includeGrowth), identities]),
         source => buildRelationshipIndex(source, characters, options), cacheOwner);
 }

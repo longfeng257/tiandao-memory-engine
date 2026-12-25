@@ -3571,16 +3571,39 @@
 .tiandao-cleanup-actions { justify-content: flex-end; }
 #tiandao_cleanup_results:empty { display: none; }
 
-.tiandao-cleanup-applied {
-    margin-top: 8px !important;
-    padding: 8px 10px;
-    border-radius: var(--sw-btn-radius);
-    border: 1px solid var(--sw-accent-line);
-    background: var(--sw-accent-soft);
+.sw-place-record > div > b {
+    display: inline-block;
+    min-width: 3em;
     color: var(--sw-accent-bright);
-    font-size: .9em;
 }
-.tiandao-cleanup-applied[hidden] { display: none !important; }
+.sw-record-actions, .sw-record-fields {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin-top: 6px;
+    align-items: center;
+}
+.sw-record-fields {
+    width: 100%;
+    padding-block: 6px;
+    border-top: 1px solid var(--sw-accent-line);
+}
+.sw-record-fields > label {
+    display: grid;
+    gap: 4px;
+    flex: 1 1 10em;
+    min-width: 0;
+}
+.sw-record-fields > label:has(textarea), .sw-record-fields > [role="alert"] {
+    flex-basis: 100%;
+}
+.sw-record-fields :is(input, textarea, select) {
+    width: 100%;
+    min-width: 0;
+}
+.sw-record-fields textarea { resize: vertical; min-height: 4em; }
+.sw-record-fields [role="alert"] { color: var(--sw-accent-bright); }
+.sw-place-record, .sw-archive-delta { overflow-wrap: anywhere; }
 
 .tiandao-cleanup-select-bar {
     display: flex;

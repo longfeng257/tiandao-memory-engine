@@ -136,9 +136,10 @@ function publicContext(key, partners, left, archive, names, relationships, place
     for (let i = archive.indexOf(left); i >= 0; i--) {
         const entry = archive[i];
         for (const note of placesAt(entry)) {
-            if (note.evidence.length > 80 || !shared(note.people.map(name => uniqueOwner(names, name)))) continue;
-            if (note.kind === 'event') event ||= note.evidence;
-            if (note.kind === 'promise' || note.kind === 'resolved') promise ||= note.evidence;
+            const description = note.event || note.evidence;
+            if (description.length > 80 || !shared(note.people.map(name => uniqueOwner(names, name)))) continue;
+            if (note.kind === 'event') event ||= description;
+            if (note.kind === 'promise' || note.kind === 'resolved') promise ||= description;
         }
         // L0 summaries are public by contract. Quote only a joint action, never the entire archive or a ledger field.
         if (!event && typeof entry.text === 'string') {

@@ -1,15 +1,15 @@
 import { RELATION_KINDS, buildRelationshipIndex, normalizeRelationNotes } from './relationship-memory.js';
-import { PLACE_KINDS, normalizePlaceNotes } from './place-memory.js';
-import { normalizeWorldNotes } from './world-story.js';
+import { PLACE_KINDS, PLACE_EXTRACTION_RULE, normalizePlaceNotes } from './place-memory.js';
+import { normalizeWorldNotes, involvesPlayer, worldPlayerNames } from './world-story.js';
 import { stripStateUpdateBlocks } from './state-protocol.js';
 
 const fields = [
     { scope: 'relations', key: 'relationNotes', label: '关系', max: 32,
         rule: 'from、to、kind(debt/promise/attitude/family/allegiance/other)、topic、status(active/ended)、visibility(public/limited)、knownBy(明确知情者数组)。欠债人→债主、许诺者→对象、态度持有者→对象，归还保持方向，不补反向。仅同方向同类别同一事项沿用旧 topic，区分不同债务。公开性不明用 limited，对象不自动知情。' },
     { scope: 'places', key: 'placeNotes', label: '地点', max: 24,
-        rule: 'name、region、aliases(数组)、kind(event/promise/resolved/seen/left/home/destination)、people(数组)、thread、visibility(public)。只记公开地点事实，区分同名异地。立约和结果用含当事人的同一 thread，其他留空。' },
+        rule: PLACE_EXTRACTION_RULE },
     { scope: 'world', key: 'worldNotes', label: '正文支线', max: 12,
-        rule: 'actor(正文出现的已知人物)、thread、activity、location、time、stage(active/resolved)、kind(observed)、impact(routine/major)、visibility(hidden/observable)、observable(可感知迹象，hidden 时为空串)。只记正文明确发生的变化，禁止推演，禁止返回 id 或 decision。' },
+        rule: 'actor(正文出现的已知人物)、thread、activity、location、time、stage(active/resolved)、kind(observed)、impact(routine/major)、visibility(hidden/observable)、observable(可感知迹象，hidden 时为空串)。只记玩家不在场、未参与且与玩家无关的离场人物独立变化。禁止推演，禁止返回 id 或 decision。' },
 ];
 const selected = scopes => fields.filter(field => scopes.has(field.scope));
 const list = value => Array.isArray(value) ? value : [];
@@ -231,10 +231,11 @@ export function archiveCleanupRequest(memory, entry, scopes) {
 
 // Reuse the persistence validator without its random model-id generator. The caller
 // cannot choose an id, change a decision or turn a proposal into an observation.
-function observation(raw, old, entry, sourceText, ledger, owners) {
+function observation(raw, old, entry, sourceText, ledger, owners, userName) {
     if (scopedWorld(raw) || raw.kind !== 'observed' || typeof raw.actor !== 'string' || !sourceText.includes(raw.actor.trim())) return;
     const actor = person(owners, raw.actor.trim());
     if (!actor || !Object.hasOwn(ledger, actor) || (old && old.actor !== actor)) return;
+    if (ledger[actor]?.present === true || involvesPlayer(raw, worldPlayerNames(ledger, userName))) return;
     const [note] = normalizeWorldNotes([{ ...raw, actor, id: old?.id ?? 'new', decision: 'accepted' }], { sourceText });
     if (!note || old) return note;
     let hash = 2166136261;
@@ -242,9 +243,9 @@ function observation(raw, old, entry, sourceText, ledger, owners) {
     return { ...note, id: `world_cleanup_${entry.endMessageId}_${hash >>> 0}` };
 }
 
-function normalize(field, raw, old, entry, sourceText, ledger, owners) {
-    if (field.scope === 'world') return observation(raw, old, entry, sourceText, ledger, owners);
-    if (field.scope === 'places') return normalizePlaceNotes([raw], { sourceText })[0];
+function normalize(field, raw, old, entry, sourceText, ledger, owners, userName) {
+    if (field.scope === 'world') return observation(raw, old, entry, sourceText, ledger, owners, userName);
+    if (field.scope === 'places') return normalizePlaceNotes([raw], { sourceText, fromModel: true })[0];
     const [note] = normalizeRelationNotes([raw], { sourceText, characters: ledger, fromModel: true, allowLegacyKinds: true });
     if (!note || note.knownBy.some(name => !person(owners, name))) return;
     if (old) {
@@ -302,7 +303,7 @@ function insertRow(rows, target, field, note, sourceText) {
         } });
 }
 
-export function reviewArchiveCleanup(memory, entry, scopes, sourceText, payload, rows, warnings) {
+export function reviewArchiveCleanup(memory, entry, scopes, sourceText, payload, rows, warnings, userName) {
     if (entry?.level !== 0 || !memory.archivePool?.includes(entry)) { warnings.push('无法定位原始 L0 档案'); return; }
     if (!payload || typeof payload !== 'object' || Array.isArray(payload)) { warnings.push('档案建议格式无效'); return; }
     const text = stripStateUpdateBlocks(typeof sourceText === 'string' ? sourceText : '');
@@ -321,7 +322,7 @@ export function reviewArchiveCleanup(memory, entry, scopes, sourceText, payload,
             if (!raw || typeof raw !== 'object' || (index !== undefined && (!Number.isInteger(index) || !editable(field, old)))) {
                 warnings.push(`${target.label} 记录索引无效或涉及推演`); continue;
             }
-            const note = normalize(field, raw, old, entry, text, ledger, owners);
+            const note = normalize(field, raw, old, entry, text, ledger, owners, userName);
             if (!note) { warnings.push(`${target.label} 证据、格式、人物方向或知情范围无效`); continue; }
             if (same(old, note) || (!old && target.notes.some(item => equivalent(field, item, note)))) continue;
             const publicNote = note.visibility === 'public' || note.visibility === 'observable';

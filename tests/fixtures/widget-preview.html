@@ -44,7 +44,7 @@ const makeContext = id => {
  };
  if (id === 'test-a') previewArchive(memory, chat);
  const listeners=new Map();
- const ctx={name1:"旅人",name2:"守卫",chat,chatId:id,characterId:0,characters:[{avatar:"fixture.png"}],getRequestHeaders:()=>({"X-CSRF-Token":"local-fixture"}),chatMetadata:{tiandao_memory:memory},extensionSettings:{"tiandao-memory-engine":{...DEFAULT_SETTINGS,longTermMemory:true,autoSummarizePerTurn:false,enableRetrieval:false,autoHideOldMessages:true}},eventTypes:{CHAT_CHANGED:"chat_changed",MESSAGE_EDITED:"message_edited",MESSAGE_SWIPED:"message_swiped",MESSAGE_DELETED:"message_deleted"},eventSource:{on:(name,fn)=>listeners.set(name,fn)},getCurrentChatId:()=>id,saveSettingsDebounced:()=>{},saveMetadata:async()=>{if(failSave)throw Error("测试保存失败");persisted.set(id,structuredClone(ctx.chatMetadata));log();},setExtensionPrompt:(key,text)=>{ctx.injected=text;log();}};
+ const ctx={name1:"旅人",name2:"守卫",chat,chatId:id,characterId:0,characters:[{avatar:"fixture.png"}],getRequestHeaders:()=>({"X-CSRF-Token":"local-fixture"}),chatMetadata:{tiandao_memory:memory},extensionSettings:{"tiandao-memory-engine":{...DEFAULT_SETTINGS,placeMemory:true,relationshipMemory:true,narrativeMemory:true,worldMode:'review',longTermMemory:true,autoSummarizePerTurn:false,enableRetrieval:false,autoHideOldMessages:true}},eventTypes:{CHAT_CHANGED:"chat_changed",MESSAGE_EDITED:"message_edited",MESSAGE_SWIPED:"message_swiped",MESSAGE_DELETED:"message_deleted"},eventSource:{on:(name,fn)=>listeners.set(name,fn)},getCurrentChatId:()=>id,saveSettingsDebounced:()=>{},saveMetadata:async()=>{if(failSave)throw Error("测试保存失败");persisted.set(id,structuredClone(ctx.chatMetadata));log();},setExtensionPrompt:(key,text)=>{ctx.injected=text;log();}};
  persisted.set(id,structuredClone(ctx.chatMetadata));
  ctx.emit=async (name,...args)=>listeners.get(name)?.(...args);
  return ctx;
@@ -81,7 +81,18 @@ function previewArchive(memory, chat) {
         perspective: 'hearsay', visibility: 'private', state: '尚未核实通航消息', evidence: rumor }] });
     const departure = '旅人离开城门，折回驿站取信。';
     record(13, departure, { placeNotes: [{ name: '城门', region: '', aliases: [], kind: 'left', people: ['旅人'], visibility: 'public', thread: '', evidence: departure }] });
-    record(14, later, { relationNotes: [{ ...edge, from: '旅人', fromKey: '旅人', to: '林舟', toKey: '守卫', kind: 'attitude', topic: '信任', evidence: later }] });
+    const monument = '旅人和林舟见证了广场中央的新雕像落成。';
+    const blaze = '旅店客房发生火灾。';
+    const date = '旅人和林舟在广场第一次约会。';
+    const place = { name: '广场', region: '北岸', aliases: [], kind: 'event', people: note.people, visibility: 'public', thread: '' };
+    record(12, date, { placeNotes: [{ ...place, time: '第2天', event: '第一次约会', evidence: date }] });
+    record(14, later + monument + blaze, {
+        placeNotes: [{ ...place, time: '第3天', event: '中央的新雕像落成', evidence: monument },
+            { ...place, name: '客房', parent: '旅店', time: '第3天夜', event: '发生火灾', people: [], evidence: blaze }],
+        relationNotes: [{ ...edge, from: '旅人', fromKey: '旅人', to: '林舟', toKey: '守卫', kind: 'attitude', topic: '信任', state: '信赖', evidence: later }],
+        worldNotes: [{ ...archive[6].worldNotes[0], id: 'north-port-open', stage: 'resolved', activity: '北岸航线恢复通航',
+            time: '第3天', observable: '渡口恢复通航', evidence: '渡船会宣布北岸航线恢复通航。' }],
+    });
     for (let n = 2; n <= 14; n++) {
         const snapshot = structuredClone(ledger);
         if (n < 14) Object.assign(snapshot.characters.旅人, { addressing: '称林舟为林先生', addressingRound: 2, addressingEvidence: pledge });

@@ -124,7 +124,7 @@ export function buildRelationshipIndex(archive, characters = {}, { generationEnd
     for (const entry of sources) for (const note of entry.relationNotes) {
         const from = archivePersonKey(characters, owners, note.fromKey ?? note.from);
         const to = archivePersonKey(characters, owners, note.toKey ?? note.to);
-        add({ note, roundRange: entry.roundRange, endMessageId: entry.endMessageId, sourceVisibility: entry.visibility }, from, to, 'archive');
+        add({ note, sourceId: entry.id, roundRange: entry.roundRange, endMessageId: entry.endMessageId, sourceVisibility: entry.visibility }, from, to, 'archive');
     }
     // Existing relationship growth has no reliable audience metadata. It is a player-facing view only.
     if (includeGrowth) for (const [from, info] of Object.entries(characters)) {
@@ -133,7 +133,7 @@ export function buildRelationshipIndex(archive, characters = {}, { generationEnd
             const to = archivePersonKey(characters, owners, growth.target);
             const note = { from, to: growth.target, kind: 'growth', topic: growth.key, status: 'active', visibility: 'unknown',
                 knownBy: [], evidence: growth.evidence, state: growth.state };
-            add({ note, roundRange: growth.sourceRound ? String(growth.sourceRound) : '', endMessageId: -1 }, from, to, 'growth');
+            add({ note, growth, roundRange: growth.sourceRound ? String(growth.sourceRound) : '', endMessageId: -1 }, from, to, 'growth');
         }
     }
     // Register historical spellings only after resolving all keys against the ledger.
@@ -145,7 +145,7 @@ export function buildRelationshipIndex(archive, characters = {}, { generationEnd
 
 // Player-facing semantic projection. Legacy action/debt/promise records remain available via outgoingRelationships,
 // but are intentionally absent here. Limited records stay in a separate private bucket with their exact audience.
-export function projectRelationships(index, personId) {
+export function projectRelationships(index, personId, { includeRecords = false } = {}) {
     if (typeof personId !== 'string' || !personId.trim()) return [];
     const id = index.people.has(personId) ? personId : personKey(index.owners, personId);
     const person = index.people.get(id);
@@ -168,7 +168,7 @@ export function projectRelationships(index, personId) {
                 if (!previous || previous.text !== text || previous.status !== current.status) {
                     states.push({ text, status: current.status, audience: { visibility: current.visibility,
                         knownBy: Array.isArray(current.knownBy) ? current.knownBy.slice() : [] },
-                    roundRange: record.roundRange || '' });
+                    roundRange: record.roundRange || '', ...(includeRecords ? { record } : {}) });
                 }
             }
             if (!states.length) continue;

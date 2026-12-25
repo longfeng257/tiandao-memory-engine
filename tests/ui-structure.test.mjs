@@ -212,7 +212,7 @@ test("character state and growth text wrap naturally within narrow cards", () =>
 
 test("character private views are escaped and injected as isolated data", () => {
     assert.match(indexSource, /escapeHTML\(info\.viewTarget\)/);
-    assert.match(indexSource, /escapeHTML\(info\.viewSeenRound\)/);
+    assert.doesNotMatch(indexSource, /escapeHTML\(info\.viewSeenRound\)/);
     assert.match(engineSource, /viewTargetVisible/);
     assert.match(engineSource, /仅此角色知晓，严禁外传/);
 });
@@ -767,7 +767,7 @@ test("long-chat hot paths reuse normalized memory and cap raw scanning", () => {
 test('ledger render cache includes freshness even when stored state is unchanged', () => {
     assert.match(indexSource, /const ledgerFreshness = getLedgerFreshness\(memoryData\)/);
     assert.match(indexSource, /ledgerRenderKey = [^\n]*JSON\.stringify\(ledgerFreshness\)/);
-    assert.match(indexSource, /bodyInner\.innerHTML = buildLedgerHtml\(memoryData, ledgerFreshness, \{ includeFreshness: false, view: "overview" \}\)/);
+    assert.match(indexSource, /bodyInner\.innerHTML = buildLedgerHtml\(memoryData, ledgerFreshness, \{ includeFreshness: false, view: "overview", archiveView, archiveChanges, planning: planningMemory \}\)/);
     assert.match(styleSource, /\.tiandao-ledger-freshness\.is-stale/);
     assert.match(indexSource, /eventTypes\.USER_MESSAGE_RENDERED, \(\) => \{[\s\S]{0,240}updateFloatingWidgetUI\(\)/);
 });
