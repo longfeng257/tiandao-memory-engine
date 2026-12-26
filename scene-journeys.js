@@ -1,14 +1,16 @@
 const safe = text => typeof text === 'string' && text.trim() === text && text.length > 0 && text.length <= 100
     && !/[<>\x00-\x1f\x7f]/u.test(text) && !['__proto__', 'constructor', 'prototype'].includes(text);
 
-// Store only stable ledger keys and destinations. A camera cut is separate from
+export const MAX_PAST_PLACES = 32;
+
+// Store only stable ledger keys and places. A camera cut is separate from
 // physical movement. Matching destinations alone never join two travel parties.
 export function normalizeSceneState(value, characters, strict = false) {
     const invalid = () => { if (strict) throw Error('行程与镜头记录无效'); };
     if (value === undefined) return;
     const person = key => safe(key) && (!characters || Object.hasOwn(characters, key));
     if (!Array.isArray(value?.routes) || value.routes.length > 200
-        || Object.keys(value).some(key => !['routes', 'viewpoint', 'place', 'cutRound', 'occupants'].includes(key))) return invalid();
+        || Object.keys(value).some(key => !['routes', 'viewpoint', 'place', 'cutRound', 'occupants', 'pastPlaces'].includes(key))) return invalid();
     const routes = new Map();
     for (const item of value.routes) {
         if (!person(item?.key) || routes.has(item.key) || !['at', 'travel', 'away'].includes(item.status)
@@ -36,6 +38,12 @@ export function normalizeSceneState(value, characters, strict = false) {
         });
     }
     const result = { routes: [...routes.values()] };
+    if (value.pastPlaces !== undefined) {
+        const names = value.pastPlaces;
+        if (!Array.isArray(names) || names.length > MAX_PAST_PLACES || !names.every(safe)
+            || new Set(names).size !== names.length) invalid();
+        else if (names.length) result.pastPlaces = names.slice();
+    }
     if (value.viewpoint !== undefined) {
         if (value.viewpoint === '' && safe(value.place)) {
             result.viewpoint = '';

@@ -1,19 +1,27 @@
-# 溯微交接 · 伏笔间隔、多场景切镜与抵达依据（2026-12-26）
+# 溯微交接 · 多场景的在场名单、行程和旧地点（2026-12-26）
 
 ## 1. 当前总目标与验收标准
 
-按用户指定顺序完成伏笔提醒间隔，再完成多场景并行，验收看实际生成提示、人物档案、截止快照和回滚是否一致，并保持原有连续性、知情范围、消息传播与长期后果回归全部通过。
+先完成伏笔提醒间隔，再完成多场景并行。以实际生成提示、人物档案、截止快照和回滚中的在场人员、行程、消息、物品与伏笔一致为通过条件。保留原有知情限制、消息传播、长期后果和连续性回归。
 
-本地验收已完成。伏笔间隔与多场景功能提交为 `77c0fb5`，上次交接为 `e8aa56a`。本轮从干净的 `main` 接手，无需先提交旧改动。复核后修复首次切镜丢失现场人员、转述误改行程和主视角离开时预览与归档不一致的问题。未刷新远端、推送或发布。
+本轮从干净的 `main`、`1b365de` 接手，无旧改动需要先提交。原功能提交为 `77c0fb5`。本轮完成本地复核和修复，未刷新远端、推送或发布。最新提交请以 `git log -2 --oneline` 为准。
 
 ## 2. 已完成改动清单
 
 ### 本轮复核与修复
 
+- `scene-memory.js` 的 `sceneLocations`、`reconcile`、`cameraOn`、`cameraAt` 按已存的在场标记恢复镜头。独自抵达后不会因重读而带入同地的另一人、其消息和随身物。明确切到地点时仍能看到实际到场者。地点镜头中的第一人称行动由在场的主角执行，镜头留在原地。
+- `startingLocation`、`beforeSwitch`、`anchorOthers` 与 `assign` 依据转场前的地址和在场人员确定留守者及起点。模型提前更新位置或在场标记不再影响结算。原地互动保留同行与行程。无明确地点的相遇可以延续到下轮，不会恢复旧地址或推断目的地。
+- `encounter`、`unconfirmedDestination`、`unlistedMoves` 和 `sceneEvents` 让带地点的抵达或离开只结算一次，区分「抵达前」「站在我面前」「走了进来」。同段新目的地从明确出发后才可用于后文抵达、改道或切镜。
+- `scene-journeys.js` 的 `normalizeSceneState`、`MAX_PAST_PLACES` 与 `scene-memory.js` 的 `pastPlaces` 保存最多 32 个退出当前行程的旧出发地名，供多站后切回空场景。此字段可选，旧档兼容。沿用现有账本、增量和备份校验。未抵达的改道目标不会写入旧起点。
+- `tests/parallel-scenes.test.mjs` 增加 17 项正式测试并扩充备份校验，文件合计 81 项。`README.md` 补充独自抵达、地点镜头与新旧目的地的例子。`HANDOFF.md` 更新本轮结果与接手说明。本机补充检查在被忽略的 `.zcode/resume-scene-sequences.mjs` 和 `.zcode/resume-scene-model-roster.mjs`，不提交诊断脚本或日志。
+
+### 前一次切镜修复（1b365de）
+
 - `scene-memory.js` 的 `sceneLocations`、`cameraOn`、`cameraAt` 和 `settleScene` 记住切镜前已在场且有明确地点的人。地点镜头可找回这些人，个人镜头不会仅凭旧地址增加同伴。实际出发或到达后由明确行程接管。主视角离开而去向未明时，预览、保存与恢复都跟随本人，不沿用旧地点。
 - `scene-journeys.js` 的 `normalizeSceneState` 校验可选的 `sceneState.occupants` 人物键，排除重复、未知键与已有行程的重叠。旧档不需要该字段。人物卡不为单纯切镜生成行程。
 - `scene-memory.js` 的 `encounter`、`transition`、`nonAction` 和 `onArrival` 过滤未成行、询问及转述。区分「抵达的消息传来」和「本人抵达后得知消息」，后来的转述不能替换位置引文。
-- `tests/parallel-scenes.test.mjs` 增加 17 项正式测试并扩充备份校验。`README.md` 补充个人与地点切镜、抵达与转述的区别。`HANDOFF.md` 更新本轮记录。
+- `tests/parallel-scenes.test.mjs` 增加 17 项正式测试并扩充备份校验。`README.md` 补充个人与地点切镜、抵达与转述的区别。
 
 ### 伏笔提醒间隔
 
@@ -33,33 +41,22 @@
 
 ## 3. 已运行验证与真实结果
 
-### 本轮最终结果
-
-- 旧代码上新增的 3 个切镜测试均失败，另复现 9 个转述及离开偏差。初版把旧址人员当作实际同行，虽然当时全量测试通过，但 `node .zcode/propagation-matrix.mjs` 第 55 行出现 `2 !== 1`。改用独立的地点名单，补充个人镜头回归，原传播检查未修改，复跑通过。位置引文与疑问句的 3 个新增样例也先复现再修复。
-- `node --test tests/parallel-scenes.test.mjs tests/story-continuity.test.mjs tests/scene-memory.test.mjs tests/long-term-ui.test.mjs tests/clue-reminders.test.mjs tests/narrative-memory.test.mjs tests/world-propagation.test.mjs tests/world-story.test.mjs tests/story-consequences.test.mjs tests/place-hierarchy.test.mjs` 通过 424/424。`npm run check` 通过 123 个 JS/MJS，`npm test` 通过 1,918/1,918，失败、跳过、取消均为 0。`git diff --check` 通过。
-- `node .zcode/continuity-review-bf7da62.mjs` 与 `.zcode/continuity7-verified.md` 的 19 项验收表逐行相同。`parallel-reminders-matrix.mjs` 通过 10,584 次切镜、4,608 组伏笔和 9,728 次生成。`seven-recheck-budget.mjs` 通过 1,292 组提示与 1,202 组分配。`propagation-matrix.mjs` 通过 28,800 组和 360 次生成。`consequence-matrix.mjs` 通过 115,200 组和 480 次提示。另用本地临时脚本交叉检查 5,184 次切镜与人员名单，含 648 次备份和 648 次回滚，零偏差。
-- `node .zcode/parallel-performance.mjs` 三档中位数 69.4、67.7、128.0 毫秒。`npm run benchmark:memory-views` 地点、关系、世界记录与当前线程中位数 35.84、4.50、4.96 毫秒。仅作本机参考。日志在 `.zcode/resume-scene-final-*.log`，不提交本机日志。
-
-### 上一批功能验收
-
-- Node.js v24.22.3。接手时 `node --test tests/story-consequences.test.mjs tests/story-continuity.test.mjs tests/long-term-ui.test.mjs` 通过 230/230。初始伏笔样例在旧代码下 8/8 失败。第一批多场景样例在旧代码下 10/21 失败。曾复现单切镜误报重逢、来信抵达误作本人到达、全员转场后切回空客栈带入旧队伍。第一轮全量中人物卡结构断言缺少「所在位置」，已恢复原有格式，未删减旧断言。
-- 最终针对性 `node --test tests/parallel-scenes.test.mjs tests/story-continuity.test.mjs tests/scene-memory.test.mjs tests/long-term-ui.test.mjs tests/clue-reminders.test.mjs tests/narrative-memory.test.mjs` 通过 229/229。最终 `npm run check` 通过 123 个 JS/MJS，`npm test` 通过 1,901/1,901，失败、跳过、取消均为 0。日志在 `.zcode/continuation-final-check.log` 与 `.zcode/continuation-final.log`。`git diff --check` 和 `git diff --cached --check` 通过，4 个新文件另查无行尾空白和冲突标记。
-- `node .zcode/parallel-reminders-matrix.mjs` 检查了 10,584 次切镜、4,608 组伏笔条件和 9,728 次生成，最终零偏差。初版使用泛称「守卫」作固定人物导致样例无登记地点，改用具名人物后还剩 324 处空场景偏差，已修复并在没有常驻客栈人员时重跑。结果在 `.zcode/active-parallel-matrix.log`。
-- `node .zcode/parallel-performance.mjs` 对 2,000 条 L0 和 30 人场景取三次中位数。10、200、2,000 条活跃伏笔的计划构建分别约为 69.6、74.3、125.7 毫秒。优化前最后一项为 1,634.9 毫秒。只作本机参考，日志在 `.zcode/parallel-before.log` 与 `.zcode/parallel-after.log`。
-- `node .zcode/continuity-review-bf7da62.mjs` 表格与旧验收表逐行一致，19/19。`node .zcode/seven-recheck-budget.mjs` 通过 1,292 组提示与 1,202 组分配检查。`node .zcode/propagation-matrix.mjs` 通过 28,800 组与 360 次生成。`node .zcode/consequence-matrix.mjs` 通过 115,200 组与 480 次提示及只读检查。`npm run benchmark:memory-views` 通过，地点、关系、世界记录与当前线程中位数为 42.69、4.78、6.78 毫秒。日志在 `.zcode/active-*.log`。
-- 当前无已知正式测试失败。所有功能验收使用合成聊天、模拟宿主和固定模型响应。没有连接真实酒馆、付费模型、MVU 或用户存档。
-- 提交后复核通过。`node --test tests/parallel-scenes.test.mjs tests/story-continuity.test.mjs tests/scene-memory.test.mjs tests/long-term-ui.test.mjs tests/clue-reminders.test.mjs tests/narrative-memory.test.mjs` 为 229/229，`npm run check` 为 123 个 JS/MJS，`npm test` 为 1,901/1,901，失败、跳过、取消均为 0。
-- 提交后诊断通过。`node .zcode/parallel-reminders-matrix.mjs` 为 10,584 次切镜、4,608 组伏笔组合、9,728 次生成，偏差均为 0。`node .zcode/parallel-performance.mjs` 三档中位数为 67.9、66.0、137.2 毫秒。
+- 从 `1b365de` 复现连续动作 6,075 组中 170 处保存和恢复差异，另有 41 处拆分轮次差异。第一批新增用例 5/5 失败，典型错误为 `actual: [ '阿绫', '阿舟' ], expected: [ '阿舟' ]`。后续复现多站回切、异地抵达、在场标记和新目的地问题。初版「前」的匹配误伤了「站在我面前」，已改为只检查地点后缀并补充回归。
+- `node --test tests/parallel-scenes.test.mjs tests/story-continuity.test.mjs tests/scene-memory.test.mjs tests/long-term-ui.test.mjs tests/clue-reminders.test.mjs tests/narrative-memory.test.mjs tests/world-propagation.test.mjs tests/world-story.test.mjs tests/story-consequences.test.mjs tests/place-hierarchy.test.mjs` 通过 441/441。`npm run check` 通过 123 个 JS/MJS。`npm test` 通过 1,935/1,935，失败、取消、跳过均为 0，比上次 1,918 项增加 17 项。`git diff --check` 通过。
+- `node .zcode/resume-scene-sequences.mjs` 检查 6,075 组动作与 8,000 步连续剧情，其中备份、回滚各 1,000 次。预览、归档、拆分轮次、静默续轮和历史截止均无差异。`node .zcode/resume-scene-model-roster.mjs` 将有无位置、在场更新分别交给随总结与增量路径，1,800 组、12,600 次预览无差异。
+- `node .zcode/continuity-review-bf7da62.mjs` 的 19 项验收表与 `.zcode/continuity7-verified.md` 逐行一致。`node .zcode/parallel-reminders-matrix.mjs` 的 10,584 次切镜、4,608 组伏笔和 9,728 次生成无偏差。`node .zcode/seven-recheck-budget.mjs` 通过 1,292 组提示和 1,202 组分配。`node .zcode/propagation-matrix.mjs` 通过 28,800 组和 360 次生成。`node .zcode/consequence-matrix.mjs` 通过 115,200 组和 480 次生成及只读检查。
+- `node .zcode/parallel-performance.mjs` 的 2,000 条 L0、30 人场景中，10、200、2,000 条活跃伏笔耗时中位数为 65.0、65.2、133.5 毫秒。`npm run benchmark:memory-views` 的地点、关系、世界记录与当前线程中位数为 38.44、5.18、4.63 毫秒。只作本机参考。日志在 `.zcode/resume-isolation-*.log` 和 `.zcode/resume-*-target.log`。
+- 无已知正式测试失败。均使用本地合成聊天、模拟宿主和固定模型响应，没有连接真实酒馆、付费模型、MVU 或用户存档。
 
 ## 4. 未完成事项与下一步第一条指令
 
-1. 本地功能与回归已完成，无已知待修失败。下一次接手先读 `AGENTS.md`、本文件和对应关键文件，执行 `git status --short --branch` 与 `git log -2 --oneline`，保留用户新增修改。
-2. 若用户要求推送，先按 `AGENTS.md` 的 GitHub 官方 Meta API 回退流程读取远端基线，再使用单条命令的临时 `http.curloptResolve` 配置。不要改全局代理、关闭 TLS 校验或强推。
-3. 若要求实机验收，使用独立测试聊天。先让木匣第 3 天到期，第 5 天才拿到玉佩，第 8 天复查间隔。再让两队分开，核对在途、先后抵达、切回空客栈、备份恢复和删楼。查看实际注入通道，区分原文和插件额外补入的内容。
+1. 本地验收已完成。下次接手先读 `AGENTS.md`、本文件和相关关键文件，执行 `git status --short --branch` 与 `git log -2 --oneline`。有旧改动则按用户要求先提交再修改，避免重复实现已验收的功能。
+2. 如用户要求实机验收，使用独立测试聊天。木匣第 3 天到期，第 5 天拿到玉佩，第 8 天复查。随后让两队分开，阿绫先到港、镜头跟随的阿舟独自到港，检查读档后只有阿舟，切到港口后两人都在。再转场一次，切回空客栈，复核备份、删楼和实际注入通道，区分原文与额外提示。
+3. 仅在用户要求推送时核对远端分支。若常规连接失败，按 `AGENTS.md` 的 GitHub 官方 Meta API 和单条命令临时配置回退。不要更改全局代理、关闭 TLS 校验或强推。
 
 ## 5. 关键约束与已排雷结论
 
-- 提醒间隔按分支上的有效剧情日期和符合条件的归档时点计算，不写真实发送回执。因预算或候选竞争被省略的时点也参与间隔。没有可比时间时不按现实时间或轮数补发。预览不改档案。
-- 行程只依赖明确公开动作，不靠经过天数推算抵达。自然语言匹配无法覆盖所有代词、同名、引语、陌生地点或复杂跨句转述。旧档不会凭空补出未归档的行程。不开新付费请求，不放宽人物私密授权、待办知情、消息确收或历史截止。
-- 只按旧地址匹配会让单人视角混入其他收件人的版本。复核时同时跑切镜与传播检查。已保存的旧快照若已丢失在场依据，不能只靠相同地点推回当时的人员。Git 全局忽略文件偶发权限警告不影响本地测试。不要更改全局代理、关闭 TLS 校验或强推。
-- 按用户要求避免打印含凭据字段的 JSON、请求体、环境变量或疑似密钥的字符串，日志留在本机，只提取脱敏汇总。遵守项目根目录的 78～80 轮或约 180K～200K 输入交接规则。
+- 自动伏笔按当前分支的有效剧情日期及满足全部条件的归档时点计算。因预算或竞争被省略的时点也算入间隔。日期不可比较时不按现实时间或轮数补发。预览不写档案。
+- 只按公开正文确认行程，时间流逝不代表到达。区分恢复旧现场、主动切镜与实际移动。不要仅凭相同地址推定人员在场。曾因这个原因在传播检查中出现 `2 !== 1`，复查时一起跑多场景和传播检查。
+- 旧存档没有保留的地点、行程或人员不能凭空重建。自然语言规则仍可能漏掉复杂引语、同名、代词与陌生地点。不开新付费请求，不放宽私密授权、待办知情、消息确收或历史截止。
+- 全局 Git 忽略文件偶发权限警告，不影响本地状态和测试。按用户要求不打印含凭据字段的配置、请求体、环境变量或疑似密钥字符串。日志留本机，仅读取脱敏汇总。遵守项目 78～80 轮或约 180K～200K 输入交接规则。

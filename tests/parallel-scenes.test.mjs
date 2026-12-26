@@ -4,6 +4,7 @@ import { applyStateChanges, mergeStateLedger, createEmptyMemoryData, recordState
     rollbackLiveState, DEFAULT_SETTINGS, extractStateChanges, summarizeSingleTurn } from '../memory-engine.js';
 import { buildChatHistoryReplacement } from '../history-builder.js';
 import { buildSceneContext } from '../scene-memory.js';
+import { MAX_PAST_PLACES } from '../scene-journeys.js';
 import { createMemoryBackup, parseMemoryBackup } from '../memory-backup.js';
 import { worldExtractionProjection } from '../extraction-context.js';
 
@@ -105,6 +106,38 @@ test('两队各走各路，不能按同一目的地合并。单人抵达、留�
     check(scene(ledger, '镜头切到阿绫。'), ['阿绫'], []);
     ledger = move(ledger, '阿绫抵达东城。', 6);
     check(scene(ledger, '镜头切到东城。'), ['阿绫'], ['东城']);
+});
+
+test('新目的地从明确出发处开始生效，同段抵达、切镜和分轮描写一致', () => {
+    const go = '阿舟和阿绫一起前往听雨阁。';
+    for (const [next, party, at] of [
+        ['镜头切到听雨阁。', [], ['听雨阁']],
+        ['镜头切到阿舟。他们抵达听雨阁。', boat, ['听雨阁']],
+        ['阿绫抵达听雨阁。镜头切到听雨阁。', ['阿绫'], ['听雨阁']],
+        ['阿绫抵达听雨阁的消息传来。镜头切到阿舟。', boat, []],
+        ['阿绫改道前往落梅亭。阿绫抵达落梅亭。镜头切到落梅亭。', ['阿绫'], ['落梅亭']],
+    ]) {
+        const text = go + next;
+        check(scene(start(), text), party, at);
+        check(scene(move(start(), text)), party, at);
+        check(scene(move(move(start(), go), next, 2)), party, at);
+        const batch = move(start(), '', 2, {}, { sceneSources: [{ text: go, round: 1 }, { text: next, round: 2 }] });
+        check(scene(batch), party, at);
+    }
+    const sameLine = '阿青前往听雨阁，阿青抵达听雨阁。';
+    const ledger = move(start(), sameLine);
+    check(scene(ledger), ['阿青'], ['听雨阁']);
+    assert.equal(ledger.characters.阿青.locationEvidence, '阿青抵达听雨阁');
+});
+
+test('计划、传闻和未来才会出现的地名不能提前启用镜头', () => {
+    for (const line of ['阿舟计划前往听雨阁。镜头切到听雨阁。', '听说阿舟前往听雨阁。镜头切到听雨阁。',
+        '镜头切到听雨阁。阿舟前往听雨阁。']) {
+        const now = scene(start(), line);
+        assert.deepEqual(now.places, ['客栈']);
+        assert.equal(now.viewpoint, undefined);
+        assert.equal(move(start(), line).sceneState?.viewpoint, undefined);
+    }
 });
 
 test('当前镜头超出近期窗口后延续，各队所知、道具和地域不会串入，续写尾句只临时移动', () => {
@@ -393,6 +426,30 @@ test('模型随切镜更新在场标记时，仍保留切镜之前已确认的�
     }
 });
 
+for (const [action, location] of [['离开客栈', undefined], ['出发前往芦荻港', undefined], ['抵达芦荻港', '芦荻港']]) {
+    test('模型同步更新位置或在场标记时，从出发前的现场确定留守者 · ' + action, () => {
+        const before = start();
+        before.characters.老李.location = '客栈';
+        for (const group of [['阿青'], home]) {
+            const line = group.join('和') + action + '。';
+            const staying = [...home, ...boat].filter(key => !group.includes(key));
+            const expected = move(before, line);
+            for (const present of [true, false]) {
+                const characters = Object.fromEntries(staying.map(key => [key, { present }]));
+                for (const key of group) characters[key] = { present: true, ...(location && { location, locationEvidence: line }) };
+                const patch = move(before, line, 1, { characters });
+                const summary = mergeStateLedger(before, { characters }, 1, line, undefined, { primaryName: '阿青' });
+                for (const ledger of [expected, patch, summary]) {
+                    check(scene(ledger), group, location ? [location] : []);
+                    check(scene(ledger, '镜头切回客栈。'), staying, ['客栈']);
+                    assert.ok(!ledger.sceneState.routes.some(route => route.key === '老李'));
+                    for (const key of group) assert.equal(ledger.sceneState.routes.find(route => route.key === key).origin, '客栈');
+                }
+            }
+        }
+    });
+}
+
 test('全员离开后能切回空客栈，保留地点本身且不带走远的收件人或随身物', () => {
     const { memory, write, plan } = fixture();
     write('阿青和阿月一起抵达芦荻港。');
@@ -417,6 +474,170 @@ test('同一镜头内由同行者明确到达，地点不沿用起点', () => {
     assert.equal(road.characters.阿舟.location, '客栈');
 });
 
+test('同地先后独自抵达，读档和下一轮不把场外收件人及其物品重新带入镜头', () => {
+    const { memory, chat, write, plan } = fixture();
+    write(split);
+    write('镜头切到阿舟。');
+    write('阿绫先抵达芦荻港。', { time: '第4天' });
+    const arrival = '阿舟独自抵达芦荻港。';
+    const alone = result => {
+        assert.match(result.world, /停航消息/);
+        assert.doesNotMatch(result.world, /开市消息|改道消息/);
+        assert.doesNotMatch(result.clue, /伏笔/);
+        assert.ok(!result.plan.injections.some(item => item.kind === 'reunion'));
+    };
+    for (const type of ['normal', 'continue']) alone(plan(arrival, { type }));
+    const cutoff = chat.length;
+    write(arrival);
+    const saved = parseMemoryBackup(JSON.stringify(createMemoryBackup(memory, 'alone')), 'alone').memory;
+    for (const data of [memory, saved]) {
+        check(scene(data.stateLedger), ['阿舟'], ['芦荻港']);
+        alone(plan('查看旧匣。', { data }));
+        const dock = plan('镜头切到芦荻港。', { data });
+        assert.match(dock.world, /改道消息/);
+        assert.match(dock.clue, /伏笔.*旧匣/);
+    }
+    write('风停了。');
+    alone(plan('查看旧匣。'));
+    assert.equal(memory.stateLedger.characters.阿绫.present, false);
+    write('镜头切到芦荻港。');
+    check(scene(memory.stateLedger), boat, ['芦荻港']);
+    assert.match(plan('继续。').clue, /伏笔.*旧匣/);
+    assert.ok(rollbackLiveState(saved, cutoff));
+    check(scene(saved.stateLedger), ['阿舟'], []);
+    check(scene(saved.stateLedger, '阿舟抵达芦荻港。'), boat, ['芦荻港']);
+});
+
+test('默认主视角独自进入已有其他人的地点，合并、分轮和继续预览保持同一现场', () => {
+    const first = '阿绫抵达芦荻港。', last = '阿青独自抵达芦荻港。', tail = '港口下起了雨。';
+    const dock = move(start(), first);
+    const separate = move(dock, last, 2);
+    const combined = move(start(), first + last + tail);
+    const summary = mergeStateLedger(separate, { characters: {} }, 3, tail, undefined, { primaryName: '阿青' });
+    for (const ledger of [separate, combined, move(separate, tail, 3), summary]) {
+        check(scene(ledger), ['阿青'], ['芦荻港']);
+        check(scene(ledger, '镜头切到芦荻港。'), ['阿青', '阿绫'], ['芦荻港']);
+        check(scene(ledger, '阿绫推门而入。'), ['阿青', '阿绫'], ['芦荻港']);
+    }
+});
+
+test('去向未明时遇见的人在恢复后仍在场，不会把任何人送回旧地址或编造目的地', () => {
+    for (const cut of ['', '镜头切到阿青。']) {
+        const empty = move(start(), cut + '阿青离开客栈。');
+        const meet = '阿绫迎面走来。';
+        check(scene(empty, meet), ['阿青', '阿绫'], []);
+        const together = move(empty, meet, 2);
+        for (const ledger of [together, move(together, '雨还在下。', 3), move(start(), cut + '阿青离开客栈。' + meet)]) {
+            check(scene(ledger), ['阿青', '阿绫'], []);
+            check(scene(ledger, '镜头切回客栈。'), ['阿舟', '阿月'], ['客栈']);
+            check(scene(ledger, '阿青抵达东城。'), ['阿青'], ['东城']);
+        }
+    }
+});
+
+test('没有地点的互动不抹去离开依据，原地交谈也不拆散已到达的同行者', () => {
+    const away = move(start(), '阿青离开客栈。');
+    for (const text of ['阿青对我点头。', '阿青走来。']) {
+        const next = move(away, text, 2);
+        assert.deepEqual(next.sceneState.routes, away.sceneState.routes);
+        check(scene(next), ['阿青'], []);
+    }
+    const together = move(start(), '阿青和阿月一起抵达东城。');
+    const talk = move(together, '阿月对我点头。', 2);
+    assert.deepEqual(talk.sceneState.routes, together.sceneState.routes);
+    check(scene(talk, '我们一起赶往芦荻港。'), home, []);
+});
+
+test('地点镜头中的第一人称与现场主角同名行动等价，镜头仍留在该地点', () => {
+    const inn = move(start(), '镜头切回客栈。');
+    for (const action of ['独自离开客栈。', '独自前往芦荻港。', '独自抵达东城。']) {
+        const byName = move(inn, '阿青' + action, 2), firstPerson = move(inn, '我' + action, 2);
+        assert.deepEqual(firstPerson.sceneState, byName.sceneState);
+        check(scene(inn, '我' + action), ['阿月', ...boat], ['客栈']);
+        check(scene(firstPerson), ['阿月', ...boat], ['客栈']);
+        check(scene(firstPerson, '镜头切到阿青。'), ['阿青'], action.includes('抵达') ? ['东城'] : []);
+    }
+});
+
+test('所有人途经第二站后仍能切回空起点，分轮、同轮、备份与回滚得到同一现场', () => {
+    const { memory, chat, write, plan } = fixture();
+    write('阿青和阿月抵达芦荻港。');
+    write('阿舟和阿绫抵达芦荻港。');
+    write('阿青和阿月抵达东城。');
+    const fromPort = '阿舟和阿绫离开芦荻港，赶往东城。', cut = '镜头切回客栈。';
+    check(scene(memory.stateLedger, fromPort + cut), [], ['客栈']);
+    const cutoff = chat.length;
+    write(fromPort);
+    const copy = parseMemoryBackup(JSON.stringify(createMemoryBackup(memory, 'multi')), 'multi').memory;
+    for (const data of [memory, copy]) {
+        check(scene(data.stateLedger), home, ['东城']);
+        check(scene(data.stateLedger, cut), [], ['客栈']);
+        const empty = plan(cut + '看看旧匣。', { data });
+        assert.match(empty.world, /开市消息/);
+        assert.doesNotMatch(empty.world, /城门消息|改道消息|停航消息/);
+        assert.doesNotMatch(empty.clue, /伏笔/);
+    }
+    write(cut);
+    check(scene(memory.stateLedger), [], ['客栈']);
+    check(scene(memory.stateLedger, '镜头切到阿绫。'), boat, []);
+    check(scene(memory.stateLedger, '镜头切到阿青。镜头切回客栈。'), [], ['客栈']);
+    assert.ok(rollbackLiveState(copy, cutoff));
+    check(scene(copy.stateLedger, '镜头切回芦荻港。'), boat, ['芦荻港']);
+    check(scene(copy.stateLedger, '镜头切回从未见过的药铺。'), home, ['东城']);
+});
+
+test('异地抵达只结算一次，不把另一队的所在地写成出发地', () => {
+    const road = move(move(start(), split), '阿青和阿月抵达东城。', 2);
+    for (const verb of ['抵达', '终于来到', '走进了', '返回', '回到']) {
+        const dock = move(road, '阿舟和阿绫' + verb + '芦荻港。', 3);
+        check(scene(dock), home, ['东城']);
+        for (const key of boat) {
+            const route = dock.sceneState.routes.find(item => item.key === key);
+            assert.equal(route.origin, '客栈');
+            assert.equal(route.destination, '芦荻港');
+        }
+        const next = move(dock, '阿绫抵达东城。', 4);
+        assert.equal(next.sceneState.routes.find(item => item.key === '阿绫').origin, '芦荻港');
+    }
+});
+
+test('抵达前的条件不会改动行程、在场名单或收件范围', () => {
+    const { memory, write, plan } = fixture();
+    write(split);
+    const prior = structuredClone(memory.stateLedger.sceneState);
+    for (const line of ['阿绫在抵达芦荻港前就打消了这个念头。', '阿绫抵达芦荻港前，先通知我。', '阿绫离开客栈前，先通知我。']) {
+        assert.doesNotMatch(plan(line).world, /改道消息|停航消息/);
+        write(line);
+        assert.deepEqual(memory.stateLedger.sceneState, prior);
+    }
+});
+
+for (const text of ['阿绫站在我面前。', '阿绫走进来。', '阿绫走了进来。']) {
+    test('明确出现在眼前的人留在现场，不被当成未发生的动作或离开 · ' + text, () => {
+        const road = move(start(), split);
+        check(scene(road, text), [...home, '阿绫'], ['客栈']);
+        const back = move(road, text, 2);
+        check(scene(back), [...home, '阿绫'], ['客栈']);
+        check(scene(back, '镜头切到阿舟。'), ['阿舟'], []);
+    });
+}
+
+test('旧起点只保留有限地名，不保留沿途收件人，也不记录未抵达的改道目标', () => {
+    let ledger = start();
+    for (let i = 1; i <= MAX_PAST_PLACES + 3; i++) {
+        ledger = move(ledger, '阿青出发前往驿站' + i + '。', i * 2 - 1);
+        ledger = move(ledger, '阿青抵达驿站' + i + '。', i * 2);
+    }
+    const old = ledger.sceneState.pastPlaces;
+    assert.equal(old.length, MAX_PAST_PLACES);
+    assert.equal(new Set(old).size, MAX_PAST_PLACES);
+    assert.ok(!old.includes('驿站1'));
+    check(scene(ledger, '镜头切回驿站3。'), [], ['驿站3']);
+    const detour = move(move(ledger, '阿青前往西渡口。', 80), '阿青改道前往东城。', 81);
+    assert.ok(!detour.sceneState.pastPlaces.includes('西渡口'));
+    check(scene(detour, '镜头切到西渡口。'), ['阿青'], []);
+});
+
 test('手动更改无关字段和关闭场景保留旧行程，切回另一方不会将出发地点视为当前所在', () => {
     const previous = move(start(), split);
     const manual = applyStateChanges(previous, payload(2, { characters: { 阿舟: { bodyStatus: '指尖擦伤' } } }), 2);
@@ -438,6 +659,9 @@ test('篡改的行程、非对称同行记录和非法增量不能通过备份�
     broken(copy => { copy.stateLedger.sceneState.routes[0].companions = ['阿舟']; });
     broken(copy => { copy.stateSync.entries.at(-1).postStateDelta.v.sceneState.v.routes[0].destination = '<private>'; });
     broken(copy => { copy.stateSync.entries.at(-1).postStateDelta.v.sceneState = { t: 'o', v: {} }; });
+    broken(copy => { copy.stateLedger.sceneState.pastPlaces = ['客栈', '客栈']; });
+    broken(copy => { copy.stateLedger.sceneState.pastPlaces = Array.from({ length: MAX_PAST_PLACES + 1 }, (_, i) => '驿站' + i); });
+    broken(copy => { copy.stateSync.entries.at(-1).postStateDelta.v.sceneState.v.pastPlaces = ['<private>']; });
     write('镜头切到阿舟。');
     broken(copy => { copy.stateLedger.sceneState.occupants = ['阿舟']; });
     broken(copy => { copy.stateLedger.sceneState.occupants = ['林峰', '林峰']; });
