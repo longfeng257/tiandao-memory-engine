@@ -4,7 +4,7 @@
 
 保留此前的七项连续性修复与消息传播功能，让有原文依据的欠款、补偿、不满和信任变化独立于约定期限按方向和事项持续，逐项核对部分偿付、结清、和解、切镜、备份与回滚后的实际提示和档案。
 
-**当前状态**　工作区为 `C:\Users\86198\Desktop\AI\溯微`。本地 `main` 仍指向 `bf7da62`（父提交 `cc4409b`），比本地记录的 `origin/main`（`402e12d`）领先两个提交。本次接手时有 21 个已跟踪修改和 2 个新文件，目前有 24 个已跟踪修改和 4 个未跟踪新文件。均未暂存、未提交、未推送，未联网刷新远端。用户本次选定「长期行为后果，保留失约、偿还与和解的影响」。**已通过本地验收，正式测试 1,841/1,841 通过。** 第 4 节还剩多场景并行和伏笔自然回收两个发展方向，待用户选择。
+**当前状态**　工作区为 `C:\Users\86198\Desktop\AI\溯微`。本地 `main` 指向 `186de94`（父提交 `700ca18`），比本地记录的 `origin/main`（`402e12d`）领先四个提交。接手时的 24 个工作区改动已提交到 `700ca18`，随后为带时间和物品条件的伏笔补上首次同时满足时的自然轻提示，提交为 `186de94`。当前仅本文件待更新，未推送，未联网刷新远端。**已通过本地验收，正式测试 1,842/1,842 通过。** 多场景并行和更细的提醒间隔仍未实现。
 
 ## 2. 已完成改动清单
 
@@ -33,6 +33,7 @@
 - `world-story.js` 的 `otherMessage`、`received`、`checkDelivery` 和 `worldEvolutionDetails` 按消息、收件人、地区复核语序、部分送达、否定、更正、传闻和将来送达。`index.js` 的 `renderWorldStory` 与 `archive-insights.js` 的 `worldRow` 只在读取时展示核实后的旧档范围，保留编辑选择器对应的原记录。
 - `scene-memory.js` 的 `directQuery` 和 `narrative-memory.js` 的 `relevantGroups` 区分玩家主动查询与自动补充的场景词。避免发现时的人物、地点或近期引文让纯时间伏笔到期后反复触发。玩家可主动查名称、事项或标签。
 - 这次扩充 `tests/story-continuity.test.mjs`、`tests/place-memory.test.mjs`、`tests/world-continuity.test.mjs`、`tests/long-term-ui.test.mjs`，共新增 30 项正式测试。同步更新 `README.md`、`HANDOFF.md`。本机新增被忽略的 `.zcode/seven-recheck-budget.mjs`，保留原诊断脚本和报告。
+- `narrative-memory.js` 现在把带 `trigger.notBefore` 的复合伏笔视为时间门控项。时间门槛首次跨过且人物、地点、物品、前置事项等条件全部满足时，最多给一条低优先级自然提示。未满足条件、私密记录、已解决事项和预览仍不会触发。`tests/story-continuity.test.mjs` 新增该场景回归，`README.md` 已同步边界说明。
 - 接手时的 `history-builder.js`、`memory-plan.js`、`tests/memory-plan.test.mjs` 仅复核，本次没有进一步改动。
 
 ### 上次七项工作区改动（基于 bf7da62）
@@ -78,6 +79,8 @@
 
 ### 本次复核最终验收
 
+- 交接后先提交 `700ca18`，再提交 `186de94`。针对性回归 `node --test tests/story-consequences.test.mjs tests/story-continuity.test.mjs tests/long-term-ui.test.mjs` 通过 229/229，新增复合伏笔测试所在的 `tests/story-continuity.test.mjs` 通过 78/78。
+- 最终 `npm run check` 通过 119 个 JS/MJS 文件，`npm test` 通过 1,842/1,842，失败、跳过、取消均为 0。`git diff --check` 和暂存区检查均通过。测试使用合成聊天、宿主模拟和固定模型返回，未接入真实存档、付费模型或网络请求。
 - Node.js v24.22.3。接手时原对照 19/19 和七个相关测试文件 208/208 均通过。扩展语序、跨楼、日期和消息样例后，首轮 96 项中有 21 项失败。后续还复现了到期轻提示数量 `2 !== 1`、旧档误认送达，以及时间被拒后仍清理身体状态的 `'' !== '手背反复摩擦后红肿'`。曾因对未知地点处理过宽导致关闭地点档案时 `[]` 与 `['西厢']` 不符。以上均已修复，保留原断言。
 - 最终 `npm run check` 通过 115 个 JS/MJS 文件，`npm test` 通过 1,684/1,684，失败、跳过、取消均为 0。`git diff --check` 和 `git diff --cached --check` 均通过。日志保存在 `.zcode/seven-recheck-final-check.log`、`.zcode/seven-recheck-final-test.log`。
 - `node .zcode/continuity-review-bf7da62.mjs` 最终连续运行两次，输出相同，与 `.zcode/continuity7-verified.md` 的表格一致，19/19 符合预期。`node --check .zcode/seven-recheck-budget.mjs` 及 `node .zcode/seven-recheck-budget.mjs` 通过。1,292 组实际提示涵盖顺叙、倒叙、同楼和分楼、两项地点状态，606 组发生精简。另有 1,202 组分配检查覆盖三地与必要账本、状态协议。未发现单独注入旧状态或诊断数量不符。
