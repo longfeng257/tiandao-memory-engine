@@ -1,5 +1,5 @@
 import { normalizeFarHistory, trimFarHistoryFromRound, invalidateFarHistoryRange, mapFarHistoryAfterDeletion, chooseFarHistorySegmentBaseline, buildFarHistoryCommit } from './far-history.js';
-import { parseStoryTime } from './story-clock.js';
+import { parseStoryTime, storyTimeMentions } from './story-clock.js';
 import { buildEvidenceView, containsPublicEvidence } from './evidence-view.js';
 import { buildSourceProvenance } from './source-provenance.js';
 import { buildArchiveStateInstruction, buildLiveArchiveSource, normalizeLiveArchiveSource, getArchiveReadView, planArchiveExtraction, checkArchiveFields } from './live-archive.js';
@@ -715,6 +715,7 @@ export function applyStateChanges(previous, payload, roundNumber = 0, sourceText
     const allowed = new Set(['time', 'characters', 'todosAdd', 'todosComplete', 'todosCancel', 'todosExpire']);
     if (Object.keys(patch).some(key => !allowed.has(key))) throw Error('状态变更含未知字段');
     if (patch.time !== undefined && typeof patch.time !== 'string') throw Error('故事时间必须为文本');
+    const clock = ledgerClock(previous.time, patch.time, sourceText);
     if (patch.characters !== undefined && !isPlainObject(patch.characters)) throw Error('人物状态格式无效');
     const list = (value, label) => {
         if (value === undefined) return [];
@@ -771,7 +772,7 @@ export function applyStateChanges(previous, payload, roundNumber = 0, sourceText
         incoming.removedItemsLock = list(change.removedItemsLockAdd, 'removedItemsLockAdd');
         incoming.unlockedItems = unlock;
         const merged = mergeCharacterRecord(key, old, incoming, name, roundNumber,
-            existingKeys.has(key) ? previous.characters[key] : null, identityChars, patch.time, sourceText);
+            existingKeys.has(key) ? previous.characters[key] : null, identityChars, clock.rejected ? undefined : patch.time, sourceText);
         knownChars[key] = merged;
         if (shouldTrackCharacter(key, merged, { existing: existingKeys.has(key) })) chars[key] = merged;
         else delete chars[key];
@@ -780,8 +781,8 @@ export function applyStateChanges(previous, payload, roundNumber = 0, sourceText
     if (conflicts.size) throw Error(conflicts.values().next().value);
     const todos = applyTodoChanges(resolveTodoPeople(previous.todosAndPromises, identityChars),
         { ...patch, todosAdd: resolveTodoPeople(patch.todosAdd, identityChars) }, roundNumber);
-    const ledger = normalizeStateLedger({ ...previous, ...(patch.time !== undefined ? { time: patch.time } : {}),
-        characters: chars, todosAndPromises: expireTodosByStoryTime(todos, patch.time !== undefined ? patch.time : previous.time) });
+    const ledger = normalizeStateLedger({ ...previous, time: clock.time,
+        characters: chars, todosAndPromises: reviewDeadlines(previous, todos, clock) });
     return reviewBodyChanges(previous, ledger, patch.characters, sourceText);
 }
 
@@ -796,6 +797,9 @@ export async function extractStateChanges(settings, ledger, turn, options = {}) 
     const baseRound = options.baseRound ?? 0;
     const dialogueText = stripStateUpdateBlocks(turn.dialogueText);
     const context = extractionContext(settings, ledger, dialogueText, turn.userName);
+    const consequenceHints = settings.narrativeMemory === true && options.priorArchive
+        ? narrativeHints(options.priorArchive.filter(entry => entry.stateArchiveSource), dialogueText, turn.startMessageId,
+            { storyTime: ledger.time, characters: ledger.characters, consequencesOnly: true }) : '';
     const worldSimulation = options.allowWorldSimulation === true && resolveWorldMode(settings) !== 'off';
     const worldProjection = worldSimulation ? worldExtractionProjection(ledger, {
         archive: options.priorArchive, factions: options.factions, playerNames: turn.playerNames ?? turn.userName,
@@ -811,7 +815,7 @@ export async function extractStateChanges(settings, ledger, turn, options = {}) 
                     { allowWorldSimulation: worldSimulation }) + (settings.scopedLedger ? EXTRACTION_SCOPE_RULE : '')
                     + (worldSimulation ? WORLD_EXTRACTION_RULE : '') },
                 { role: 'user', content: (turn.hostContext ? `${turn.hostContext}\n（以上设定与世界书仅用于人物身份、人称性别与专有名词消歧；凡与当前【状态快照】或【本次剧情原文】冲突的初始设定，一律以状态快照和剧情原文为准，不得用设定里的初始穿着/物品/关系覆盖当前状态。）\n\n` : '') + '【状态快照】\n' + JSON.stringify(context.ledger, promptLedgerField)
-                    + (worldProjection ? '\n【场外推演资料】' + worldProjection : '')
+                    + consequenceHints + (worldProjection ? '\n【场外推演资料】' + worldProjection : '')
                     + '\n【本次剧情原文】\n' + dialogueText },
             ], { signal: options.signal });
             payload = parseStateUpdateJson(output);
@@ -3128,7 +3132,65 @@ function statedRecoveries(prose, characters) {
 
 // A fortnight is a narrative cleanup threshold, not evidence of a medical outcome.
 const COLD_REVIEW_DAYS = 14;
-const speculativeTime = /[?？]|计划|打算|准备|预计|假如|如果|回忆|想起|曾经|希望|约定|将会|可能|也许|届时|到时候/u;
+const speculativeTime = /[?？]|计划|打算|准备|预计|假如|如果|假设|倘若|要是|回忆|回想|想起|记得|曾经|梦见|当年|希望|约定|约好|将会|可能|也许|届时|到时候|尚未|还没到|等到|明[天日]|[天日](?:再|才会|将|之前|前|以后再)|(?:并非|不是|没到|未到|定在|定于)\s*(?:第|\d)|还早|快到|期限|截止日/u;
+const currentTimeCue = /现在|此刻|如今|已是|已经到了|时间(?:回溯|倒流)|时光倒流|[天日]到了/u;
+const timeQuote = /“[^”]*(?:”|$)|「[^」]*(?:」|$)|『[^』]*(?:』|$)|‘[^’]*(?:’|$)|"[^"\n]*(?:"|$)/gu;
+
+function presentDateClauses(line) {
+    if (/[?？]/u.test(line)) return [];
+    return line.split(/[,，]/u).filter(clause => currentTimeCue.test(clause)
+        && !speculativeTime.test(clause) && storyTimeMentions(clause).length);
+}
+
+// An unrelated jump cannot validate a date that appeared only in a question.
+function matchesElapsedTime(line, before, candidate) {
+    const start = parseStoryTime(before);
+    if (!start || candidate?.calendar !== start.calendar || !hasTimeJump(line, before, { includeNextDay: true })) return false;
+    const elapsed = line.match(/([\d一二三四五六七八九十两]+)\s*(天|日|周|星期)/u);
+    const count = elapsed ? parseStoryTime(elapsed[1] + '天')?.day : /次日|翌[日晨]|隔[天日]|一夜过后/u.test(line) ? 1 : null;
+    return Boolean(count) && candidate.day - start.day === count * (/周|星期/u.test(elapsed?.[2]) ? 7 : 1);
+}
+
+// Veto dates supported only by hypothetical or retrospective language. Keep
+// legacy updates without a quote, and allow a separate real jump in the turn.
+function ledgerClock(previous, proposed, sourceText) {
+    const before = asString(previous, '未知时间');
+    const time = asString(proposed, before);
+    if (time === before || !sourceText) return { time };
+    const candidate = parseStoryTime(time);
+    let contradicted = false, observed = false;
+    const relevant = (line, dates = storyTimeMentions(line)) => !candidate || !dates.length
+        ? line.includes(time.normalize('NFKC')) : dates.some(date => {
+            const stamp = parseStoryTime(date);
+            return stamp.calendar === candidate.calendar && stamp.day === candidate.day
+                && (stamp.minute === null || candidate.minute === null || candidate.minute === stamp.minute);
+        });
+    const body = buildEvidenceView(sourceText).publicText.normalize('NFKC');
+    const prose = body.replace(timeQuote, quote => {
+        if (relevant(quote)) contradicted = true;
+        return ' ';
+    });
+    for (const line of prose.split(/[。！!\n；;]|(?<=\?)/u)) {
+        const dates = storyTimeMentions(line);
+        // Bind a stated present to its own clause. A recollection can precede
+        // it, and a plan for another date can follow in the very same sentence.
+        const anchors = presentDateClauses(line);
+        if (anchors.some(clause => relevant(clause))) observed = true;
+        else if (anchors.length || speculativeTime.test(line)) {
+            if (relevant(line, dates) || (!dates.length && /(?:次日|隔天|翌日|[\d一二三四五六七八九十两半]+(?:天|日|周|个月|年)(?:后|过去)|(?:跳过|过了|经过)[\d一二三四五六七八九十两半])/u.test(line))) contradicted = true;
+        } else if (relevant(line, dates) || (!dates.length && matchesElapsedTime(line, before, candidate))) observed = true;
+    }
+    return contradicted && !observed ? { time: before, rejected: true } : { time };
+}
+
+function reviewDeadlines(previous, todos, clock) {
+    if (clock.rejected) {
+        // A model can also include an explicit expiration with the mistaken date.
+        const active = new Set(normalizeTodoList(previous.todosAndPromises).filter(isTodoActive).map(todo => todo.id));
+        for (const todo of todos) if (todo.status === 'expired' && active.has(todo.id)) delete todo.status;
+    }
+    return expireTodosByStoryTime(todos, clock.time);
+}
 
 function coversFortnight(text, before) {
     if (!text || speculativeTime.test(text)) return false;
@@ -3149,7 +3211,12 @@ function coversFortnight(text, before) {
 function bodyReviewWindow(before, after, prose) {
     // Keep the evidence after each boundary: a later overnight skip must not hide a relapse.
     const sentences = prose.split(/[。！!\n；;]/u);
-    const overnight = text => !speculativeTime.test(text) && hasTimeJump(text, before, { includeNextDay: true });
+    const overnight = text => {
+        // Mixed sentences need the accepted ledger date to confirm a jump.
+        if (speculativeTime.test(text)) return false;
+        const anchors = presentDateClauses(text);
+        return (anchors.length ? anchors : [text]).some(clause => hasTimeJump(clause, before, { includeNextDay: true }));
+    };
     const index = sentences.findLastIndex(overnight);
     const longIndex = sentences.findLastIndex(sentence => coversFortnight(sentence, before));
     const start = parseStoryTime(before), end = parseStoryTime(after);
@@ -3181,7 +3248,7 @@ function supportsBodyFact(item, prose) {
 }
 
 function reviewBodyChanges(previous, ledger, changes, sourceText) {
-    const prose = buildEvidenceView(sourceText).publicText.replace(/“[^”]*”|「[^」]*」|"[^"\n]*"/gu, '');
+    const prose = buildEvidenceView(sourceText).publicText.replace(timeQuote, '');
     const bodyWindow = bodyReviewWindow(previous.time, ledger.time, prose);
     const jump = bodyWindow.jump;
     const bodyProse = bodyWindow.text;
@@ -3587,14 +3654,15 @@ export function mergeStateLedger(oldLedger, parsedLedger, roundNumber = 0, sourc
         ? next.characters
         : null;
     const identityChars = characterIdentityIndex(previousChars, nextChars);
-    const mergedTodos = expireTodosByStoryTime(mergeTodoList(
+    const clock = ledgerClock(previous.time, next.time, sourceText);
+    const mergedTodos = reviewDeadlines(previous, mergeTodoList(
         resolveTodoPeople(previous.todosAndPromises, identityChars),
         resolveTodoPeople(next.todosAndPromises, identityChars), roundNumber,
-    ), asString(next.time, asString(previous.time, '')));
+    ), clock);
 
     if (!nextChars) {
         return reviewBodyChanges(previous, {
-            time: asString(next.time, asString(previous.time, "未知时间")),
+            time: clock.time,
             characters: normalizeStateLedger(previous).characters,
             todosAndPromises: mergedTodos,
         }, nextChars, sourceText);
@@ -3638,7 +3706,7 @@ export function mergeStateLedger(oldLedger, parsedLedger, roundNumber = 0, sourc
             roundNumber,
             matchedKey && Object.prototype.hasOwnProperty.call(previousChars, matchedKey) ? previousChars[matchedKey] : null,
             identityChars,
-            next.time,
+            clock.rejected ? undefined : next.time,
             sourceText,
         );
         knownChars[previousName] = mergedChars[previousName];
@@ -3652,7 +3720,7 @@ export function mergeStateLedger(oldLedger, parsedLedger, roundNumber = 0, sourc
     }
 
     const ledger = normalizeStateLedger({
-        time: asString(next.time, asString(previous.time, "未知时间")),
+        time: clock.time,
         characters: mergedChars,
         todosAndPromises: mergedTodos,
     });
@@ -3974,7 +4042,8 @@ ${dialogueText}
     const narrativeArchive = priorArchive.filter(entry => entry.stateArchiveSource);
     const narrativeMemory = settings.narrativeMemory === true;
     if (narrativeEvidence) {
-        userPrompt += narrativeHints(narrativeArchive, stripStateUpdateBlocks(dialogueText), startMessageId, { storyTime: stateInputLedger.time });
+        userPrompt += narrativeHints(narrativeArchive, stripStateUpdateBlocks(dialogueText), startMessageId,
+            { storyTime: stateInputLedger.time, characters: stateInputLedger.characters });
     }
     const worldMode = resolveWorldMode(settings);
     const allowWorldSimulation = turnInfo.allowWorldSimulation === true && archivePlan.worldNotes?.missing.includes(currentRound);

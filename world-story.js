@@ -2,21 +2,26 @@ import { characterDisplayName, characterNameIndex, normalizeGrowth } from './cha
 import { growthSource, isPublicGrowth } from './growth-continuity.js';
 import { isTodoActive, isTodoInvolved, isTodoKnown, normalizeTodoList } from './todo-memory.js';
 import { matchScenePlace } from './place-memory.js';
+import { resolvePlace } from './place-identity.js';
 import { publicEvidenceText } from './evidence-view.js';
 import { compareStoryTime, parseStoryTime } from './story-clock.js';
+import { checkDelivery, deliveryLabels, isDispatch, legacyDispatch, messageFields, normalizeRecipients } from './world-delivery.js';
+
+export { checkDelivery } from './world-delivery.js';
 
 export const WORLD_MODES = Object.freeze({ off: '关闭剧情推进', routine: '日常自动推进',
     autonomous: '全面自动推进', review: '先审阅再采用' });
 
 // Caps on what one request may carry. The archive itself is never trimmed.
-export const WORLD_PROMPT_LIMITS = Object.freeze({ activeHints: 16, closedHints: 48, injected: 12,
+export const WORLD_PROMPT_LIMITS = Object.freeze({ activeHints: 16, closedHints: 48, injected: 12, messageHints: 12, messageChars: 2400,
     publicOffstageChars: 2400, privateOffstageChars: 8000 });
 
 export const resolveWorldMode = settings => Object.hasOwn(WORLD_MODES, settings?.worldMode) ? settings.worldMode : 'off';
 const text = (value, max, empty = false) => typeof value === 'string' && (empty || Boolean(value.trim()))
     && value.length <= max && !/[<>\u0000-\u001f]/u.test(value);
 const decisionValues = ['accepted', 'pending', 'rejected'];
-const threadKey = note => JSON.stringify([note.actorType ?? 'character', note.actor, fold(note.thread)]);
+// A communication about a thread is distinct from the underlying local event.
+const threadKey = note => JSON.stringify([note.actorType ?? 'character', note.actor, fold(note.thread), fold(note.messageKey || '')]);
 const fold = value => value.trim().normalize('NFKC').toLowerCase();
 const endRound = value => Math.max(0, ...String(value ?? '').split('-').map(Number).filter(Number.isFinite));
 
@@ -37,6 +42,8 @@ export function worldExtractionRule(mode, { narrativeMemory = false } = {}) {
             '可选字段 {"occurredAt":"发生时间","knownAt":"获知时间","channel":"传播渠道","knownBy":["获知人"],"knownIn":["消息已传到的地区"]}。沿用正文明确的故事时间（如第3天、2026-05-01 09:00），不把计划当结果、回忆当新进展。获知不得早于发生。',
             '时间锚点尽量沿用账本的同一历法与精度；本段明确承接已有日期时，可据此写完整日期与时刻，不凭相对措辞编造日期。knownAt 已有明确时刻时保留时刻；当前时间不明、只知同一天而不知时刻、或历法无法对齐时，不能判定该消息已送达。',
             '当地可见的变化只写 location 和 observable。跨地传播或限定知情时，channel、knownBy 和 knownIn 只引用 evidence 中明示的渠道、实际收信人或传达地区，获知时间不明就省略。不凭空传播，不把提及、寄出视为送达。无可感知迹象用 hidden。',
+            '同一消息的传播另写 observed，沿用原 actor、thread 和 messageKey（稳定的消息名，最多80字，不随渠道或版本变化）。delivery 取 sent 寄出、in_transit 在途、intercepted 截获、delivered 收到、rumor 收到传言或误传、corrected 收到澄清。每条写明 channel。每个版本、获知时刻或传播阶段分条写，activity 记实际传播动作，不把传言当事实。',
+            '寄出、在途、截获用 hidden，不授予任何人知情，可用 unconfirmedBy、unconfirmedIn 记原文明示的待核实对象。确收用 observable 逐字摘录本人收到的内容，限120字，不夹带旁人、真相或动机。evidence 用同一句写明渠道、收件人或地区、送达和内容，误传或澄清须有明确措辞。只有实际获知者更新自己的版本，地区传到不等于人人知情。后台 messages 是此前的分人、分地区记录，不能作为新证据。',
         ] : []),
         '正文明确发生的进展用 kind=observed，evidence 引用进展原文。补充创作的幕后发展用 kind=proposed，evidence 引用本轮明确时间跳跃、到期约定或因果触发原文。observed 与 proposed 分开处理，推演内容只放 worldNotes。l0_summary、stateLedger、stateUpdate、placeNotes、relationNotes 和 factChanges 只记录正文已发生的事实。',
         (narrativeMemory ? 'proposed 只为场外人物或独立势力生成，' : 'proposed 只为场外人物生成，') + '人物返回当前场景须由正文成立。依据其性格、已知信息、资源和行程时长行动；未知秘密不能成为动机。不代替玩家决定行动、感情或立场。角色卡和世界设定优先。',
@@ -68,8 +75,15 @@ const goalLabels = { target: '长期目标', motive: '动机', obstacle: '阻碍
 const effectLabels = { confirmed: '已确认后果', ongoing: '持续影响', potential: '潜在影响（尚未发生）' };
 
 // For the player's archive and review only. The main prompt has its own visibility checks.
-export function worldEvolutionDetails(note) {
+export function worldEvolutionDetails(note, delivery = checkDelivery(note)) {
     const details = [];
+    if (note.messageKey) {
+        const verified = delivery.knownBy?.length || delivery.knownIn?.length;
+        const disputed = !verified && ['delivered', 'rumor', 'corrected'].includes(note.delivery);
+        details.push('消息：' + note.messageKey + ' · ' + (disputed ? '送达待核实' : deliveryLabels[note.delivery]));
+    }
+    if (delivery.unconfirmedBy?.length) details.push('收件待核实：' + delivery.unconfirmedBy.join('、'));
+    if (delivery.unconfirmedIn?.length) details.push('传达地区待核实：' + delivery.unconfirmedIn.join('、'));
     if (note.goal) {
         details.push(`长期目标（${goalStatuses[note.goal.status]}）：${note.goal.target}`);
         for (const [key, label] of Object.entries(goalLabels)) {
@@ -126,7 +140,7 @@ function evolutionFields(raw) {
 }
 
 const occurrence = note => note.occurredAt || note.time;
-const audienceFields = ['knownBy', 'knownIn'];
+const audienceFields = ['knownBy', 'knownIn', 'unconfirmedBy', 'unconfirmedIn'];
 function continuityFields(raw) {
     const fields = {};
     if (raw.actorType !== undefined) {
@@ -177,8 +191,9 @@ export function worldPlayerNames(characters = {}, names = []) {
 const playerReference = /玩家|\{\{user\}\}|(?<![自忘])你(?!们好)|(?<![自忘故敌])我[们的]|(?<!\p{Script=Han})我(?![方军国校])|(?:与|跟|为|给|向|等|陪|和|替|对|帮|帮助|找|叫|邀|见|救|把|将|带|送|护|接|拉|随|让|派|请|通知|委托|看望|照顾)(?:着|了|上|到|住)?我/u;
 
 export function involvesPlayer(note, names) {
-    const parts = [note.actor, note.thread, note.activity, note.observable, note.location,
+    const parts = [note.actor, note.thread, note.messageKey, note.activity, note.observable, note.location,
         ...Object.values(note.goal || {}), ...Object.values(note.effects || {}),
+        ...(Array.isArray(note.unconfirmedBy) ? note.unconfirmedBy : []),
         ...(Array.isArray(note.knownBy) ? note.knownBy : []), note.kind === 'observed' && note.evidence];
     return parts.some(value => {
         if (typeof value !== 'string') return false;
@@ -232,10 +247,12 @@ export function normalizeWorldNotes(value, { strict = false, sourceText, charact
             || !['observed', 'proposed'].includes(raw.kind) || !['routine', 'major'].includes(raw.impact)
             || !['hidden', 'observable'].includes(raw.visibility)
             || (raw.visibility === 'hidden' && raw.observable.trim())) { invalid(); continue; }
-        const fields = continuityFields(raw), evolution = evolutionFields(raw);
+        const fields = continuityFields(raw), evolution = evolutionFields(raw), message = messageFields(raw, fromModel);
         const evidence = raw.evidence.trim();
         const occurrenceTime = fields?.occurredAt || raw.time;
-        if (!fields || !evolution) { invalid(); continue; }
+        if (!fields || !evolution || !message || (message.messageKey && (!usable(message.messageKey) || !usable(fields.channel)))) { invalid(); continue; }
+        Object.assign(fields, message);
+        if (fromModel && (isDispatch(fields) || (fields.messageKey && !fields.knownBy?.length && !fields.knownIn?.length))) delete fields.knownAt;
         if (fields.knownAt && occurrenceTime) {
             const knownOrder = compareStoryTime(fields.knownAt, occurrenceTime);
             if (knownOrder === 'before' || knownOrder === 'incomparable') { invalid(); continue; }
@@ -257,10 +274,18 @@ export function normalizeWorldNotes(value, { strict = false, sourceText, charact
                 if (characters[actor]?.present === true || (raw.kind === 'proposed' && characters[actor]?.present !== false)) { onSkip?.(); continue; }
             }
             // Never silently drop a restriction and turn a private delivery into local news.
-            const audience = [...(fields.knownBy ?? []), ...(fields.knownIn ?? [])];
+            if (!fields.messageKey) {
+                delete fields.unconfirmedBy;
+                delete fields.unconfirmedIn;
+            }
+            const audience = audienceFields.flatMap(key => fields[key] || []);
             if ((fields.channel || audience.length) && (!usable(fields.channel) || typeof evidenceSource !== 'string'
-                || ![fields.channel, ...audience].every(term => usable(term) && evidenceSource.includes(term)))) continue;
-            if (fields.knownBy) fields.knownBy = [...new Set(fields.knownBy.map(name => ledgerActorKey(characters, name) ?? name))];
+                || ![fields.channel, ...audience].every(term => usable(term) && (fields.messageKey ? evidence : evidenceSource).includes(term)))) continue;
+            const checked = checkDelivery({ ...fields, evidence, kind: raw.kind, observable: raw.observable.trim(), thread: raw.thread.trim() }, true, evidenceSource);
+            for (const key of audienceFields) if (checked[key]) fields[key] = checked[key];
+            if (!checked.knownAt) delete fields.knownAt;
+            normalizeRecipients(fields, characters);
+            if (audienceFields.some(key => fields[key]?.length > 16)) continue;
         }
         const decision = fromModel ? (raw.kind === 'observed' || mode === 'autonomous'
             || (mode === 'routine' && raw.impact === 'routine') ? 'accepted' : 'pending') : raw.decision;
@@ -293,6 +318,9 @@ export function worldStoryRecords(archive = [], generationEnd = Infinity) {
     const records = [], recordsById = new Map(), decisions = [];
     const sources = archive.filter(entry => entry?.level === 0 && Number.isInteger(entry.startMessageId)
         && entry.startMessageId >= 0 && Number.isInteger(entry.endMessageId) && entry.endMessageId >= entry.startMessageId
+        && (entry.visibility === undefined || entry.visibility === 'public')
+        && (entry.stateMessageId === undefined || (Number.isSafeInteger(entry.stateMessageId)
+            && entry.stateMessageId >= -1 && entry.stateMessageId <= generationEnd))
         && entry.endMessageId <= generationEnd).sort((a, b) => a.endMessageId - b.endMessageId);
     for (const entry of sources) {
         for (const note of entry.worldNotes || []) {
@@ -427,7 +455,18 @@ function hintThread(current, latest) {
     if (note.time) entry.time = note.time;
     entry.visibility = note.visibility;
     if (note.visibility === 'observable' && note.observable) entry.observable = note.observable;
-    Object.assign(entry, continuityFields(note));
+    const checked = checkDelivery(note);
+    Object.assign(entry, continuityFields(checked));
+    if (note.messageKey) {
+        entry.messageKey = note.messageKey;
+        if (isDispatch(note) || checked.knownBy?.length || checked.knownIn?.length) entry.delivery = note.delivery;
+        // The current action is not everybody's current version. Receipts are
+        // projected separately below, including versions from older actions.
+        delete entry.knownAt;
+        delete entry.knownBy;
+        delete entry.knownIn;
+        delete entry.observable;
+    }
     // Unadopted metadata and even adopted possibilities never become a factual baseline.
     if (current?.note.goal) entry.goal = current.note.goal;
     const { confirmed } = current?.note.effects ?? {};
@@ -479,7 +518,13 @@ export function worldStoryHints(archive, startMessageId, limits = WORLD_PROMPT_L
     const jump = hasTimeJump(limits.dialogue, limits.storyTime);
     const activeLimit = Math.min(limits.activeHints ?? WORLD_PROMPT_LIMITS.activeHints, WORLD_PROMPT_LIMITS.activeHints);
     const closedLimit = Math.min(limits.closedHints ?? WORLD_PROMPT_LIMITS.closedHints, WORLD_PROMPT_LIMITS.closedHints);
-    const records = limits.records ?? worldStoryRecords(archive, startMessageId - 1);
+    const records = (limits.records ?? worldStoryRecords(archive, startMessageId - 1)).filter(({ note }) => {
+        if (!note.messageKey) return true;
+        if (isDispatch(note)) return occurredBy(note, limits.storyTime);
+        if (!visibleAt(note, limits.storyTime)) return false;
+        const receipt = checkDelivery(note);
+        return receipt.knownBy?.length || receipt.knownIn?.length;
+    });
     const current = new Map(currentWorldThreads(records).map(record => [threadKey(record.note), record]));
     const latest = new Map();
     for (const record of records) latest.set(threadKey(record.note), record);
@@ -495,11 +540,27 @@ export function worldStoryHints(archive, startMessageId, limits = WORLD_PROMPT_L
             const note = (now ?? last).note;
             closed.push({ actor: note.actor, ...(note.actorType ? { actorType: note.actorType } : {}),
                 thread: note.thread, stage: note.stage, decision: last.note.decision,
+                ...(note.messageKey ? { messageKey: note.messageKey, delivery: note.delivery } : {}),
                 ...(now?.note.goal ? { goalStatus: now.note.goal.status } : {}) });
         }
     }
-    const hints = active.length || closed.length
-        ? '\n【此前世界剧情记录，遵守各项采纳状态】\n' + JSON.stringify({ active, closed }) : '';
+    const messages = [];
+    let remaining = WORLD_PROMPT_LIMITS.messageChars - 1;
+    const versions = worldMessageVersions(records, { ...limits, includePending: true }).sort((a, b) => fresh(b) - fresh(a));
+    for (const { note } of versions) {
+        if (messages.length >= WORLD_PROMPT_LIMITS.messageHints) break;
+        const { actor, actorType, thread, messageKey, delivery, channel, knownBy, knownIn, unconfirmedBy, unconfirmedIn } = note;
+        const message = { actor, actorType, thread, messageKey, delivery, channel, knownAt: note.knownAt || undefined,
+            knownBy: knownBy.length ? knownBy : undefined, knownIn: knownIn.length ? knownIn : undefined,
+            unconfirmedBy: unconfirmedBy.length ? unconfirmedBy : undefined, unconfirmedIn: unconfirmedIn.length ? unconfirmedIn : undefined,
+            observable: isDispatch(note) ? undefined : note.observable };
+        const cost = JSON.stringify(message).length + 1;
+        if (cost > remaining) continue;
+        remaining -= cost;
+        messages.push(message);
+    }
+    const hints = active.length || closed.length || messages.length
+        ? '\n【此前世界剧情记录，遵守各项采纳状态】\n' + JSON.stringify({ active, closed, ...(messages.length ? { messages } : {}) }) : '';
     return (jump ? jumpReview : '') + hints;
 }
 
@@ -522,29 +583,158 @@ function sceneContext(scene, primaryName, current) {
         inferredScene: Array.isArray(scene?.currentPlaces) };
 }
 
-// A mention can rank a relevant thread, but cannot turn someone into a recipient.
-function scenePriority(note, context, storyTime) {
-    const { people, present, places, query, viewer } = context;
+function occurredBy(note, storyTime) {
     const at = occurrence(note);
-    if (note.visibility !== 'observable' || !note.observable?.trim()) return null;
-    if (at) {
-        const eventOrder = compareStoryTime(at, storyTime);
-        if (eventOrder !== 'before' && eventOrder !== 'same') return null;
-    }
+    return !at || ['before', 'same'].includes(compareStoryTime(at, storyTime));
+}
+
+function visibleAt(note, storyTime) {
+    if (note.visibility !== 'observable' || !note.observable?.trim() || !occurredBy(note, storyTime)) return false;
     if (note.knownAt) {
         const deliveryOrder = compareStoryTime(note.knownAt, storyTime);
-        const occurrenceOrder = compareStoryTime(note.knownAt, at);
+        const occurrenceOrder = compareStoryTime(note.knownAt, occurrence(note));
         if ((deliveryOrder !== 'before' && deliveryOrder !== 'same')
-            || (occurrenceOrder !== 'same' && occurrenceOrder !== 'after')) return null;
+            || (occurrenceOrder !== 'same' && occurrenceOrder !== 'after')) return false;
     }
+    return true;
+}
 
-    const scoped = note.knownBy?.length || note.knownIn?.length;
-    const recipient = terms(note.knownBy).some(name => present.has(name) || viewer === name);
-    const delivered = terms(note.knownIn).some(region => (context.placeContext
-        ? matchScenePlace(context.placeContext, region) : null) ?? places.includes(region));
-    if (scoped && (!usable(note.channel) || !(recipient || delivered))) return null;
+const scopedMessage = note => Boolean(note.messageKey || audienceFields.some(key => note[key]?.length) || legacyDispatch(note));
+const receivedAt = note => note.knownAt || occurrence(note);
+const reachableRegion = (context, name) => (context.placeContext
+    ? matchScenePlace(context.placeContext, name) : null) ?? context.places.includes(fold(name));
+
+// Keep a day-only entry and the latest timed entry on that same day until
+// they agree or a later day supersedes both. A flashback cannot erase either.
+function advanceDelivery(index, slot, update) {
+    const latest = [];
+    for (const previous of index.get(slot) || []) {
+        if (!update.time || !previous.time) continue;
+        const order = compareStoryTime(update.time, previous.time);
+        if (order === 'before') return;
+        if (order === 'incomparable') latest.push(previous);
+    }
+    latest.push(update);
+    index.set(slot, latest);
+}
+
+function agreedDelivery(latest) {
+    const last = latest.at(-1).record.note;
+    return latest.every(({ record: { note } }) => note.observable === last.observable && note.delivery === last.delivery);
+}
+
+// Replay only the accepted receipts on this branch. A later dispatch, loss or
+// correction to B cannot erase A's copy. Group audiences again only when their
+// last receipts share the very same source, channel and time.
+export function worldMessageVersions(records, { storyTime, characters, placeContext, history = false, includePending = false } = {}) {
+    const threads = new Map(), groups = new Map();
+    function add(record, field, target) {
+        if (!groups.has(record)) groups.set(record, { knownBy: [], knownIn: [], unconfirmedBy: [], unconfirmedIn: [] });
+        const names = groups.get(record)[field];
+        if (!names.includes(target)) names.push(target);
+    }
+    let owners;
+    for (const record of records) {
+        const source = record.note;
+        if (source.decision !== 'accepted') continue;
+        if (!scopedMessage(source)) {
+            // A legacy thread can be replaced by an ordinary hidden/local update.
+            if (threads.size) threads.delete(threadKey(source));
+            continue;
+        }
+        const pending = isDispatch(source);
+        if (!usable(source.channel) || (pending ? !includePending || !occurredBy(source, storyTime) : !visibleAt(source, storyTime))) continue;
+        const note = checkDelivery(source);
+        const fields = pending ? ['unconfirmedBy', 'unconfirmedIn'] : ['knownBy', 'knownIn'];
+        if (!fields.some(field => note[field]?.length)) continue;
+        const key = threadKey(note);
+        if (!threads.has(key)) threads.set(key, { receipts: new Map(), routes: new Map() });
+        const { receipts, routes } = threads.get(key);
+        for (const field of fields) for (const name of note[field] || []) {
+            if (!usable(name)) continue;
+            let id = fold(name), target = name;
+            const personTarget = field.endsWith('By');
+            if (personTarget) {
+                owners ??= characterNameIndex(characters);
+                const person = owners.get(id);
+                if (person === null) continue;
+                if (person) { id = fold(person); target = person; }
+            } else if (placeContext?.atlas) {
+                const place = resolvePlace(placeContext.atlas, name);
+                if (place === false) continue;
+                if (place) id = place.id;
+            }
+            if (history) { add(record, field, target); continue; }
+            const slot = (personTarget ? 'person/' : 'region/') + id;
+            const time = pending ? occurrence(note) : receivedAt(note);
+            // The latest transport event is independent of a previously received
+            // version. A receipt clears an older pending copy for this target only.
+            const update = { record, field, target, time };
+            if (includePending && note.messageKey) advanceDelivery(routes, slot, update);
+            if (!pending) advanceDelivery(receipts, slot, update);
+        }
+    }
+    for (const { receipts, routes } of threads.values()) {
+        for (const latest of receipts.values()) {
+            const { record, field, target } = latest.at(-1);
+            if (agreedDelivery(latest)) add(record, field, target);
+        }
+        for (const latest of routes.values()) {
+            const { record, field, target } = latest.at(-1);
+            if (isDispatch(record.note) && agreedDelivery(latest)) add(record, field, target);
+        }
+    }
+    return [...groups].map(([record, scope]) => ({ ...record, ...(history ? { sourceNote: record.note } : {}),
+        note: { ...record.note, ...scope } }));
+}
+
+// Archive display only. Keep the editor bound to the original record, never to
+// an audience subset or a synthesized combination of several deliveries.
+export function worldDeliveryOverview(records, current, ledger) {
+    const heads = new Map(current.map(record => [threadKey(record.note), record.sourceNote ?? record.note]));
+    const rows = new Map();
+    for (const { note, roundRange } of worldMessageVersions(records, { storyTime: ledger?.time, characters: ledger?.characters, includePending: true })) {
+        const head = heads.get(threadKey(note));
+        if (!head) continue;
+        const audience = [note.knownBy.join('、'), note.knownIn.length && '传至' + note.knownIn.join('、'),
+            note.unconfirmedBy.length && '收件待核实：' + note.unconfirmedBy.join('、'),
+            note.unconfirmedIn.length && '传达地区待核实：' + note.unconfirmedIn.join('、')].filter(Boolean).join(' · ');
+        const detail = [audience, deliveryLabels[note.delivery] || '已送达', note.knownAt || '第 ' + roundRange + ' 轮记录',
+            note.channel, note.observable].filter(Boolean).join(' · ');
+        if (!rows.has(head)) rows.set(head, []);
+        rows.get(head).push(detail);
+    }
+    return rows;
+}
+
+export function messagePrompt(note, roundRange, number) {
+    const scope = [note.channel && '经' + note.channel, note.knownAt && '获知于' + note.knownAt,
+        note.knownBy.length && '明确收件人：' + note.knownBy.join('、'),
+        note.knownIn.length && '传至地区：' + note.knownIn.join('、')].filter(Boolean).join(' · ');
+    const type = note.delivery === 'rumor' ? '这是收到的传言，真伪未定。'
+        : note.delivery === 'corrected' ? '澄清仅传至所列范围，其他人仍可能只听过旧说法。' : '';
+    return '【消息 ' + number + ' · 第 ' + roundRange + ' 轮 · ' + deliveryLabels[note.delivery] + '】\n' + scope
+        + '\n所收内容：「' + note.observable + '」\n' + type
+        + '仅供所列收件人或当地渠道使用。收到不代表相信，同场、被提及或到过当地不代表知情。';
+}
+
+function forScene(record, context) {
+    const knownBy = record.note.knownBy.filter(name => context.present.has(fold(name)) || context.viewer === fold(name));
+    const knownIn = record.note.knownIn.filter(name => reachableRegion(context, name));
+    if (!knownBy.length && !knownIn.length) return null;
+    // Never pass a full quotation or the objective background through a recipient's view.
+    const { evidence, activity, goal, receivedAs, unconfirmedBy, unconfirmedIn, effects, ...note } = record.note;
+    if (!note.messageKey && publicOngoing(record.note)) note.effects = { ongoing: effects.ongoing };
+    return { ...record, note: { ...note, knownBy, knownIn } };
+}
+
+function scenePriority(note, context, storyTime) {
+    const { people, present, places, query } = context;
+    if (!visibleAt(note, storyTime)) return null;
+
+    const scoped = scopedMessage(note);
     const location = usable(note.location) ? fold(note.location) : '';
-    const ongoing = publicOngoing(note);
+    const ongoing = Boolean(note.effects?.ongoing) && (scoped || publicOngoing(note));
     const match = context.placeContext && location ? matchScenePlace(context.placeContext, location, note.region,
         { includeAncestors: ongoing }) : null;
     const region = ongoing && usable(note.region) ? fold(note.region) : '';
@@ -562,27 +752,40 @@ function scenePriority(note, context, storyTime) {
     // Never fill spare slots with distant developments. An actor's presence alone
     // does not transport a visible effect from another location into this scene.
     if (!scoped && !local && (location || !present.has(actor) || !person)) return null;
-    return (local ? 8 : 0) + (recipient || delivered ? 6 : 0) + relevance + (note.stage === 'active' ? 1 : 0);
+    return (local ? 8 : 0) + (scoped ? 6 : 0) + relevance + (note.stage === 'active' ? 1 : 0);
 }
 
-// Resolve each thread before checking reachability: a hidden or undelivered update
-// suppresses its obsolete public predecessor, even on returning to the old place.
+// Local developments follow the latest accepted event. Communications follow
+// the last evidenced version for each actual participant or delivery region.
 export function worldProgressForPrompt(records, { roundOfIndex = () => 0, limits = WORLD_PROMPT_LIMITS,
-    scene, storyTime, primaryName } = {}) {
+    scene, storyTime, primaryName, characters } = {}) {
     const current = currentWorldThreads(records);
     const context = sceneContext(scene, primaryName, current);
     const position = record => Math.max(record.endMessageId, record.decisionEndMessageId ?? record.endMessageId);
     const candidates = [];
-    for (const record of current) {
-        const priority = scenePriority(record.note, context, storyTime);
+    const visible = current.filter(record => !scopedMessage(record.note));
+    for (const version of worldMessageVersions(records, { storyTime, characters, placeContext: context.placeContext })) {
+        const match = forScene(version, context);
+        if (match) visible.push(match);
+    }
+    for (const record of visible) {
+        const { note } = record;
+        const priority = scenePriority(note, context, storyTime);
         if (priority === null) continue;
         const fresh = Math.max(endRound(record.roundRange), roundOfIndex(position(record)));
         candidates.push({ record, priority, fresh });
     }
     const cap = Math.max(0, Math.min(WORLD_PROMPT_LIMITS.injected, limits.injected ?? WORLD_PROMPT_LIMITS.injected));
+    const messages = new Map();
     return candidates.sort((a, b) => b.priority - a.priority || b.fresh - a.fresh || position(b.record) - position(a.record))
         .slice(0, cap).map(({ record }) => {
-            if (!record.note.goal && !record.note.effects) return record;
+            if (record.note.messageKey) {
+                // A per-prompt number links versions without exposing a backstage topic or sender.
+                const key = threadKey(record.note);
+                if (!messages.has(key)) messages.set(key, messages.size + 1);
+                return { ...record, messageNumber: messages.get(key) };
+            }
+            if (scopedMessage(record.note) || (!record.note.goal && !record.note.effects)) return record;
             const { goal, effects, ...note } = record.note;
             if (effects?.ongoing && publicOngoing(record.note)) {
                 return { ...record, note: { ...note, effects: { ongoing: effects.ongoing } } };

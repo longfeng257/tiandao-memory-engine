@@ -2,17 +2,19 @@
 import { characterDisplayName, GROWTH_DIMENSIONS, normalizeGrowth } from './character-memory.js';
 import { applyStateDelta, getStateLedgerCursor, ledgerItemIdentity, parseRoundRange } from './memory-engine.js';
 import { currentNarrativeRecord, narrativeGroups, stateHasEvidence } from './narrative-memory.js';
+import { consequenceAvailable, consequenceStatus, consequenceTitle } from './story-consequences.js';
 import { buildPlaceAtlas, placeEventText, PLACE_KINDS } from './place-memory.js';
 import { buildRelationshipIndex, RELATION_KINDS } from './relationship-memory.js';
 import { isTodoActive, normalizeTodoList } from './todo-memory.js';
-import { compareTime, currentWorldThreads, worldEvolutionDetails, worldStoryRecords } from './world-story.js';
+import { compareTime, currentWorldThreads, worldEvolutionDetails, worldMessageVersions, worldStoryRecords, checkDelivery } from './world-story.js';
+import { deliveryLabels } from './world-delivery.js';
 import { compareStoryTime, parseStoryTime } from './story-clock.js';
 import { buildArchiveEventIndex } from './archive-events.js';
 import { growthRecord } from './archive-records.js';
 import { buildSourceProvenance } from './source-provenance.js';
 
 export const insightCategories = { focus: '剧情焦点', timeline: '个人时间线', graph: '关系图', chronicle: '世界脉络', check: '剧情矛盾核对' };
-const kinds = { chapter: '篇章', faction: '势力', clue: '线索', experience: '经历' };
+const kinds = { chapter: '篇章', faction: '势力', clue: '线索', experience: '经历', consequence: '行为后果' };
 const perspectives = { experienced: '亲历', belief: '个人看法', misunderstanding: '误解', hearsay: '听闻', known: '知情', bias: '偏见', corrected: '已纠正' };
 const fold = value => String(value ?? '').trim().normalize('NFKC').toLowerCase();
 const join = (...values) => values.filter(Boolean).join(' · ');
@@ -26,6 +28,7 @@ const nameOf = (chars, id) => characterDisplayName(id, Object.hasOwn(chars, id) 
 const reference = ref => ref && join(kinds[ref.kind], ref.name, ref.topic);
 
 export function status(note) {
+    if (note.kind === 'consequence') return consequenceStatus(note);
     if (note.kind === 'clue') return note.status === 'resolved' ? '已解' : '未解';
     if (['resolved', 'ended'].includes(note.status)) return '已结束';
     return note.kind === 'chapter' ? '进行中' : note.kind === 'faction' ? '动态' : '';
@@ -33,6 +36,9 @@ export function status(note) {
 
 export function noteRow(record) {
     const { note, note: { trigger } } = record;
+    if (note.kind === 'consequence') return editable('narrativeNotes', record, [
+        join(note.occurredAt || field('记录于', note.recordedAt), '当时' + status(note), note.visibility === 'public' ? '公开' : '私密'),
+        note.state, field('获知', note.knownAt), field('持续至', note.until), field('地点', list(note.places)), field('标签', list(note.tags))]);
     const conditions = trigger && join(field('人物', list(trigger.people)), field('物品', list(trigger.items)),
         field('地点', list(trigger.places)), field('不早于', trigger.notBefore), field('先解决', list(trigger.resolved?.map(reference))));
     return editable('narrativeNotes', record, [join(note.occurredAt, status(note), perspectives[note.perspective],
@@ -50,10 +56,11 @@ export function placeRow(record, label) {
 
 export function worldRow(record) {
     const { note } = record, proposed = note.kind === 'proposed';
+    const receipt = checkDelivery(note);
     return editable('worldNotes', record, [join(note.occurredAt || note.time, proposed ? '已采纳推演' : '正文支线',
         note.location, note.stage === 'resolved' ? '已完成' : '进行中', note.visibility === 'hidden' ? '幕后' : '可观察'),
-        note.activity, ...worldEvolutionDetails(note), note.observable !== note.activity && field('外部迹象', note.observable),
-        field('传达', join(note.knownAt, note.channel)), field('知情者', list(note.knownBy)), field('传至', list(note.knownIn))]);
+        note.activity, ...worldEvolutionDetails(note, receipt), note.observable !== note.activity && field(note.messageKey ? '消息内容' : '外部迹象', note.observable),
+        field('传达', join(receipt.knownAt, note.channel)), field('知情者', list(receipt.knownBy)), field('传至', list(receipt.knownIn))]);
 }
 
 function relationRow(record) {
@@ -85,7 +92,8 @@ function focus(memory, scene, index, atlas, groups, world) {
     const here = Object.keys(chars).filter(id => chars[id].present === true);
     const nearby = new Set(scene?.people || here);
     const places = [...new Set(scene?.places?.length ? scene.places : here.map(id => chars[id].location).filter(Boolean))];
-    const active = groups.map(group => currentNarrativeRecord(group.records)).filter(r => !['resolved', 'ended'].includes(r.note.status))
+    const active = groups.map(group => currentNarrativeRecord(group.records, Infinity, ledger.time))
+        .filter(r => r && !['resolved', 'ended'].includes(r.note.status))
         .sort((a, b) => b.endMessageId - a.endMessageId);
     const sceneRows = active.filter(r => r.note.kind === 'chapter').map(r => prefix(join(r.note.name, r.note.topic), noteRow(r)));
     const cards = [];
@@ -101,6 +109,9 @@ function focus(memory, scene, index, atlas, groups, world) {
             todo.text, field('期限', todo.due)]));
     }
     for (const r of active) if (r.note.kind === 'clue') reviews.push(prefix(join('未解线索', r.note.name, r.note.topic), noteRow(r)));
+    for (const r of active) if (r.note.kind === 'consequence' && consequenceAvailable(r, ledger.time)) {
+        reviews.push(prefix(join('行为后果', consequenceTitle(r.note)), noteRow(r)));
+    }
     for (const { latest, from, to } of index.edges.values()) {
         const { kind, status, topic } = latest.note;
         if (status === 'active' && ['debt', 'promise'].includes(kind)) reviews.push(prefix(join(RELATION_KINDS[kind], `${from.name} → ${to.name}`, topic), relationRow(latest)));
@@ -191,8 +202,20 @@ function timeline(memory, person, index, atlas, groups, world) {
     for (const group of groups) if (group.kind === 'experience') for (const r of group.records) {
         add(group.ownerEntityId || owner(group.name), r, '个人经历', group.topic, noteRow(r));
     }
+    for (const group of groups) if (group.kind === 'consequence') for (const r of group.records) {
+        const { note } = r;
+        const parties = new Set([owner(note.ownerEntityId || note.name), owner(note.targetEntityId || note.people[0])]);
+        for (const id of parties) add(id, r, '行为后果', consequenceTitle(note), noteRow(r));
+    }
     for (const r of world) if (r.note.actorType !== 'faction') {
         add(owner(r.note.actor), r, '个人支线', r.note.thread, worldRow(r));
+    }
+    for (const r of worldMessageVersions(world, { storyTime: memory.stateLedger?.time, characters: chars, history: true })) {
+        const { note } = r;
+        for (const name of note.knownBy) {
+            add(owner(name), r, deliveryLabels[note.delivery] || '收到消息', note.messageKey || note.thread,
+                editable('worldNotes', r, [join(note.knownAt, note.channel, round(r.roundRange)), note.observable]));
+        }
     }
     for (const place of atlas.places) for (const r of place.records) for (const name of r.note.people) {
         add(owner(name), r, '地点', join(place.region, r.note.parent, place.name), placeRow(r));

@@ -29,6 +29,12 @@ export function parseStoryTime(value) {
         minute, precision: minute === null ? 'day' : 'minute' };
 }
 
+// Include an attached clock so separate times on the same day stay distinct.
+export function storyTimeMentions(text) {
+    const pattern = /(?:第\s*[\d一二三四五六七八九十两]+\s*[天日]|(?<!\d)\d{4}(?:年\d{1,2}月\d{1,2}日|[-/]\d{1,2}[-/]\d{1,2}))(?:[ \tTt]*\d{1,2}:\d{2})?(?!\d)/gu;
+    return [...text.normalize('NFKC').matchAll(pattern)].map(([value]) => value).filter(parseStoryTime);
+}
+
 export function compareStoryTime(left, right) {
     const a = parseStoryTime(left), b = parseStoryTime(right);
     if (!a || !b || a.calendar !== b.calendar) return 'incomparable';

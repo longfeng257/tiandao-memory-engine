@@ -122,3 +122,83 @@ test('faction actors require the enabled registry and a quote naming them, indep
     const rule = worldExtractionRule('routine', { narrativeMemory: true });
     for (const key of ['actorType', 'faction', 'occurredAt', 'knownAt', 'channel', 'knownBy', 'knownIn']) assert.ok(rule.includes(key));
 });
+
+test('审阅只确认支线进展，不能把被截获的旧档消息变成已经送达', () => {
+    const saved = note('mail', { channel: '驿报', knownBy: ['阿绫'], kind: 'proposed', decision: 'pending',
+        evidence: '发往阿绫的驿报被截获。', observable: '复航消息' });
+    const data = archive([saved]);
+    data[0].worldDecisions = [{ id: 'mail', decision: 'accepted', atMessageId: 3 }];
+    const before = structuredClone(data);
+    const check = end => worldProgressForPrompt(worldStoryRecords(data, end), { scene, primaryName: '阿绫', storyTime: '第4天' });
+    assert.deepEqual(check(1), []);
+    assert.deepEqual(check(3), []);
+    assert.equal(worldStoryRecords(data, 3)[0].note.decision, 'accepted');
+    assert.deepEqual(data, before);
+});
+
+test('送达按同一件驿报核实，别名确认后沿用稳定人物键，不能借另一条消息的收据', () => {
+    const save = (evidence, other = '') => normalizeWorldNotes([note('x', { evidence, thread: '停航消息', channel: '驿报',
+        knownBy: ['阿绫'], observable: '停航消息' })], { fromModel: true, sourceText: evidence + other,
+        characters: { 沈舟: { present: false }, 绫: { canonicalName: '阿绫' } } })[0];
+    const received = save('沈舟发出驿报，阿绫收到停航消息。');
+    assert.deepEqual(select([received], { primaryName: '绫' }), [received.id]);
+    const unsent = save('沈舟发出停航消息的驿报。', '阿绫收到的是另一条开市消息。');
+    assert.deepEqual(unsent.unconfirmedBy, ['绫']);
+    assert.deepEqual(select([unsent], { primaryName: '绫' }), []);
+});
+
+test('送达证据须对应当事人和同一消息，不能从上下句或旧档的否定语句反推', () => {
+    for (const [evidence, expected] of [
+        ['沈舟寄出停航消息的驿报，阿绫没有收到。', []],
+        ['沈舟给阿绫寄出停航消息的驿报，仍在途中。', []],
+        ['沈舟发出驿报，阿绫、阿兰都已收到停航消息。', ['阿绫', '阿兰']],
+        ['沈舟发出驿报，阿绫已收到停航消息，但阿兰没有收到。', ['阿绫']],
+        ['沈舟用驿报寄出停航消息，阿绫没收到，阿兰已经收到了。', ['阿兰']],
+        ['沈舟用驿报寄出停航消息，阿绫已收到开市消息。', []],
+        ['沈舟用驿报寄出停航消息，阿绫收到的不是停航消息。', []],
+        ['沈舟用驿报寄出停航消息，如果天晴，停航消息会送达阿绫。', []],
+        ['沈舟用驿报寄出停航消息，阿绫收到停航消息的传言不实。', []],
+        ['沈舟用驿报寄出停航消息，阿绫已收到，驿报却仍在途中。', []],
+        ['沈舟用驿报寄出停航消息，驿报仍在途中。次日阿绫已收到停航消息。', ['阿绫']],
+        ['沈舟用驿报寄出停航消息，阿绫却已收到停航消息。', ['阿绫']],
+        ['沈舟用驿报寄出停航消息，开市消息已送达阿绫。', []],
+        ['沈舟用驿报寄出停航消息，阿绫已收到而阿兰尚未收到。', ['阿绫']],
+        ['沈舟用驿报寄出停航消息，驿报已送达阿绫和阿兰。', ['阿绫', '阿兰']],
+        ['沈舟用驿报寄出停航消息，驿报尚未送达阿绫和阿兰。', []],
+        ['沈舟用驿报寄出停航消息，阿绫已收到，阿兰收到的是开市消息。', ['阿绫']],
+        ['沈舟用驿报寄出停航消息，阿绫没有收到开市消息，但阿绫收到停航消息。', ['阿绫']],
+        ['沈舟用驿报寄出停航消息，阿绫明日将收到。', []],
+    ]) {
+        const knownBy = ['阿绫', '阿兰'].filter(name => evidence.includes(name));
+        const raw = note('letter', { thread: '停航消息', observable: '停航消息', channel: '驿报', knownBy, evidence });
+        const [saved] = normalizeWorldNotes([raw], { fromModel: true, sourceText: evidence, characters: { 沈舟: { present: false } } });
+        assert.deepEqual(saved.knownBy, expected, evidence);
+        for (const source of [raw, saved]) for (const name of knownBy) {
+            assert.deepEqual(select([source], { primaryName: name }), expected.includes(name) ? [source.id] : [], evidence + name);
+        }
+    }
+});
+
+test('旧档保留缺少原句的既有范围，明示其他消息、未证实或将来送达时不能追认', () => {
+    const original = evidence => note('legacy', { thread: '停航消息', observable: '停航消息', evidence, channel: '驿报', knownBy: ['阿绫'] });
+    const show = evidence => select([original(evidence)], { primaryName: '阿绫' });
+    assert.deepEqual(show('港口已经停航。'), ['legacy']);
+    assert.deepEqual(show('停航消息已送达阿绫。'), ['legacy']);
+    for (const text of ['开市消息已送达阿绫。', '据说停航消息已送达阿绫。', '停航消息会送达阿绫。', '阿绫收到停航消息的传言不实。']) {
+        assert.deepEqual(show(text), [], text);
+    }
+});
+
+test('与本条无关的区域送达与收件人不能为尚未送达的驿报作证', () => {
+    const evidence = '沈舟用驿报寄出停航消息，停航消息仍在途中，开市消息传到白鹭渡，开市消息已送达阿绫。';
+    const raw = note('mixed', { evidence, thread: '停航消息', observable: '停航消息', channel: '驿报',
+        knownBy: ['阿绫'], knownIn: ['白鹭渡'], knownAt: '第4天' });
+    const [saved] = normalizeWorldNotes([raw], { fromModel: true, sourceText: evidence, characters: { 沈舟: { present: false } } });
+    assert.deepEqual(saved.unconfirmedBy, ['阿绫']);
+    assert.deepEqual(saved.unconfirmedIn, ['白鹭渡']);
+    assert.equal(saved.knownAt, undefined);
+    for (const source of [raw, saved]) {
+        assert.deepEqual(select([source], { primaryName: '阿绫' }), []);
+        assert.deepEqual(select([source]), []);
+    }
+});

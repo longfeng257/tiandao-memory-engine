@@ -33,7 +33,7 @@ export function worldExtractionProjection(ledger, { archive = [], factions = [],
     const records = worldStoryRecords(prior, startMessageId - 1);
     return worldStoryBaseline(ledger.characters, factions, {
         todosAndPromises: ledger.todosAndPromises, records, includePersonality: true, storyTime: ledger.time,
-    }) + worldStoryHints(prior, startMessageId, { dialogue, storyTime: ledger.time, records });
+    }) + worldStoryHints(prior, startMessageId, { dialogue, storyTime: ledger.time, characters: ledger.characters, records });
 }
 
 export const WORLD_EXTRACTION_RULE = '\n【场外推演资料】该区块仅供 worldNotes 推演离场人物在明确时间或因果触发下的独立生活。稳定身份、最后地点、最后行动、未结事项和目标可以作为推演依据；不要把其中的幕后进展当作正文事实，不要把私密待办或推演动机写入 l0_summary、stateLedger、stateUpdate、人物私下所见或其他公共档案。没有明确触发时返回空数组。';

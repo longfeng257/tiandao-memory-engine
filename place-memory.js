@@ -1,5 +1,6 @@
 import { indexPlaceIdentities, placeMentions, resolvePlace } from './place-identity.js';
 import { publicEvidenceText } from './evidence-view.js';
+import { compareStoryTime, parseStoryTime, storyTimeMentions } from './story-clock.js';
 
 // Each note belongs to its source L0. The atlas is a view of the surviving sources.
 export const PLACE_KINDS = Object.freeze({
@@ -58,7 +59,7 @@ function withoutPlace(value, note) {
 }
 
 export function placeEventText(note) {
-    if (note.event) return withoutPlace(note.event, note) || note.event;
+    if (note.event && (!note.manualState || note.manualEvent)) return withoutPlace(note.event, note) || note.event;
     if (note.state) {
         const key = withoutPlace(note.stateKey, note);
         return (key && !note.state.includes(key) ? key + ' · ' : '') + (withoutPlace(note.state, note) || note.state);
@@ -89,6 +90,19 @@ export function isPlaceEvent(note) {
         && !/^(?:\S{1,10})?(?:仍在|还在|不在|来到|到达|抵达|离开|进入|留在|待在|回到|逗留|停留|在此|在这里|睡觉|守夜|守着|值守)(?:了|中|此地|这里|房间|室内|屋内|休息|过夜|一晚)*$/u.test(residual);
 }
 
+// A missing extraction date need not mean "today". Use only the event's
+// quotation and, for a unique excerpt, the lead-in to that same sentence.
+function placeTimeFromEvidence(evidence, source, fallback) {
+    const start = source?.indexOf(evidence) ?? -1;
+    const prefix = start > 0 && start === source.lastIndexOf(evidence)
+        ? source.slice(Math.max(0, start - 80), start).split(/[。！？!?；;\n]/u).at(-1) : '';
+    const context = prefix + evidence;
+    const recalled = /回忆|回想|想起|记得|曾经|当年|往年|昔日|以往|上次|那年|此前|昨[日夜天]/u.exec(context);
+    const dates = [...new Set(storyTimeMentions(recalled ? context.slice(recalled.index) : evidence))];
+    if (dates.length === 1) return dates[0];
+    return dates.length || recalled ? '' : fallback;
+}
+
 // Fail closed per note without retrying an otherwise successful, paid L0 response.
 export function normalizePlaceNotes(value, { sourceText, strict = false, fromModel = false, storyTime = '', onSkip } = {}) {
     const invalid = () => { if (strict) throw new Error('地点档案格式无效'); };
@@ -117,7 +131,8 @@ export function normalizePlaceNotes(value, { sourceText, strict = false, fromMod
         if (evidenceSource !== undefined && (!evidenceSource.includes(evidence) || !evidenceSource.includes(name)
             || [...people, ...aliases, region, parent].some(term => term && !evidenceSource.includes(term)))) { invalid(); continue; }
         const note = { name, region, aliases, kind: raw.kind, people, thread, evidence, visibility: 'public' };
-        const time = raw.time?.trim() || (fromModel && textField(storyTime, 100) && !/未知|不明/.test(storyTime) ? storyTime.trim() : '');
+        const fallback = fromModel && textField(storyTime, 100) && !/未知|不明/.test(storyTime) ? storyTime.trim() : '';
+        const time = raw.time?.trim() || (fromModel && isState ? placeTimeFromEvidence(evidence, evidenceSource, fallback) : fallback);
         if (time && !/^(?:第\s*\d+\s*轮|R\d+)$/i.test(time)) note.time = time;
         if (raw.event?.trim()) note.event = raw.event.trim();
         if (!fromModel && raw.manualEvent === true && note.event) note.manualEvent = true;
@@ -190,14 +205,54 @@ export function matchScenePlace(context, location, region = '', { includeAncesto
         || includeAncestors && target.ancestors.some(scope => context.confirmed.has(scope.id)));
 }
 
-export function formatPlaceHit({ note, place, isCurrent }, { omitEvidence = false } = {}) {
+export function formatPlaceHit({ note, place, isCurrent, uncertainTime, archiveOrder }, { omitEvidence = false, compact = false } = {}) {
     const path = place?.path || [note.region, note.parent, note.name].filter(Boolean);
     const people = note.people?.length ? `（${note.people.join('、')}）` : '';
-    const state = note.stateKey ? ` · ${isCurrent ? '最新记录' : '历史状态，已被更新'} · ${note.stateKey}：${note.state}` : '';
-    if (note.event) return `• ${path.join(' / ')} · ${PLACE_KINDS[note.kind]}${note.time ? ' · ' + note.time : ''}${people}${state}：${placeEventText(note)}`;
+    const status = uncertainTime ? '时间先后未明' : isCurrent ? '最新记录' : '历史状态，已被更新';
+    const state = note.stateKey ? ` · ${note.manualState ? '手工修订 · ' : ''}${archiveOrder ? '无日期，按归档顺序 · ' : ''}${status} · ${note.stateKey}：${note.state}` : '';
+    const time = note.time ? ' · ' + note.time : '';
+    if (compact && isCurrent) return `• ${path.join(' / ')}${time}${state}`;
+    if (note.event && (!note.manualState || note.manualEvent)) return `• ${path.join(' / ')} · ${PLACE_KINDS[note.kind]}${time}${people}${state}：${placeEventText(note)}`;
     const duplicateState = Boolean(note.state && note.evidence.trim() === note.state.trim());
-    return `• ${path.join(' / ')} · ${PLACE_KINDS[note.kind]}${people}${state}`
-        + (omitEvidence || duplicateState ? '' : (state ? '；依据：' : '：') + note.evidence);
+    return `• ${path.join(' / ')} · ${PLACE_KINDS[note.kind]}${state ? time : ''}${people}${state}`
+        + (omitEvidence || duplicateState || note.manualState ? '' : (state ? '；依据：' : '：') + note.evidence);
+}
+
+// A day and a minute on that day may both survive until a later day supersedes
+// them. An edit corrects its own record, never the date of a different event.
+function resolveStates(place) {
+    const groups = new Map();
+    for (const record of place.records) {
+        if (!record.note.stateKey) continue;
+        const key = keyOf(record.note.stateKey);
+        if (!groups.has(key)) groups.set(key, []);
+        groups.get(key).push(record);
+        record.isCurrent = false;
+    }
+    for (const [key, records] of groups) {
+        let latest = [];
+        const unknown = [];
+        if (records.every(record => !record.note.time)) {
+            latest.push(records.at(-1));
+            if (records.length > 1) for (const record of records) record.archiveOrder = true;
+        } else {
+            for (const record of records) {
+                const time = record.note.time;
+                if (!parseStoryTime(time)) { unknown.push(record); continue; }
+                const order = latest.map(prior => compareStoryTime(time, prior.note.time));
+                if (order.includes('before')) continue;
+                latest = latest.filter((_, i) => order[i] === 'incomparable');
+                latest.push(record);
+            }
+        }
+        latest.push(...unknown);
+        if (latest.length === 1) {
+            latest[0].isCurrent = true;
+            place.states.set(key, latest[0]);
+        } else {
+            for (const record of latest) record.uncertainTime = true;
+        }
+    }
 }
 
 export function buildPlaceAtlas(archive = [], generationEnd = Infinity) {
@@ -214,14 +269,9 @@ export function buildPlaceAtlas(archive = [], generationEnd = Infinity) {
             if (!whereabouts.has(key)) whereabouts.set(key, new Map());
             whereabouts.get(key).set(note.kind === 'left' ? 'seen' : note.kind, record);
         }
-        if (note.stateKey) {
-            const key = keyOf(note.stateKey), previous = place.states.get(key);
-            if (previous) previous.isCurrent = false;
-            record.isCurrent = true;
-            place.states.set(key, record);
-        }
         if (note.thread) recordPromise(promises, record);
     }
+    for (const place of index.places) resolveStates(place);
     return { ...index, whereabouts, promises };
 }
 
@@ -269,6 +319,7 @@ export function recallPlaces(atlas, query, context = null) {
         const add = record => { if (record && local.size < 8) local.add(record); };
         const states = [...place.states.values()].sort((a, b) => b.order - a.order);
         for (const record of states.slice(0, 4)) add(record);
+        for (const record of newest.filter(hit => hit.uncertainTime).slice(0, 4)) add(record);
         for (const ancestor of place.ancestors) {
             const latest = [...ancestor.states.values()].sort((a, b) => b.order - a.order)[0];
             if (latest && local.size < 6) add(latest);
@@ -286,6 +337,10 @@ export function recallPlaces(atlas, query, context = null) {
         for (const record of newest) add(record);
         for (const record of local) if (!hits.has(record)) hits.set(record, reason);
     }
-    return [...hits].map(([record, reason]) => ({ ...record, reason }))
+    // Per-place caps can omit a current state. Its superseded version is then
+    // unsafe to recall on its own, even if the host reports unlimited space.
+    return [...hits].filter(([record]) => !record.note.stateKey || record.isCurrent || record.uncertainTime
+        || hits.has(record.place.states.get(keyOf(record.note.stateKey))))
+        .map(([record, reason]) => ({ ...record, reason }))
         .sort((a, b) => a.endMessageId - b.endMessageId || a.order - b.order);
 }

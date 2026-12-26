@@ -281,6 +281,30 @@ test('地点检查进度与选中地点最近记录分开，空结果、缺项�
     assert.match(progress(), /地点档案已关闭.*此地最近记录：第 14 轮/);
 });
 
+test('地点面板区分现状、插叙和无法排序的状态，删除来源后重新判断', () => {
+    const h = harness(2), ctx = h.current();
+    for (const id of ['places_panel', 'places_search', 'places_select', 'places_list', 'places_prev', 'places_count', 'places_next']) {
+        h.nodes.set('tiandao_' + id, { value: '', textContent: '', innerHTML: '', hidden: false });
+    }
+    const memory = ctx.chatMetadata.tiandao_memory;
+    const record = (n, time, state) => ({ id: 'r' + n, level: 0, roundRange: String(n), startMessageId: n*2-2, endMessageId: n*2-1,
+        text: '港口见闻。', placeNotes: [{ name: '芦荻港', region: '', aliases: [], kind: 'change', stateKey: '通航',
+            state, time, thread: '', people: [], evidence: time + '芦荻港' + state + '。', visibility: 'public' }] });
+    const html = () => {
+        h.api.renderPlaceArchive(memory);
+        return h.nodes.get('tiandao_places_list').innerHTML;
+    };
+    memory.archivePool.push(record(1, '第8天', '全面恢复通航'), record(2, '第2天', '封航'));
+    assert.match(html(), /全面恢复通航.*当前状态[\s\S]*历史留痕[\s\S]*封航.*此前状态/);
+    memory.archivePool.push(record(3, '夏末', '更换航线'));
+    const uncertain = html();
+    assert.equal(uncertain.match(/时间先后未明/g)?.length, 2);
+    assert.doesNotMatch(uncertain, /当前状态/);
+    memory.archivePool.splice(-1);
+    memory.archivePool.splice(-2, 1);
+    assert.match(html(), /封航.*当前状态/);
+});
+
 test('地点面板归并带中点前缀的同地点、标明当前/此前状态且不重复展示同句原文', () => {
     const h = harness(2), ctx = h.current();
     for (const id of ['places_panel', 'places_search', 'places_select', 'places_list', 'places_prev', 'places_count', 'places_next']) {
@@ -489,6 +513,56 @@ function worldDOM(h) {
 
 const worldNote = (extra = {}) => ({ id: 'w1', actor: '沈舟', thread: '修船', activity: '沈舟修好了渡船', location: '北城', time: '三日后',
     stage: 'resolved', kind: 'proposed', impact: 'major', visibility: 'observable', observable: '船匠寄来完工通知', evidence: '三日后。', decision: 'pending', ...extra });
+
+test('旧档支线面板与编年记录按证据显示待核实，查找时不修改源记录', () => {
+    const h = harness(2), { node } = worldDOM(h), memory = h.current().chatMetadata.tiandao_memory;
+    h.settings.worldMode = 'review';
+    const letter = worldNote({ kind: 'observed', decision: 'accepted', stage: 'active', thread: '停航消息',
+        activity: '寄出停航消息', observable: '停航消息', channel: '驿报', knownAt: '第4天', time: '第3天',
+        knownBy: ['阿绫'], knownIn: ['南城'], evidence: '沈舟用驿报寄出停航消息，开市消息传到南城，阿绫尚未收到。' });
+    memory.archivePool = [{ level: 0, id: 'mail', roundRange: '1', text: '寄出驿报。', startMessageId: 0, endMessageId: 1,
+        worldNotes: [letter] }];
+    const before = structuredClone(memory.archivePool);
+    h.api.renderWorldStory(memory);
+    node('world_search').value = '待核实';
+    h.api.renderWorldStory(memory);
+    for (const text of [node('world_list').innerHTML, renderNarrativeView(memory, { category: 'chronicle' })]) {
+        assert.match(text, /收件待核实：阿绫/);
+        assert.match(text, /传达地区待核实：南城/);
+        assert.doesNotMatch(text, /收信人 阿绫|知情者：阿绫|获知于第4天|传至南城|传至：南城/);
+    }
+    assert.deepEqual(memory.archivePool, before);
+});
+
+test('支线当前卡可按收件人检索，分列传言与澄清，删除澄清会恢复原来的收件范围', async () => {
+    const h = harness(2), { node } = worldDOM(h), memory = h.current().chatMetadata.tiandao_memory;
+    h.settings.worldMode = 'review';
+    memory.stateLedger.time = '第4天';
+    memory.stateLedger.characters = { 阿绫: { present: true }, 阿兰: { present: true }, 沈舟: { present: false } };
+    const common = { kind: 'observed', decision: 'accepted', stage: 'active', thread: '通航', messageKey: '船期', channel: '驿报' };
+    const early = worldNote({ ...common, delivery: 'rumor', knownBy: ['阿绫', '阿兰'], time: '第2天',
+        observable: '明早复航', evidence: '阿绫和阿兰收到驿报中的传言「明早复航」。', activity: '船期传言传出' });
+    const late = worldNote({ ...common, delivery: 'corrected', id: 'fix', knownBy: ['阿绫'], time: '第3天',
+        observable: '渡口仍然封闭', evidence: '阿绫收到驿报澄清「渡口仍然封闭」。', activity: '船期澄清送达' });
+    memory.archivePool = [early, late].map((item, i) => ({ level: 0, id: 'mail' + i, roundRange: String(i+1),
+        text: '寄出驿报。', startMessageId: 2*i, endMessageId: 2*i+1, worldNotes: [item] }));
+    memory.levels[0] = copy(memory.archivePool);
+    const before = copy(memory.archivePool);
+    h.api.renderWorldStory(memory);
+    node('world_search').value = '阿兰';
+    h.api.renderWorldStory(memory);
+    const html = node('world_list').innerHTML;
+    assert.match(html, /各方最近收到的版本/);
+    assert.match(html, /阿兰 · 收到传言 · [^<]*明早复航/);
+    assert.match(html, /阿绫 · 收到澄清 · [^<]*渡口仍然封闭/);
+    assert.doesNotMatch(html, /阿绫、阿兰|阿兰 · 收到澄清|data-world-id="w1"/);
+    assert.deepEqual(memory.archivePool, before);
+    const key = html.match(/data-archive-key="([^"]+)"/)[1];
+    await h.api.saveArchiveRecord('worldNotes', key, null);
+    h.api.renderWorldStory(memory);
+    assert.match(node('world_list').innerHTML, /阿绫、阿兰 · 收到传言/);
+    assert.doesNotMatch(node('world_list').innerHTML, /渡口仍然封闭/);
+});
 
 test('a live proposal can be reviewed before L0 and a later decision rewinds even when the state cursor lags', async () => {
     const h = harness(2), memory = h.current().chatMetadata.tiandao_memory;
@@ -1207,4 +1281,39 @@ test('history extraction save failure retains fact draft and recovery for API-fr
     await h.api.extractHistoryFacts();
     assert.equal(h.extractions.length, 1);
     assert.equal(h.saves(), saved);
+});
+
+test('脉络面板的行为后果可切换、搜索历史和查看当前结算状态，停用仍可查看', async t => {
+    const h = harness(3), listeners = new Map();
+    const network = t.mock.method(globalThis, 'fetch', () => assert.fail('local only'));
+    h.scope.saveSettings = () => {};
+    h.settings.narrativeMemory = false;
+    const node = id => h.nodes.get('tiandao_' + id);
+    for (const id of ['narrative_panel', 'narrative_search', 'narrative_list']) {
+        h.nodes.set('tiandao_' + id, { hidden: false, value: '', innerHTML: '',
+            addEventListener(type, listener) { listeners.set(id + ':' + type, listener); } });
+    }
+    h.api.bindSettingsUI();
+    const memory = h.current().chatMetadata.tiandao_memory;
+    const store = (n, state, status) => engine.recordStateLedger(memory, { endMessageId: 2*n-1, roundNumber: n,
+        archiveSource: { version: 1, startMessageId: 2*n-2, endMessageId: 2*n-1, roundRange: String(n),
+            signature: 'consequence-' + n, processed: ['narrativeNotes'],
+            narrativeNotes: [{ kind: 'consequence', effect: 'debt', name: '阿绫', people: ['许舟'], topic: '船款',
+                state, status, places: [], tags: [], evidence: state + '。', visibility: 'public' }] } }, memory.stateLedger);
+    store(1, '阿绫欠许舟船款三十两', 'active');
+    store(2, '阿绫已向许舟还清船款', 'resolved');
+    h.api.getChatMemory();
+    h.api.renderNarrativeArchive();
+    assert.match(node('narrative_list').innerHTML, /value="consequence"/);
+    const category = { id: 'td-narrative-category', value: 'consequence', focus() {} };
+    h.nodes.set(category.id, category);
+    listeners.get('narrative_list:change')({ target: category });
+    assert.match(node('narrative_list').innerHTML, /已结清/);
+    assert.match(node('narrative_list').innerHTML, /data-archive-field="narrativeNotes"/);
+    node('narrative_search').value = '三十两';
+    listeners.get('narrative_search:input')();
+    await new Promise(resolve => setTimeout(resolve, 130));
+    assert.match(node('narrative_list').innerHTML, /details open/);
+    assert.match(node('narrative_list').innerHTML, /还清船款/);
+    assert.equal(network.mock.callCount(), 0);
 });

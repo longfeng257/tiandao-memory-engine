@@ -1,6 +1,8 @@
 import { characterNameIndex, isGenericCharacterAlias } from './character-memory.js';
 import { compareTime } from './world-story.js';
 import { publicEvidenceText } from './evidence-view.js';
+import { CONSEQUENCE_RULES, consequenceIdentity, normalizeConsequence, currentConsequence,
+    consequenceAvailable, describeConsequence } from './story-consequences.js';
 
 // Current sources are state archives. Old L0 notes remain readable for historical display.
 const MAX_NOTES = 12;
@@ -15,7 +17,8 @@ export const NARRATIVE_EXTRACTION_RULE = [
     'faction 以独立势力为主体，按成员（每人一项）、驻地、对外关系（每个对象一项）分别沿用 topic，记录加入/退出、迁移、结盟/决裂等，不自动推断反向关系。',
     'experience 的 name 是唯一主人，证据须包含主人。perspective 可选 experienced亲历/belief看法/bias偏见/misunderstanding误解/hearsay听闻/known已知/corrected已纠正，scope 可摘录主人确知的范围。纠正沿用本人原事项，只写本人明确改正后的认知，客观真相、他人知情或寄信不等于本人已知。',
     '共同经历只在公开且明确共同行动时把参与者全名列入 people，evidence 逐字保留各人名及一起做了什么。勿用同场、传闻、计划或各自想法拼接。',
-    '非 experience 项可选 cause:{"kind":"clue","name":"前因原名","topic":"前因原事项"}，仅当原文明确此前公开事项导致本项，逐字证据须含前因名与因果表述。禁止由先后、同名或共同参与推断。',
+    CONSEQUENCE_RULES,
+    'clue、chapter、faction 可选 cause:{"kind":"clue","name":"前因原名","topic":"前因原事项"}，仅当原文明确此前公开事项导致本项，逐字证据须含前因名与因果表述。禁止由先后、同名或共同参与推断。',
     '未解决 clue 明示回收条件才加 trigger，如 {"people":["在场人"],"items":["在场物"],"places":["所在地点"],"notBefore":"第3天","resolved":[{"kind":"clue","name":"须先解决的原名","topic":"原事项"}]}。只填原文明示的必要条件，全部同时满足，evidence 须含条件与各原名。选择、否定、相对期限或不明条件不猜，不预写结果。',
     'cause 和 resolved 只引用唯一公开 clue/chapter/faction 的完整三元组，歧义不连。可选 occurredAt（发生）、knownAt（实际获知）只填证据中的明确故事时间，如第3天或2026-05-01 09:00。未送达、仅寄出、知情受限一律 private。',
     '仅明确公开标 public，心事、秘密、知情受限或不明标 private，禁止写入公开项或摘要。禁止推演、照抄旧记录或将提示当证据。',
@@ -24,6 +27,7 @@ export const NARRATIVE_EXTRACTION_RULE = [
 const statuses = {
     clue: ['active', 'open', 'resolved'], chapter: ['active', 'ended', 'resolved'],
     faction: ['active', 'ended', 'resolved'], experience: ['active', 'resolved'],
+    consequence: ['active', 'resolved'],
 };
 const perspectives = { experienced: '亲历', belief: '主观看法', bias: '认知偏差', misunderstanding: '误解', hearsay: '听闻', known: '已知', corrected: '认知修正' };
 const fields = new Set(['kind', 'name', 'topic', 'state', 'status', 'people', 'places', 'tags', 'evidence', 'visibility']);
@@ -73,7 +77,8 @@ function contradictsEvidence(state, evidence, subject) {
 }
 
 const plain = value => value && [Object.prototype, null].includes(Object.getPrototypeOf(value));
-const identity = note => JSON.stringify(note.kind === 'experience' && note.ownerEntityId
+const identity = note => JSON.stringify(note.kind === 'consequence' ? consequenceIdentity(note)
+    : note.kind === 'experience' && note.ownerEntityId
     ? [note.kind, note.ownerEntityId, fold(note.topic)] : [note.kind, fold(note.name), fold(note.topic)]);
 
 const publicBody = value => publicEvidenceText(value);
@@ -105,7 +110,7 @@ function conditions(value, note) {
     return result;
 }
 
-function normalizeNote(raw, sourceText, { nameIndex, fromModel = false } = {}) {
+function normalizeNote(raw, sourceText, { nameIndex, fromModel = false, singleRoundTime } = {}) {
     if (!plain(raw)
         || ![...fields].every(key => Object.hasOwn(raw, key))) return null;
     const { kind, status, visibility } = raw;
@@ -114,23 +119,34 @@ function normalizeNote(raw, sourceText, { nameIndex, fromModel = false } = {}) {
         || !text(raw.state, 180) || !text(raw.evidence, 180) || !validList(raw.people, person)
         || !validList(raw.places, label) || !validList(raw.tags, label)) return null;
     const name = raw.name.trim(), evidence = raw.evidence.trim();
-    if (kind === 'experience' && (!person(name) || !evidence.includes(name))) return null;
+    if (['experience', 'consequence'].includes(kind) && (!person(name) || !evidence.includes(name))) return null;
+    if (kind === 'consequence' && raw.people.length !== 1) return null;
     const note = { kind, name, topic: raw.topic.trim(), state: raw.state.trim(), status,
         people: unique(raw.people), places: unique(raw.places), tags: unique(raw.tags), evidence, visibility };
     for (const key of Object.keys(raw)) {
         if (fields.has(key)) continue;
         const value = raw[key];
-        if (kind === 'experience' && key === 'ownerEntityId') {
+        if ((kind === 'experience' && key === 'ownerEntityId')
+            || (kind === 'consequence' && ['ownerEntityId', 'targetEntityId'].includes(key))) {
             if (fromModel) continue;
-            if (label(value)) note.ownerEntityId = value.trim();
+            if (label(value)) note[key] = value.trim();
             else return null;
+        } else if (kind === 'consequence' && key === 'effect' && typeof value === 'string') {
+            note.effect = value;
+        } else if (kind === 'consequence' && key === 'until' && explicitTime(value)) {
+            note.until = value.trim();
+        } else if (kind === 'consequence' && key === 'recordedAt') {
+            if (fromModel) continue;
+            if (!explicitTime(value)) return null;
+            note.recordedAt = value.trim();
         } else if (kind === 'experience' && key === 'perspective' && typeof value === 'string' && Object.hasOwn(perspectives, value)) {
             note.perspective = value;
         } else if (((kind === 'chapter' && key === 'impact') || (kind === 'experience' && key === 'scope')) && text(value, 120)) {
             note[key] = value.trim();
-        } else if (['occurredAt', 'knownAt'].includes(key) && explicitTime(value) && evidence.includes(value.trim())) {
+        } else if (['occurredAt', 'knownAt'].includes(key) && explicitTime(value)
+            && (evidence.includes(value.trim()) || kind === 'consequence' && evidence.normalize('NFKC').includes(value.trim().normalize('NFKC')))) {
             note[key] = value.trim();
-        } else if (key === 'cause' && kind !== 'experience' && /因为|由于|缘于|因此|导致|致使|使得|引发|造成|所以|为此|因而|因.+而/.test(evidence)
+        } else if (key === 'cause' && !['experience', 'consequence'].includes(kind) && /因为|由于|缘于|因此|导致|致使|使得|引发|造成|所以|为此|因而|因.+而/.test(evidence)
             && !/或许|可能|猜测|听说|据说|怀疑|误以为|并非|不是因为|未必|[?？]/.test(evidence)) {
             note.cause = reference(value, note);
             if (!note.cause) return null;
@@ -143,6 +159,7 @@ function normalizeNote(raw, sourceText, { nameIndex, fromModel = false } = {}) {
         const ownerEntityId = nameIndex.get(fold(note.name));
         if (ownerEntityId) note.ownerEntityId = ownerEntityId;
     }
+    if (kind === 'consequence' && !normalizeConsequence(note, sourceText, nameIndex, singleRoundTime)) return null;
     if (note.knownAt && note.occurredAt && !reached(note.knownAt, note.occurredAt)) return null;
     if (sourceText !== undefined) {
         // Titles and topics can be editorial. People, locations and search tags must be grounded in this L0.
@@ -159,14 +176,14 @@ function normalizeNote(raw, sourceText, { nameIndex, fromModel = false } = {}) {
 }
 
 // Optional model data can fail per item without retrying the paid summary. Imports may request all-or-nothing validation.
-export function normalizeNarrativeNotes(value, { sourceText, publicText, strict = false, characters, fromModel = false,
+export function normalizeNarrativeNotes(value, { sourceText, publicText, strict = false, characters, fromModel = false, singleRoundTime,
     sourceNotes, nameIndex = characters && characterNameIndex(characters) } = {}) {
     const invalid = () => { if (strict) throw Error('叙事档案 narrativeNotes 格式或原文依据无效'); };
     if (!Array.isArray(value) || value.length > MAX_NOTES) { invalid(); return []; }
     const notes = [], seen = new Set();
     publicText = typeof sourceText === 'string' ? publicBody(publicText ?? sourceText) : sourceText;
     for (const raw of value) {
-        const note = normalizeNote(raw, raw?.visibility === 'public' ? publicText : sourceText, { nameIndex, fromModel });
+        const note = normalizeNote(raw, raw?.visibility === 'public' ? publicText : sourceText, { nameIndex, fromModel, singleRoundTime });
         if (!note) { invalid(); continue; }
         const key = JSON.stringify(note);
         if (seen.has(key)) continue;
@@ -215,7 +232,8 @@ function reached(now, then) {
 
 // The timeline stays in source order. Compare like clocks only, before
 // filtering visibility, so an undelivered update still masks obsolete facts.
-export function currentNarrativeRecord(records, before = Infinity) {
+export function currentNarrativeRecord(records, before = Infinity, storyTime) {
+    if (records[0]?.note.kind === 'consequence') return currentConsequence(records, before, storyTime);
     let selected;
     for (const record of records) {
         if (record.endMessageId >= before) continue;
@@ -296,6 +314,7 @@ function jointAction(note, present, identities) {
 function linkIndex(groups, scene) {
     const matters = new Map(), byName = new Map();
     for (const group of groups) {
+        if (group.kind === 'consequence') continue;
         const key = fold(group.name);
         if (!byName.has(key)) byName.set(key, []);
         byName.get(key).push(group);
@@ -321,6 +340,44 @@ function linkIndex(groups, scene) {
     return lookup;
 }
 
+// Scene expansion can name a character who is still across town. Only a
+// deliberate lookup or the two parties actually meeting can recall an effect.
+function consequenceMatcher(groups, scene, index, query, present, ambiguous) {
+    const direct = typeof scene.directQuery === 'string' ? fold(publicBody(scene.directQuery)) : query;
+    const names = new Set(index.keys()), topics = new Set();
+    for (const group of groups) {
+        topics.add(fold(group.topic));
+        for (const { note } of group.records) {
+            names.add(fold(note.name));
+            names.add(fold(note.people[0]));
+        }
+    }
+    const words = mentions([], direct, [...names, ...topics]);
+    const key = name => fold(index.get(fold(name)) || name);
+    const parties = [...words].filter(word => names.has(word)).map(key);
+    const specified = [...words].some(word => topics.has(word));
+    const asked = new Set();
+    if (/欠[钱债款]|结清|还[款钱清债]|偿还|还完|清偿|那笔钱/u.test(direct)) asked.add('debt');
+    if (/赔偿|赔付|赔款|补偿/u.test(direct)) asked.add('compensation');
+    if (/不满|原谅|谅解|和解|释怀|怨气|芥蒂/u.test(direct)) asked.add('grievance');
+    if (/信任|信得过|信不过/u.test(direct)) asked.add('trust');
+    return note => {
+        const pair = [note.name, note.people[0]];
+        if (pair.some(name => ambiguous.has(fold(name)))) return 0;
+        const ids = pair.map(key);
+        if ([note.ownerEntityId, note.targetEntityId].some((id, i) => id && index.get(fold(pair[i])) && fold(id) !== ids[i])) return 0;
+        const requested = words.has(fold(note.topic));
+        if (specified && !requested) return 0;
+        if (parties.length && !parties.every(id => ids.includes(id))) return 0;
+        if (requested) return 12;
+        if (asked.size) return asked.has(note.effect) && ids.every(id => parties.includes(id) || present.has(id)) ? 10 : 0;
+        if (closed(note)) return 0;
+        const together = ids.every(id => present.has(id));
+        const pairQuery = scene.presentPeople === undefined && ids.every(id => parties.includes(id));
+        return together || pairQuery ? 4 : 0;
+    };
+}
+
 function relevantGroups(groups, scene, primaryName, forHints) {
     const characters = scene.characters || {};
     const index = scene.nameIndex ?? characterNameIndex(characters);
@@ -341,10 +398,14 @@ function relevantGroups(groups, scene, primaryName, forHints) {
     const query = typeof scene.query === 'string' ? fold(publicBody(scene.query)) : '';
     const identities = new Set([...people, ...present, ...owners, ...ambiguous]);
     for (const group of groups) {
-        if (group.kind === 'experience') identities.add(fold(group.name));
+        if (group.kind === 'experience' || group.kind === 'consequence') identities.add(fold(group.name));
         for (const { note } of group.records) for (const name of note.people) identities.add(fold(name));
     }
-    const words = mentions(groups, query, [...identities, ...places, ...items]);
+    const searchTerms = [...identities, ...places, ...items];
+    const words = mentions(groups, query, searchTerms);
+    const effects = groups.filter(group => group.kind === 'consequence');
+    const matchEffect = effects.length && consequenceMatcher(effects, scene, index, query, present, ambiguous);
+    let directWords;
     const mentioned = term => words.has(fold(term)) && !ambiguous.has(fold(term));
     const matchesPerson = term => people.has(fold(term)) || mentioned(term);
     const matchesPlace = term => places.has(fold(term)) || mentioned(term);
@@ -356,7 +417,14 @@ function relevantGroups(groups, scene, primaryName, forHints) {
         && (!trigger.resolved || trigger.resolved.every(ref => lookup(ref, source, true)));
     const candidates = [], names = new Map(), matches = new Map();
     for (const { kind, records } of groups) {
-        const latest = currentNarrativeRecord(records), { note } = latest;
+        const latest = currentNarrativeRecord(records, Infinity, scene.storyTime);
+        if (kind === 'consequence') {
+            if (!consequenceAvailable(latest, scene.storyTime) || !accessible(latest.note, scene.storyTime)) continue;
+            const score = matchEffect(latest.note);
+            if (score) candidates.push({ latest, named: true, score });
+            continue;
+        }
+        const { note } = latest;
         // Multiple clues called 铜印 are alternatives. Different faction matters or experiences can coexist.
         const key = kind === 'clue' || kind === 'chapter' ? JSON.stringify([kind, fold(note.name)]) : null;
         if (key) names.set(key, (names.get(key) || 0) + 1);
@@ -367,19 +435,28 @@ function relevantGroups(groups, scene, primaryName, forHints) {
         const eligible = accessible(note, scene.storyTime, ownerAuthorized);
         const cause = note.cause && lookup(note.cause, latest, false);
         const ready = note.trigger && !forHints && matchesScene(note.trigger, latest);
-        const named = mentioned(note.name) || (kind === 'experience' && people.has(fold(note.name)));
+        // A time-only clue may list the witnesses and venue of its discovery.
+        // They are not repeat triggers. Only an explicit query can recall it
+        // outside the crossing, even while the discovery is still in raw chat.
+        const timed = !forHints && note.trigger?.notBefore && Object.keys(note.trigger).length === 1;
+        if (timed) directWords ??= typeof scene.directQuery === 'string'
+            ? mentions(groups, fold(publicBody(scene.directQuery)), searchTerms) : words;
+        const requested = timed ? term => directWords.has(fold(term)) && !ambiguous.has(fold(term)) : mentioned;
+        const named = requested(note.name) || (kind === 'experience' && people.has(fold(note.name)));
         if (kind === 'experience' && (forHints || !ownerAuthorized
             || !mentions([], fold(note.evidence), identities).has(fold(note.name)))) continue;
-        const topic = mentioned(note.topic) && fold(note.topic) !== fold(note.name);
+        const topic = requested(note.topic) && fold(note.topic) !== fold(note.name);
         // Retain original discovery links across transfers. Old faction bases and former members are not current links.
         const linked = kind === 'clue' || kind === 'chapter'
             ? records.filter(record => record === latest || (accessible(record.note, scene.storyTime) && !record.note.trigger)) : [latest];
-        const tag = linked.some(({ note }) => note.tags.some(mentioned));
-        const place = linked.some(({ note }) => note.places.some(matchesPlace));
-        const participant = linked.some(({ note }) => note.people.some(matchesPerson));
+        const tag = linked.some(({ note }) => note.tags.some(requested));
+        const place = !timed && linked.some(({ note }) => note.places.some(matchesPlace));
+        const participant = !timed && linked.some(({ note }) => note.people.some(matchesPerson));
         const situated = ready && (note.trigger.people || note.trigger.items || note.trigger.places);
         const context = Number(topic) * 8 + Number(tag) * 4 + Number(place) * 2 + Number(participant) + (situated ? 3 : 0);
-        if (!named && !context) continue;
+        const reminder = timed && !named && !context && eligible && ready
+            && scene.firstTimeCrossing?.(note.trigger.notBefore, latest.endMessageId);
+        if (!named && !context && !reminder) continue;
         if (key && context) {
             const count = matches.get(key) || { topics: 0, contextual: 0 };
             if (topic) count.topics++;
@@ -390,7 +467,7 @@ function relevantGroups(groups, scene, primaryName, forHints) {
         const shared = !forHints && note.visibility === 'public' && present.size >= 2
             && new Set(note.people.map(name => index.get(fold(name)) || name)).size === note.people.length
             && jointAction(note, present, identities);
-        candidates.push({ key, latest, named, topic, context, cause, shared, score: context + Number(named) * 8 + (shared ? 2 : 0) });
+        candidates.push({ key, latest, named, topic, context, cause, shared, reminder, score: context + Number(named) * 8 + (shared ? 2 : 0) });
     }
     return candidates.filter(({ key, latest: { note }, named, topic, context }) => {
         if (key && names.get(key) > 1) {
@@ -402,20 +479,24 @@ function relevantGroups(groups, scene, primaryName, forHints) {
     }).sort((a, b) => b.score - a.score || b.latest.endMessageId - a.latest.endMessageId);
 }
 
-export function narrativeHints(archive, dialogue, startMessageId, { storyTime } = {}) {
+export function narrativeHints(archive, dialogue, startMessageId, { storyTime, characters = {}, consequencesOnly = false } = {}) {
     if (!Number.isSafeInteger(startMessageId) || startMessageId <= 0 || typeof dialogue !== 'string' || !dialogue.trim()) return '';
-    const groups = narrativeGroups(archive, startMessageId - 1);
+    const sources = consequencesOnly ? archive.filter(entry => entry.narrativeNotes?.some(note => note.kind === 'consequence')) : archive;
+    const groups = narrativeGroups(sources, startMessageId - 1, characters)
+        .filter(group => !consequencesOnly || group.kind === 'consequence');
     const hints = [];
-    for (const { latest: { note } } of relevantGroups(groups, { query: dialogue, storyTime }, '', true)) {
+    for (const { latest: { note } } of relevantGroups(groups, { query: dialogue, storyTime, characters }, '', true)) {
         const hint = [note.kind, note.name, note.topic, note.status];
+        if (note.kind === 'consequence') hint.push(note.effect, note.people[0]);
         if (JSON.stringify([...hints, hint]).length > 600) break;
         hints.push(hint);
         if (hints.length === MAX_HINTS) break;
     }
-    return hints.length ? '\n【此前公开叙事 [kind,name,topic,status]，仅供同一事项沿用名称，已结束勿重启，证据限本段】\n' + JSON.stringify(hints) : '';
+    return hints.length ? '\n【此前公开叙事 [kind,name,topic,status]，后果另附 effect 和对方，仅供同一事项沿用名称，已结束勿重启，证据限本段】\n' + JSON.stringify(hints) : '';
 }
 
 function describe(note) {
+    if (note.kind === 'consequence') return describeConsequence(note);
     const title = `${note.name} · ${note.topic}`;
     if (note.kind === 'experience') {
         const view = perspectives[note.perspective] || '个人经历与认知';
@@ -439,9 +520,11 @@ export function recallNarrative(archive, { generationEnd = Infinity, scene = {},
         .map(name => typeof name === 'string' && nameIndex.get(fold(name))).filter(Boolean);
     const hits = relevantGroups(groups, { ...scene, characters, nameIndex, authorizedOwners }, primaryName, false);
     const seen = new Set(), result = [];
-    let suggestions = 0;
-    for (const { latest: { note, roundRange, endMessageId }, cause, shared } of hits) {
+    let suggestions = 0, reminded = false;
+    for (const { latest: { note, roundRange, endMessageId }, cause, shared, reminder } of hits) {
+        if (reminder && reminded) continue;
         if (note.trigger && ++suggestions > 2) continue;
+        if (reminder) reminded = true;
         let text = note.trigger ? `【伏笔 · 仅可自然呼应，不强推、不预设结果】${note.name} · ${note.topic}：${note.evidence}` : describe(note);
         // Only identify the established earlier matter. Its historical state need not be true today.
         if (cause) text += `\n【明确前因】${cause.note.name} · ${cause.note.topic} → ${note.name} · ${note.topic}`;
@@ -449,7 +532,7 @@ export function recallNarrative(archive, { generationEnd = Infinity, scene = {},
             text += `\n【共同回忆 · 仅限当事人，当时的公开经历】${shared}`;
             seen.add(shared);
         }
-        result.push({ text, roundRange, endMessageId, ...(includeSourceNote ? { sourceNote: note } : {}) });
+        result.push({ text, roundRange, endMessageId, ...(reminder ? { reminder: true } : {}), ...(includeSourceNote ? { sourceNote: note } : {}) });
         if (result.length === MAX_HITS) break;
     }
     return result;

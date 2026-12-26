@@ -3,12 +3,13 @@ import { normalizeFarHistory } from './far-history.js';
 import { getActiveFacts } from './long-term-memory.js';
 import { formatPlaceHit, recallPlaces } from './place-memory.js';
 import { RELATION_KINDS, recallRelationships } from './relationship-memory.js';
-import { resolveWorldMode, worldProgressForPrompt, worldDirectorPrompt, worldStoryBaseline, filterWorldArchive, playerNamesThrough } from './world-story.js';
+import { resolveWorldMode, worldProgressForPrompt, worldDirectorPrompt, worldStoryBaseline, filterWorldArchive, playerNamesThrough, messagePrompt } from './world-story.js';
 import { cachedBuildPlaceAtlas, cachedRecallNarrative, cachedBuildRelationshipIndex, cachedWorldStoryRecords } from './archive-index-cache.js';
 import { buildStateUpdateInstruction, stripStateUpdateMessage, stripStateUpdateBlocks } from "./state-protocol.js";
 import { cleanMessageText } from './host-prompt.js';
 import { publicEvidenceText } from './evidence-view.js';
 import { planMemoryInjections } from './memory-plan.js';
+import { compareStoryTime, isStoryTimeAtOrAfter } from './story-clock.js';
 import { buildSourceProvenance } from './source-provenance.js';
 import { getArchiveReadView } from './live-archive.js';
 import { playerArchiveView } from './archive-records.js';
@@ -40,6 +41,37 @@ function sceneInventory(ledger, participants) {
         }
     }
     return { items: [...items], ambiguousItems: [...ambiguousItems] };
+}
+
+// A reminder belongs to a boundary in the surviving story, never to a preview
+// or a wall-clock timestamp. Read earlier state only for an otherwise eligible clue.
+function firstTimeCrossing(memory, end, lastReply) {
+    if (end < 0 || end !== lastReply) return;
+    let previous, changes;
+    return (threshold, source) => {
+        if (source >= end) return false;
+        previous ??= getStateLedgerAtMessage(memory, end - 1);
+        if (compareStoryTime(previous.ledger?.time, threshold) !== 'before') return false;
+        if (!changes) {
+            changes = [];
+            const sync = memory.stateSync, base = sync?.base;
+            const read = (entry, cutoff) => {
+                const at = entry.stateMessageId ?? entry.endMessageId;
+                if (entry.endMessageId >= end || !Number.isSafeInteger(at) || at >= cutoff) return;
+                const delta = entry.postStateDelta;
+                const time = entry.postStateSnapshot?.time ?? (delta?.t === 'v' ? delta.v?.time : delta?.v?.time?.v);
+                if (time) changes.push({ at, time });
+            };
+            for (const entry of memory.archivePool || []) {
+                if (entry.level === 0) read(entry, Math.min(end, base?.endMessageId ?? end));
+            }
+            if (base && base.endMessageId < end) {
+                changes.push({ at: base.endMessageId, time: base.ledger.time });
+                for (const entry of sync.entries || []) read(entry, end);
+            }
+        }
+        return !changes.some(change => change.at >= source && isStoryTimeAtOrAfter(change.time, threshold));
+    };
 }
 
 // Only share an exact public quote within its source turn. Keep status, direction and scope on each record.
@@ -320,22 +352,30 @@ export function buildChatHistoryReplacement(memory, fullChat, coreChat, settings
     const query = options.sceneQuery ?? (options.relationshipQuery || options.placeQuery || '');
     const sceneMessages = raw.filter(item => Number.isInteger(item.sourceIndex) && item.sourceIndex <= narrativeEnd)
         .slice(-8).map(({ message, sourceIndex }) => ({ ...message, sourceIndex }));
+    // Only the host's outgoing, stripped assistant text can extend the temporary scene.
+    // Keep the ledger, archive queries, growth context and impersonation at their old cutoff.
+    const continuation = options.generationType === 'continue'
+        ? raw.findLast(item => item.sourceIndex === generationEnd)?.message : undefined;
     const scene = buildSceneContext({ memory, ledger, ledgerEnd: ledgerSource.endMessageId, primaryName, messages: sceneMessages, generationEnd: narrativeEnd,
-        query: query || sceneMessages.findLast(message => message.is_user)?.mes || '', settings: { ...settings, sceneMemory: sceneEnabled } });
+        continuation, query: query || sceneMessages.findLast(message => message.is_user)?.mes || '', settings: { ...settings, sceneMemory: sceneEnabled } });
     const sceneQuery = sceneEnabled ? scene.query : '';
     const participants = scene.present || [];
     const relationshipQuery = [options.relationshipQuery, sceneQuery].filter(Boolean).join('\n');
     const placeQuery = [options.placeQuery, sceneQuery].filter(Boolean).join('\n');
     const archiveReadView = getArchiveReadView(memory, narrativeEnd);
+    const lastReply = roundIndex.aiTurns.findLast(turn => turn.idx <= narrativeEnd);
     const playerArchive = playerArchiveView(memory, playerNamesThrough(fullChat, primaryName, narrativeEnd), { archive: archiveReadView });
     const narrativeHits = settings.narrativeMemory === true ? cachedRecallNarrative(archiveReadView, {
         generationEnd: narrativeEnd, cacheOwner: memory.archivePool, primaryName, roleplayNames: options.roleplayNames, characters: ledger?.characters || {}, scene: sceneEnabled
             ? { ...scene, storyTime: ledger?.time, loaded: participants, presentPeople: participants,
+                firstTimeCrossing: !['impersonate', 'quiet'].includes(options.generationType)
+                    ? firstTimeCrossing(memory, ledgerSource.endMessageId, lastReply?.idx) : undefined,
                 ...sceneInventory(ledger, participants) }
             : { query: query || scene.query, storyTime: ledger?.time },
     }) : [];
     for (const hit of narrativeHits) {
         events.push({ position: hit.endMessageId + 0.32, sequence: events.length,
+            ...(hit.reminder ? { budget: { priority: 44 } } : {}),
             message: narrator(`【剧情脉络 · 第 ${hit.roundRange} 轮】\n${hit.text}`, 'narrative', hit.roundRange) });
     }
     for (const hit of scene.reunions) {
@@ -373,9 +413,10 @@ export function buildChatHistoryReplacement(memory, fullChat, coreChat, settings
                 + '\n以上为场外人物最后记录和玩家已知事项，仅供状态块复查。时间经过不等于成功、送达或知情。无明确触发或缺少依据时勿推演，正文仍需可感知渠道。' : '');
         events.push({ position: -0.75, sequence: events.length, message: narrator(director, 'world_director', null) });
         for (const record of worldProgressForPrompt(records, { round: roundOfIndex(narrativeEnd), roundOfIndex,
-            scene: sceneEnabled ? scene : undefined, storyTime: ledger?.time, primaryName: scene.viewpoint ?? primaryName })) {
+            scene: sceneEnabled ? scene : undefined, storyTime: ledger?.time, characters: ledger?.characters, primaryName: scene.viewpoint ?? primaryName })) {
             const { note, roundRange } = record;
-            const text = '【世界进展 · 第 ' + roundRange + ' 轮 · ' + (note.kind === 'observed' ? '正文记录' : '已采用推演') + '】\n'
+            const text = note.messageKey ? messagePrompt(note, roundRange, record.messageNumber)
+                : '【世界进展 · 第 ' + roundRange + ' 轮 · ' + (note.kind === 'observed' ? '正文记录' : '已采用推演') + '】\n'
                 + [note.occurredAt || note.time, note.region, note.location, note.channel && '经' + note.channel, note.knownAt && '获知于' + note.knownAt,
                     note.knownBy?.length && '明确收件人：' + note.knownBy.join('、'), note.knownIn?.length && '传至地区：' + note.knownIn.join('、')].filter(Boolean).join(' · ')
                 + (note.knownBy?.length || note.knownIn?.length ? '\n仅限所列收件人或传达地区，不推定同场其他人知情。' : '')
@@ -398,10 +439,23 @@ export function buildChatHistoryReplacement(memory, fullChat, coreChat, settings
     }
     for (const [source, hits] of placeGroups) {
         const roundRange = hits[0].roundRange;
-        const lines = hits.map(hit => formatPlaceHit(hit, { omitEvidence: duplicate(hit.roundRange, hit.note.evidence) }));
-        const text = '【地点档案 · 第 ' + roundRange + ' 轮】以下仅为当时记录。人物此刻是否在场、约定有无后续变化，以较新剧情为准。\n' + lines.join('\n');
-        // Historical atlas material precedes newer dialogue, including the final user request.
-        events.push({ position: source + 0.3, sequence: events.length, message: narrator(text, 'place', roundRange) });
+        const header = '【地点档案 · 第 ' + roundRange + ' 轮】';
+        const addPlace = (lines, budget = {}) => {
+            const text = header + '以下仅为当时记录。人物此刻是否在场、约定有无后续变化，以较新剧情为准。\n' + lines.join('\n');
+            events.push({ position: source + 0.3, sequence: events.length, message: narrator(text, 'place', roundRange), budget });
+        };
+        const other = [];
+        for (const hit of hits) {
+            const line = formatPlaceHit(hit, { omitEvidence: duplicate(hit.roundRange, hit.note.evidence) });
+            if (!hit.note.stateKey || hit.uncertainTime) { other.push(line); continue; }
+            const key = JSON.stringify([hit.place.id, hit.note.stateKey.trim().normalize('NFKC').toLowerCase()]);
+            if (hit.isCurrent) {
+                const compactText = header + '\n' + formatPlaceHit(hit, { compact: true });
+                addPlace([line], { currentState: key, compactText,
+                    compactTokens: estimatePromptTokens(formatHistoryPreview([narrator(compactText, 'place', roundRange)])) });
+            } else addPlace([line], { requiresState: key });
+        }
+        if (other.length) addPlace(other);
     }
     for (const item of details.filter(item => item.pinned)) {
         if (item.endMessageId < rawStart || !rawEndIndexes.has(item.endMessageId)
@@ -423,7 +477,7 @@ export function buildChatHistoryReplacement(memory, fullChat, coreChat, settings
         renderLedger = (compactOffstage, costs) => buildInjectedMemoryPrompt({ stateLedger: ledger }, [], primaryName, {
             ledgerOnly: true, snapshotRound: ledgerRound, includeGrowthIdentity: expectsStateUpdate, worldSimulation: worldActive,
             characterCosts: costs, compactOffstage, relatedCharacters,
-            currentRound: options.currentRound ?? roundIndex.aiTurns.findLast(turn => turn.idx <= narrativeEnd)?.round ?? 0,
+            currentRound: options.currentRound ?? lastReply?.round ?? 0,
             roleplayNames: options.roleplayNames,
             loadedCharacters: settings.scopedLedger ? scene.loaded : undefined,
             sceneCharacters: sceneEnabled ? participants : undefined,
@@ -446,6 +500,7 @@ export function buildChatHistoryReplacement(memory, fullChat, coreChat, settings
         kind: event.message.extra.suwei_kind,
         roundRange: event.message.extra.suwei_source_round,
         tokens: estimatePromptTokens(formatHistoryPreview([event.message])),
+        ...event.budget,
         event,
     }));
     const limits = { contextSize: options.contextSize, rawTokens: rawTokensBeforeBudget };
@@ -471,10 +526,15 @@ export function buildChatHistoryReplacement(memory, fullChat, coreChat, settings
             budgetOmitted: [...(options.budgetOmitted || []), historyOmission].filter(Boolean),
         });
     }
+    const selectedById = new Map(memoryPlan.included.map(item => [item.id, item]));
+    for (const item of memoryPlan.included) {
+        if (item.compact) item.event.message = { ...item.event.message, mes: item.compactText };
+    }
     const includedMessages = new Set(memoryPlan.included.map(item => item.event.message));
-    const selection = candidates.map(({ id, kind, roundRange, tokens, event }) => ({
-        id, kind, roundRange, tokens, injected: includedMessages.has(event.message),
-    }));
+    const selection = candidates.map(({ id, kind, roundRange, tokens }) => {
+        const chosen = selectedById.get(id);
+        return { id, kind, roundRange, tokens: chosen?.tokens ?? tokens, injected: Boolean(chosen), ...(chosen?.compact ? { compact: true } : {}) };
+    });
     events = events.filter(event => !event.message.extra?.suwei_history || includedMessages.has(event.message));
     const omitted = [...(options.budgetOmitted || []), ...memoryPlan.omitted.filter(item => item.kind !== 'history')];
     memoryPlan.budget.memoryUsedTokens = memoryPlan.included.reduce((sum, item) => sum + item.tokens, 0);

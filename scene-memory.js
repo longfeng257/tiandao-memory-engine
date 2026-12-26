@@ -1,5 +1,5 @@
 import { characterDisplayName, isGenericCharacterAlias } from './character-memory.js';
-import { cleanMessageText } from './host-prompt.js';
+import { publicEvidenceText } from './evidence-view.js';
 import { normalizePlaceNotes } from './place-memory.js';
 import { placeMentions, resolvePlace } from './place-identity.js';
 import { RELATION_KINDS } from './relationship-memory.js';
@@ -45,13 +45,12 @@ function matches(owners, text) {
 }
 
 function sceneText(value, settings) {
-    if (typeof value !== 'string') return '';
-    const body = cleanMessageText(value, settings.targetContentTags, settings.customStripTags);
-    return body.replace(/<(think|thinking|private|reasoning)\b[^>]*>[\s\S]*?(?:<\/\1\s*>|$)/gi, '').trim();
+    return typeof value === 'string' ? publicEvidenceText(value, settings) : '';
 }
 
 function recentBody(messages, query, end, settings) {
     const rows = list(messages).filter(message => message && !message.is_system && !message.extra?.suwei_history
+        && !message.extra?.tool_invocations && !message.extra?.tool_call_id
         && publicRecord(message) && (message.sourceIndex === undefined || (Number.isSafeInteger(message.sourceIndex)
             && message.sourceIndex >= 0 && message.sourceIndex <= end))).slice(-8)
         .map(message => ({ text: sceneText(message.mes, settings), sourceIndex: message.sourceIndex, user: message.is_user }))
@@ -275,21 +274,23 @@ function lastSpeakerTerms(rows, names, terms) {
 
 // A place mentioned in a question, plan or recollection can aid retrieval, but
 // only a present ledger location or an actual transition changes delivery scope.
-const reported = /听说|听闻|传闻|据说|提到|谈起|说起|回忆|想起|梦见|曾经|当年|上次|昨[天夜日]|从前|那年|如果|假如|要是|希望|也许|可能|即将|将要|计划|打算|准备|明天|明日|能否|是否|还没|没有|没能|未曾|并未|尚未|不曾|不要|不想|不会|(?:说|问|道)[:：]/;
+const reported = /听说|听闻|传闻|据说|提到|谈起|说起|回忆|想起|梦见|曾经|当年|上次|昨[天夜日]|从前|那年|如果|假如|假设|倘若|要是|希望|也许|可能|即将|将要|计划|打算|准备|明天|明日|能否|是否|(?:说|问|道)[:：]/;
+const negated = /还没|没有|没能|未曾|并未|尚未|不曾|不要|不想|不会|[不没未](?:独自|一个人|单独|一起|一同)/;
+const nonAction = before => reported.test(before) || negated.test(before.split(/[,，]/).at(-1));
 const camera = /(?:镜头|视角|画面)(?:切换|切|转|移)(?:至|向|到|回)\s*$/;
 
 function transition(text, hit, names, focus, user, explicitFocus) {
     const before = text.slice(0, hit.start).split(/[。！？!?;；\n]/).at(-1);
     const after = text.slice(hit.end).split(/[。！!;；\n,]/)[0];
-    if (reported.test(before) || /[?？]|的话|之后再|再说/.test(after) || /^(?:吗|么|吧|的消息|的传闻)/.test(after)) return;
+    if (nonAction(before) || /[?？]|的话|之后再|再说/.test(after) || /^(?:吗|么|吧|的消息|的传闻)/.test(after)) return;
     if (camera.test(before)) return { action: 'cut' };
-    const verb = before.match(/(?:离开|走出|告别|撤出|回|回到|返回|来到|走进|抵达|进入|到达|重返|赶到|身处|现在在|正在|站在|留在|位于|^在|我在|我们在|此刻在|就在)了?\s*$/);
+    const verb = before.match(/(?:离开|走出|告别|撤出|回|回到|返回|来到|走进|抵达|进入|到达|重返|赶到|身处|现在在|正在|站在|留在|留守|留宿|位于|^在|我在|我们在|此刻在|就在)了?\s*$/);
     if (!verb) return;
     const subject = before.slice(0, verb.index).split(/[,，:]/).at(-1).trim();
     if (/[没未不想将要拟别会能](?:再|去|过|曾)?$/.test(subject)) return;
     const named = matches(names, subject).map(item => item.key);
-    const together = /我们|同行|一同|一起|带着|跟着|[和与同]/.test(subject);
-    const first = /^(?:我|我们)|我$/.test(subject) || /^(?:我|我们)在/.test(verb[0]);
+    const together = /我们|同行|一同|一起|带着|跟着|[和与同跟]/.test(subject);
+    const first = /^我|我$|(?:[和与同跟]|带着|跟着)我(?:们)?(?:一起|一同|同行|并肩)/.test(subject) || /^我(?:们)?在/.test(verb[0]);
     const pronoun = explicitFocus && /^(?:他|她|此人)(?:正|已|刚|随后|独自|此刻|现在)*$/.test(subject);
     const owner = pronoun || (first && (!named.length || together)) ? focus : named.length === 1 ? named[0]
         : named.length && together ? (named.includes(focus) ? focus : named[0])
@@ -297,6 +298,19 @@ function transition(text, hit, names, focus, user, explicitFocus) {
     if (!owner) return;
     return { action: /^(?:离开|走出|告别|撤出)/.test(verb[0]) ? 'leave' : 'arrive',
         owner, companions: together ? named : [], alone: /独自|一个人|单独/.test(subject) };
+}
+
+// Explicit departures and party changes are usable even without a destination
+// in the atlas. Never promote the unrecognized text to a place or delivery scope.
+function unlistedMoves(text, places) {
+    const hits = [], known = new Set(places.map(hit => hit.start));
+    for (const match of text.matchAll(/(?:离开|走出|撤出|走进|进入|来到|到达|抵达|赶到|重返|回到|返回)了?\s*(?=[\p{L}\d])/gu)) {
+        const start = match.index + match[0].length;
+        if (known.has(start)) continue;
+        if (/^(?:沉思|回忆|思考|梦乡|梦境|睡眠|状态|正题|话题|角色|视野|视线|心里|内心|从前|过去|现实|第[\d一二三四五六七八九十两]+[天日轮章])/u.test(text.slice(start))) continue;
+        hits.push({ start, end: start, unlisted: true });
+    }
+    return hits;
 }
 
 function sceneLocations(result, places, locations, archive, rows, settings, end, cacheOwner,
@@ -334,6 +348,14 @@ function sceneLocations(result, places, locations, archive, rows, settings, end,
     for (const name of ledger) add(atlas && resolvePlace(atlas, name), name);
     const positions = new Map();
     const leave = key => { present.delete(key); encounters.delete(key); };
+    const samePlace = at => at?.place ? confirmed.has(at.place.id) : current.has(at?.destination);
+    const reconcile = (except = focus) => {
+        for (const [key, at] of positions) {
+            if (key === except || !Object.hasOwn(characters, key)) continue;
+            if (!samePlace(at)) leave(key);
+            else { present.add(key); encounters.set(key, at.row); }
+        }
+    };
     const isolate = key => {
         for (const id of present) if (id !== key) leave(id);
         if (Object.hasOwn(characters, key)) present.add(key);
@@ -343,52 +365,66 @@ function sceneLocations(result, places, locations, archive, rows, settings, end,
         const known = atlas ? placeMentions(atlas, text) : [];
         const other = matches(locations, text).filter(hit => !known.some(k => hit.start < k.end && hit.end > k.start));
         const people = matches(names, text).map(hit => ({ ...hit, person: true }));
-        for (const hit of [...people, ...known, ...other].sort((a, b) => a.start - b.start)) {
+        const venues = [...known, ...other];
+        const staying = /留在|留守|留宿|留下来/.test(text);
+        for (const hit of [...people, ...venues, ...unlistedMoves(text, venues)].sort((a, b) => a.start - b.start)) {
             if (hit.person) {
                 const before = text.slice(0, hit.start).split(/[。！？!?;；\n]/).at(-1);
-                if (reported.test(before)) continue;
+                if (nonAction(before)) continue;
                 if (camera.test(before) || /切换到$/.test(before) && /^的?视角/.test(text.slice(hit.end))) {
                     result.viewpoint = focus = hit.key;
                     isolate(focus);
                     clear();
-                    const at = positions.get(focus) || characters[focus].location;
-                    if (location(at)) add(atlas && resolvePlace(atlas, at), at);
+                    const at = positions.get(focus);
+                    const name = positions.has(focus) ? at?.destination : characters[focus].location;
+                    if (location(name)) add(at?.place || (atlas && resolvePlace(atlas, name)), name);
+                    if (at) reconcile();
                     continue;
                 }
                 const action = encounter(text, hit);
-                if (action === 'left') leave(hit.key);
-                else if (action) { encounters.set(hit.key, row); present.add(hit.key); }
+                if (action === 'left') { positions.set(hit.key, null); leave(hit.key); }
+                else if (action) { positions.delete(hit.key); encounters.set(hit.key, row); present.add(hit.key); }
                 continue;
             }
             const transitionResult = transition(text, hit, names, focus, row.user, result.viewpoint === focus);
             if (!transitionResult) continue;
             const { action, owner, companions, alone } = transitionResult;
             const place = hit.choices ? (hit.choices.size === 1 && hit.choices.values().next().value) : null;
-            if (place === false) continue;
+            // A bare, unrecognized destination for the viewpoint is insufficient
+            // on its own. A companion's separate trip or a prior stay is a split.
+            const split = staying && people.some(person => person.key !== owner)
+                || hit.unlisted && (owner !== focus || [...positions.keys()].some(key => key !== owner));
+            if ((hit.unlisted || place === false) && !alone && !companions?.length && !split && action !== 'leave') continue;
             const destination = place?.name || hit.key;
             if (action === 'cut') {
                 result.viewpoint = '';
                 isolate(null);
                 clear();
                 add(place, destination);
+                reconcile(null);
                 continue;
             }
             const movers = new Set([owner, ...companions]);
-            if (action === 'arrive') for (const key of movers) positions.set(key, destination);
+            const at = action === 'arrive' && destination ? { place, destination, row } : null;
+            for (const key of movers) positions.set(key, at);
             if (owner !== focus) {
                 for (const key of movers) {
-                    if (action === 'leave' || !current.has(destination)) leave(key);
+                    if (!samePlace(at)) leave(key);
                     else { present.add(key); encounters.set(key, row); }
                 }
                 continue;
             }
             if (action === 'leave') {
-                if (place ? confirmed.has(place.id) : places.has(hit.key)) clear();
+                if (hit.unlisted || (place ? confirmed.has(place.id) : places.has(hit.key))) {
+                    clear();
+                    reconcile();
+                }
                 continue;
             }
             clear();
-            add(place, hit.key);
-            if (alone) isolate(focus);
+            if (at) add(place, hit.key);
+            if (alone || (!at && companions.length)) isolate(focus);
+            else reconcile();
             for (const key of companions) present.add(key);
         }
     }
@@ -398,7 +434,7 @@ function sceneLocations(result, places, locations, archive, rows, settings, end,
 
 // The caller supplies the bounded, host-filtered narrative AND the ledger at that same inclusive cutoff.
 // In particular, generationEnd is already reduced for continue/impersonate. Never fall back to memory.stateLedger.
-export function buildSceneContext({ memory, ledger, ledgerEnd = -1, primaryName, messages, query, generationEnd, settings = {} } = {}) {
+export function buildSceneContext({ memory, ledger, ledgerEnd = -1, primaryName, messages, continuation, query, generationEnd, settings = {} } = {}) {
     const end = Number.isSafeInteger(generationEnd) ? generationEnd : -1;
     const result = { query: '', people: [], places: [], loaded: [], reasons: {}, reunions: [] };
     if (end < 0) return Object.defineProperties(result, {
@@ -448,6 +484,9 @@ export function buildSceneContext({ memory, ledger, ledgerEnd = -1, primaryName,
             }
         }
         const newer = rows.filter(row => row.sourceIndex === undefined || row.sourceIndex > ledgerEnd);
+        if (enabled && continuation && !continuation.is_user) {
+            newer.push(...recentBody([{ ...continuation, sourceIndex: end + 1 }], '', end + 1, settings));
+        }
         sceneLocations(result, places, locations, archive, newer, settings, end, memory?.archivePool,
             { names, primary, characters, present, encounters });
         for (const { key, word } of matches(items, text)) {
@@ -461,6 +500,7 @@ export function buildSceneContext({ memory, ledger, ledgerEnd = -1, primaryName,
             for (const id of [from.id, to.id]) if (Object.hasOwn(characters, id)) add(id, '公开关系话题');
         }
         if (enabled) {
+            result.directQuery = result.query;
             result.reunions = reunionNotes({ archive, sync: memory?.stateSync, names, characters, encounters,
                 partners, relationships, placesAt, end }).filter(hit => present.has(hit.key));
             for (const { key } of result.reunions) reasons.set(key, '重逢 · 历史离场后再见');
@@ -472,6 +512,9 @@ export function buildSceneContext({ memory, ledger, ledgerEnd = -1, primaryName,
             result.query = [result.query, extra.join(' ').slice(0, 500)].filter(Boolean).join('\n');
         }
     }
+    // A continuation can introduce an actual arrival after the archive cutoff.
+    // Load that participant's earlier card without using the tail as a search query.
+    if (enabled && continuation) for (const key of present) add(key, '续写正文在场');
     result.people = [...people];
     result.places = [...places];
     result.present = [...present];

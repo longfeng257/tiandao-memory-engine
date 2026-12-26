@@ -26,10 +26,10 @@ function eligible(entry, end, kind) {
     const integer = kind === 'place' || kind === 'narrative' ? Number.isSafeInteger : Number.isInteger;
     if (!integer(entry.startMessageId) || entry.startMessageId < 0 || !integer(entry.endMessageId)
         || entry.endMessageId < entry.startMessageId || !(entry.endMessageId <= end)) return false;
-    if (kind === 'place' && entry.visibility !== undefined && entry.visibility !== 'public') return false;
-    if ((kind === 'place' || kind === 'narrative') && entry.stateMessageId !== undefined
+    if ((kind === 'place' || kind === 'world') && entry.visibility !== undefined && entry.visibility !== 'public') return false;
+    if ((kind === 'place' || kind === 'narrative' || kind === 'world') && entry.stateMessageId !== undefined
         && (!Number.isSafeInteger(entry.stateMessageId) || !(entry.stateMessageId <= end)
-            || (kind === 'narrative' && entry.stateMessageId < -1))) return false;
+            || (kind !== 'place' && entry.stateMessageId < -1))) return false;
     if (kind === 'narrative' && end !== Infinity && !Number.isSafeInteger(end)) return false;
     return kind === 'world' || (kind === 'place' ? Array.isArray(entry.placeNotes) && entry.placeNotes.length
         : entry[kind === 'narrative' ? 'narrativeNotes' : 'relationNotes']?.length);

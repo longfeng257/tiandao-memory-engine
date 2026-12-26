@@ -427,7 +427,7 @@ export function buildWidgetMarkup() {
                                 <span class="tiandao-toggle-label">剧情脉络</span>
                                 <input id="tiandao_narrative_memory" type="checkbox" class="tiandao-checkbox" />
                             </label>
-                            <p class="tiandao-field-caption">线索和篇章见「档案 → 脉络」，组织动态见「档案 → 势力」，个人经历见「档案 → 人物」。</p>
+                            <p class="tiandao-field-caption">行为后果、线索和篇章见「档案 → 脉络」，组织动态见「档案 → 势力」，个人经历见「档案 → 人物」。</p>
                             <label class="tiandao-toggle-row">
                                 <span class="tiandao-toggle-label">总结参考用户/角色设定与世界书</span>
                                 <input id="tiandao_include_host_context" type="checkbox" class="tiandao-checkbox" />

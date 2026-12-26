@@ -1,3 +1,5 @@
+import { consequenceIdentity } from './story-consequences.js';
+
 const fold = value => String(value ?? '').trim().normalize('NFKC').toLowerCase();
 const range = value => {
     const match = /^\s*(\d+)(?:\s*-\s*(\d+))?\s*$/.exec(String(value || ''));
@@ -16,7 +18,8 @@ export function stableArchiveId(kind, value) {
     return `${kind}-v1:${hash64(JSON.stringify(value))}`;
 }
 
-const matterIdentity = note => JSON.stringify([note.kind, fold(note.name), fold(note.topic)]);
+const matterIdentity = note => JSON.stringify(note.kind === 'consequence'
+    ? consequenceIdentity(note) : [note.kind, fold(note.name), fold(note.topic)]);
 const validSource = entry => entry?.level === 0 && range(entry.roundRange)
     && Number.isSafeInteger(entry.endMessageId) && entry.endMessageId >= 0;
 
@@ -44,9 +47,10 @@ export function buildArchiveEventIndex(archive = [], { generationEnd = Infinity 
 
     for (const source of entries) {
         for (const [index, note] of (source.narrativeNotes || []).entries()) {
-            const owner = note.kind === 'experience' ? entity('person', note.ownerEntityId || note.name) : '';
+            const owner = ['experience', 'consequence'].includes(note.kind) ? entity('person', note.ownerEntityId || note.name) : '';
+            const people = note.kind === 'consequence' && note.targetEntityId ? [note.targetEntityId] : note.people || [];
             const event = add('narrative', note, source, index, stableArchiveId('matter', matterIdentity(note)),
-                [...(note.people || []).map(name => entity('person', name)), ...(note.places || []).map(name => entity('place', name)), owner]);
+                [...people.map(name => entity('person', name)), ...(note.places || []).map(name => entity('place', name)), owner]);
             if (note.cause) {
                 const candidates = matterEvents.get(matterIdentity(note.cause)) || [];
                 const prior = candidates.filter(item => item.endMessageId < event.endMessageId);

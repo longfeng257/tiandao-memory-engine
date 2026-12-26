@@ -40,3 +40,22 @@ test('soft budget selection is deterministic and only omits optional candidates 
     assert.ok(a.omitted.some(candidate => candidate.kind === 'world'));
     assert.ok(a.omitted.every(candidate => candidate.reason));
 });
+
+test('同名异地的旧状态不能借用别处现状，先为每一项保留短句再展开依据', () => {
+    const candidates = [
+        item('place', 5, { id: 'old', requiresState: '南城/港/通航' }),
+        item('place', 75, { id: 'north', currentState: '北城/港/通航', compactTokens: 25 }),
+        item('place', 95, { id: 'south', currentState: '南城/港/通航', compactTokens: 40 }),
+    ];
+    const run = tokens => planMemoryInjections(candidates, { contextSize: 2048, rawTokens: 1331 - tokens });
+    const one = run(35);
+    assert.deepEqual(one.included.map(item => item.id), ['north']);
+    assert.match(one.omitted.find(item => item.id === 'old').reason, /现状/);
+    const both = run(65);
+    assert.deepEqual(both.included.map(item => [item.id, item.tokens]), [['north', 25], ['south', 40]]);
+    assert.equal(both.budget.usedTokens, 65);
+    assert.equal(run(70).included.length, 3);
+    const full = run(175);
+    assert.ok(full.included.every(item => !item.compact));
+    assert.equal(full.budget.usedTokens, 175);
+});

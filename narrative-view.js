@@ -1,6 +1,8 @@
 // Archive projection with optional actions supplied by the widget. No prompt construction, DOM state or cross-chat cache.
 import { paginateArchive } from './archive-view-ui.js';
 import { currentNarrativeRecord, narrativeGroups } from './narrative-memory.js';
+import { consequenceTitle, consequenceAvailable } from './story-consequences.js';
+import { compareStoryTime } from './story-clock.js';
 import { characterDisplayName } from './character-memory.js';
 import { archiveInsights, growthRows, insightCategories, noteRow, placeRow, status, worldRow } from './archive-insights.js';
 import { formatRemovedItem, formatWearText, getStateLedgerAtMessage, getStateLedgerCursor,
@@ -8,7 +10,7 @@ import { formatRemovedItem, formatWearText, getStateLedgerAtMessage, getStateLed
 import { buildPlaceAtlas } from './place-memory.js';
 import { worldStoryRecords } from './world-story.js';
 
-const categories = { ...insightCategories, clue: '线索', chapter: '自然篇章', faction: '势力', experience: '个人经历与知情范围', compare: '今昔对照', legacy: '旧 L0 脉络' };
+const categories = { ...insightCategories, consequence: '行为后果', clue: '线索', chapter: '自然篇章', faction: '势力', experience: '个人经历与知情范围', compare: '今昔对照', legacy: '旧 L0 脉络' };
 const entities = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
 const escape = value => String(value ?? '').replace(/[&<>"']/g, ch => entities[ch]);
 const fold = value => String(value ?? '').trim().normalize('NFKC').toLowerCase();
@@ -16,7 +18,7 @@ const join = (...values) => values.filter(Boolean).join(' · ');
 const list = values => Array.isArray(values) ? values.join('、') : '';
 const field = (label, value) => value ? `${label}：${value}` : '';
 
-function narrativeCards(archive, kind, characters = {}, person = '') {
+function narrativeCards(archive, kind, characters = {}, person = '', storyTime) {
     const groups = narrativeGroups(archive, Infinity, characters, { includeRecords: true }).filter(group => group.kind === kind && group.records.length);
     const owners = new Map();
     if (kind === 'experience') for (const group of groups) {
@@ -28,6 +30,20 @@ function narrativeCards(archive, kind, characters = {}, person = '') {
     groups.sort((a, b) => kind === 'chapter' ? a.records[0].endMessageId - b.records[0].endMessageId
         : b.records.at(-1).endMessageId - a.records.at(-1).endMessageId);
     const cards = groups.filter(group => !active || (group.ownerEntityId || group.name) === active).map(({ name, topic, records, ownerEntityId }) => {
+        if (kind === 'consequence') {
+            const current = currentNarrativeRecord(records, Infinity, storyTime);
+            const latest = current || records.at(-1);
+            const { note } = latest;
+            const badge = !current ? '尚未发生' : latest.uncertainTime ? '时序待核'
+                : compareStoryTime(storyTime, note.until) === 'after' ? '已过持续期'
+                : compareStoryTime(storyTime, note.knownAt) === 'before' ? '尚未获知'
+                : !consequenceAvailable(latest, storyTime) ? '时间待核' : status(note);
+            return { title: consequenceTitle(note), badge,
+                keywords: join(...[note.ownerEntityId, note.targetEntityId].flatMap(id => id
+                    ? [id, characters[id]?.canonicalName, list(characters[id]?.aliases)] : [])),
+                main: [noteRow(latest)], history: records.filter(record => record.note !== note).reverse(),
+                row: noteRow, label: '其他记录' };
+        }
         const latest = currentNarrativeRecord(records);
         return { title: join(name, topic !== name && topic), badge: status(latest.note), keywords: join(ownerEntityId, owners.get(ownerEntityId)?.name),
             main: [noteRow(latest)], history: records.filter(record => record !== latest).reverse(), row: noteRow, label: '过往记录' };
@@ -217,6 +233,7 @@ const hints = {
     check: '仅提示疑点，请对照两侧记录。不会自动修改。',
     compare: '仅对照留存记录。支线推演单列，不能据此认定人物知情或地点现状。',
     clue: '按可比较的发生时间标注状态，插叙保留在历史中。搜索“未解”或“已解”可筛选线索。',
+    consequence: '箭头从欠款人、赔偿人或持有态度的人指向对方。各项分别更新，约定到期不会自动结清欠款。私密记录仅供查阅。',
     experience: '涉及人物不一定知情。个人看法、误解和听闻均按原记录展示。',
 };
 const emptyStates = {
@@ -240,8 +257,8 @@ export function renderNarrativeView(memory, { query = '', category = 'clue', ena
     const data = { ...memory, archivePool: current };
     const projection = Object.hasOwn(insightCategories, kind) ? archiveInsights(data, kind, { person, scene })
         : kind === 'compare' ? { cards: comparisonCards(data) }
-        : kind === 'legacy' ? { cards: ['clue', 'chapter', 'faction', 'experience'].flatMap(key => narrativeCards(legacy, key).cards) }
-        : narrativeCards(current, kind, data.stateLedger?.characters, person);
+        : kind === 'legacy' ? { cards: ['clue', 'chapter', 'faction', 'experience', 'consequence'].flatMap(key => narrativeCards(legacy, key).cards) }
+        : narrativeCards(current, kind, data.stateLedger?.characters, person, data.stateLedger?.time);
     const search = fold(query);
     const { count, segments } = segmentsFor(projection.cards, search, kind);
     const { items, page, pages } = paginateArchive(segments, Number(pageNumber) - 1);

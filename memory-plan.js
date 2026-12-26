@@ -47,19 +47,33 @@ export function planMemoryInjections(injections, { contextSize, rawTokens = 0 } 
     const inputTargetTokens = Math.floor(hostContextSize * (1 - MEMORY_CONTEXT_RESERVE_RATIO));
     const rawCost = Math.max(0, Math.floor(Number(rawTokens) || 0));
     const limitTokens = Math.max(0, inputTargetTokens - rawCost);
+    const cost = item => item.currentState && Number.isSafeInteger(item.compactTokens) && item.compactTokens > 0
+        ? Math.min(item.tokens, item.compactTokens) : item.tokens;
     const ordered = candidates.slice().sort((a, b) => Number(b.required) - Number(a.required)
-        || b.priority - a.priority || a.tokens - b.tokens || String(a.id).localeCompare(String(b.id)));
-    const included = [], omitted = [];
+        || b.priority - a.priority || Number(Boolean(b.currentState)) - Number(Boolean(a.currentState))
+        || cost(a) - cost(b) || String(a.id).localeCompare(String(b.id)));
+    const included = [], omitted = [], current = new Set(), expansions = [];
     let usedTokens = 0;
     for (const candidate of ordered) {
-        if (candidate.required || usedTokens + candidate.tokens <= limitTokens) {
-            included.push(candidate);
-            usedTokens += candidate.tokens;
+        const missingState = candidate.requiresState && !current.has(candidate.requiresState);
+        const tokens = cost(candidate);
+        if (candidate.required || (!missingState && usedTokens + tokens <= limitTokens)) {
+            if (candidate.currentState) current.add(candidate.currentState);
+            if (tokens < candidate.tokens) expansions.push({ index: included.length, candidate, extra: candidate.tokens - tokens });
+            included.push(tokens < candidate.tokens ? { ...candidate, compact: true, tokens } : candidate);
+            usedTokens += tokens;
         } else {
             const history = candidate.kind === 'history';
             omitted.push({ kind: candidate.kind, id: candidate.id, roundRange: candidate.roundRange || '',
-                tokensSaved: candidate.tokens, reason: history ? '历史摘要未纳入预算；对应原文将保留' : '自适应软预算优先保留更高优先级内容' });
+                tokensSaved: candidate.tokens, reason: history ? '历史摘要未纳入预算；对应原文将保留'
+                    : missingState ? '同一事项的地点现状未纳入，省略旧状态' : '自适应软预算优先保留更高优先级内容' });
         }
+    }
+    // Spend remaining space on quotations only after reserving the current conclusions.
+    for (const { index, candidate, extra } of expansions.sort((a, b) => a.extra - b.extra)) {
+        if (usedTokens + extra > limitTokens) break;
+        included[index] = candidate;
+        usedTokens += extra;
     }
     return {
         included,

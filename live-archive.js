@@ -42,7 +42,7 @@ function normalizeNotes(field, value, context) {
     if (field === 'relationNotes') return normalizeRelationNotes(value, { sourceText: context.text, publicText: context.publicText,
         characters: context.characters || {}, fromModel: true });
     if (field === 'narrativeNotes') return normalizeNarrativeNotes(value, { sourceText: context.text, publicText: context.publicText,
-        characters: context.characters || {}, fromModel: true });
+        characters: context.characters || {}, fromModel: true, singleRoundTime: context.singleRoundTime });
     const notes = normalizeWorldNotes(value, { sourceText: context.publicText, characters: context.characters || {},
         factions: context.factions || [], storyTime: context.storyTime || '',
         mode: resolveWorldMode(context.settings), fromModel: true, userName: context.userName, onSkip: context.onSkip });
@@ -146,8 +146,9 @@ export function buildLiveArchiveSource(payload, settings, context = {}) {
     const sourceText = String(context.sourceText || '');
     const evidence = { text: sourceText, publicText: context.publicText ?? sourceText };
     const plan = Object.fromEntries(enabledArchiveCategories(settings).map(field => [field, evidence]));
+    const singleRoundTime = /^\d+$/.test(context.roundRange) ? context.storyTime : '';
     const checked = checkArchiveFields(isRecord(payload?.archive) ? payload.archive : {}, settings, plan,
-        { ...context, placeTime: /^\d+$/.test(context.roundRange) ? context.storyTime : '', requiredFields });
+        { ...context, placeTime: singleRoundTime, singleRoundTime, requiredFields });
     if (!checked.processed.length && !checked.archiveIssues) return null;
     try {
         return normalizeLiveArchiveSource({ version: 1, startMessageId: context.startMessageId,
@@ -199,8 +200,16 @@ export function archiveNoteIdentity(field, note) {
 function noteIdentity(field, note) {
     if (field === 'placeNotes') return [note.kind, note.name, note.region, note.parent, note.thread, note.state, note.evidence, note.event];
     if (field === 'relationNotes') return [note.fromKey || note.from, note.toKey || note.to, note.kind, note.topic, note.status, note.visibility, note.knownBy, note.state, note.evidence];
-    if (field === 'narrativeNotes') return [note.kind, note.name, note.topic, note.state, note.status, note.evidence];
-    return [note.actorType, note.actor, note.thread, note.kind, note.activity, note.evidence];
+    if (field === 'narrativeNotes') {
+        const identity = [note.kind, note.name, note.topic, note.state, note.status, note.evidence];
+        if (note.kind === 'consequence') identity.push(note.effect, note.people, note.visibility, note.occurredAt,
+            note.knownAt, note.until, note.recordedAt, note.ownerEntityId, note.targetEntityId);
+        return identity;
+    }
+    const identity = [note.actorType, note.actor, note.thread, note.kind, note.activity, note.evidence];
+    if (note.messageKey || note.channel) identity.push(note.messageKey, note.delivery, note.channel, note.observable,
+        note.occurredAt || note.time, note.knownAt, note.knownBy, note.knownIn, note.unconfirmedBy, note.unconfirmedIn);
+    return identity;
 }
 
 /** Read-only projection shared by archive consumers. It never participates in L0 coverage or merges. */

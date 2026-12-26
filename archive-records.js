@@ -3,6 +3,7 @@ import { getArchiveReadView, liveArchiveId, archiveNoteIdentity } from './live-a
 import { normalizePlaceNotes, isPlaceEvent, placeEventText } from './place-memory.js';
 import { worldStoryRecords, normalizeWorldNotes, filterWorldArchive, worldEvolutionDetails, involvesPlayer, worldPlayerNames } from './world-story.js';
 import { normalizeNarrativeNotes } from './narrative-memory.js';
+import { consequenceStatus, consequenceTitle, consequenceTypes } from './story-consequences.js';
 import { normalizeRelationNotes } from './relationship-memory.js';
 import { normalizeGrowth } from './character-memory.js';
 import { normalizeTodoList } from './todo-memory.js';
@@ -74,6 +75,12 @@ export function archiveEditFields({ field, value }) {
         input('topic', '关系面向', 80, true), input('state', '关系状态', 28, true, value.state || value.topic),
         input('status', '进展', 0, true, value.status, { active: '有效', ended: '已结束' }),
     ];
+    if (field === 'narrativeNotes' && value.kind === 'consequence') return [
+        input('topic', '事项原名', 80, true), input('effect', '影响', 0, true, value.effect, consequenceTypes),
+        input('state', '含双方和结果的原文分句', 180, true),
+        input('status', '进展', 0, true, value.status, { active: '持续中', resolved: '已解除' }),
+        ...(value.visibility === 'public' ? [input('visibility', '范围', 0, true, value.visibility, { public: '公开', private: '私密' })] : []),
+    ];
     if (field === 'narrativeNotes') return [
         input('topic', '事项', 80, true), input('people', '涉及人物（用顿号分隔）', 605),
         input('state', '事件', 180, true),
@@ -83,7 +90,9 @@ export function archiveEditFields({ field, value }) {
     if (field === 'worldNotes') return [
         input(value.occurredAt ? 'occurredAt' : 'time', '时间', 200), input('location', '地点', 200),
         input('thread', '支线名称', 100, true), input('activity', '事件', 500, true),
-        ...(value.visibility === 'observable' ? [input('observable', '可感知进展', 500)] : []),
+        ...(value.messageKey ? [input('messageKey', '同一消息名称', 80, true)] : []),
+        ...(value.visibility === 'observable' ? [value.messageKey
+            ? input('observable', '消息内容（须与原文一致）', 120, true) : input('observable', '可感知进展', 500)] : []),
         input('stage', '进展', 0, true, value.stage, { active: '进行中', resolved: '已完成' }),
     ];
     if (field === 'growth') return [input('time', '时间', 300), input('state', '变化', 300, true), input('trigger', '契机', 300)];
@@ -229,6 +238,11 @@ export function roundArchiveChanges(memory, cursor, names, view = playerArchiveV
                 join(note.status === 'ended' && '已结束', note.visibility === 'limited' && '私下关系'));
         }
         for (const note of entry.narrativeNotes || []) {
+            if (note.kind === 'consequence') {
+                add('行为后果', consequenceTitle(note), note.state, join(note.occurredAt, consequenceStatus(note),
+                    note.until && '持续至' + note.until, note.visibility === 'private' && '私密'));
+                continue;
+            }
             const category = { clue: '线索', faction: '势力', chapter: '篇章', experience: '个人经历' }[note.kind];
             add(category, join(note.name, note.topic !== note.name && note.topic), note.state,
                 join(note.occurredAt, note.visibility === 'private' && '私密',
