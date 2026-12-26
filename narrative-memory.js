@@ -435,10 +435,11 @@ function relevantGroups(groups, scene, primaryName, forHints) {
         const eligible = accessible(note, scene.storyTime, ownerAuthorized);
         const cause = note.cause && lookup(note.cause, latest, false);
         const ready = note.trigger && !forHints && matchesScene(note.trigger, latest);
-        // A time-only clue may list the witnesses and venue of its discovery.
-        // They are not repeat triggers. Only an explicit query can recall it
-        // outside the crossing, even while the discovery is still in raw chat.
-        const timed = !forHints && note.trigger?.notBefore && Object.keys(note.trigger).length === 1;
+        // A time-gated clue may list the witnesses, venue, item, or prerequisite
+        // of its discovery. Those trigger terms are not incidental search hits.
+        // Only an explicit query can recall it outside the crossing, even while
+        // the discovery is still in raw chat.
+        const timed = !forHints && Boolean(note.trigger?.notBefore);
         if (timed) directWords ??= typeof scene.directQuery === 'string'
             ? mentions(groups, fold(publicBody(scene.directQuery)), searchTerms) : words;
         const requested = timed ? term => directWords.has(fold(term)) && !ambiguous.has(fold(term)) : mentioned;

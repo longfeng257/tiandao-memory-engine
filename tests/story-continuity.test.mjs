@@ -535,6 +535,30 @@ test('纯时间伏笔只在本分支首次跨过门槛时轻提示，预览无�
     assert.doesNotMatch(view('密匣呢？'), /伏笔/);
 });
 
+test('带时间和物品条件的伏笔在全部条件首次同时满足时自然轻提示', () => {
+    const memory = createEmptyMemoryData(), lines = [];
+    memory.stateLedger = voyage();
+    memory.stateLedger.characters.阿青.inventory = ['玉佩：随身'];
+    const note = clue({ name: '信封', topic: '拆封',
+        state: '信封须等到第3天带上玉佩才可开启',
+        evidence: '信封须等到第3天带上玉佩才可开启。',
+        trigger: { notBefore: '第3天', items: ['玉佩'] } });
+    const write = (n, time, notes = []) => {
+        const text = notes.map(item => item.evidence).join('') || '天色如常。';
+        advance(memory, n, { time }, text, { narrativeNotes: notes });
+        lines.push('走吧。', text);
+    };
+    write(1, '第1天', [note]);
+    write(2, '第2天');
+    const view = (query = '继续。', through = lines.length) => injected(plan(memory, [...lines.slice(0, through), query]), 'narrative');
+    assert.equal(view(), '');
+    write(3, '第3天');
+    const first = view();
+    assert.match(first, /伏笔.*不强推、不预设结果.*信封/);
+    assert.equal(view(), first);
+    assert.equal(view('我看看信封。'), first);
+});
+
 test('按 L0 快照与增量判断到期，未知日期和过期快照不能反复提醒', () => {
     const memory = createEmptyMemoryData();
     const note = clue({ name: '密匣', topic: '开锁', evidence: '密匣须等到第3天才可开启。',
