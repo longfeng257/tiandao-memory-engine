@@ -52,7 +52,10 @@ test("story browsing controls are grouped separately from batch operations", () 
 
 test("settings point to the active archive tabs", () => {
     const markup = buildWidgetMarkup();
-    for (const name of ['地点', '关系', '事实', '脉络']) assert.ok(markup.includes(`档案 → ${name}`));
+    for (const name of ['地点', '人物', '势力', '事实', '脉络']) assert.ok(markup.includes(`档案 → ${name}`));
+    assert.doesNotMatch(markup, /档案 → 关系/);
+    assert.match(markup, /id="tiandao_book_factions" aria-controls="tiandao_factions_panel"/);
+    assert.match(markup, /id="tiandao_character_view"[^>]*>[\s\S]*?个人经历与知情范围[\s\S]*?个人时间线[\s\S]*?关系图/);
     for (const name of ['scene_memory', 'scoped_ledger', 'narrative_memory']) {
         assert.ok(markup.includes(`id="tiandao_${name}" type="checkbox"`));
     }

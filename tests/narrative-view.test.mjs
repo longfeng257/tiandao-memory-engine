@@ -12,6 +12,36 @@ const view = (archivePool, category = 'clue', query = '') => renderNarrativeView
 const compare = (memory, query = '') => renderNarrativeView(memory, { category: 'compare', query });
 const ledger = (location, fields) => ({ characters: { 阿青: { location, ...fields } } });
 
+test('独立分区按各自的 ID 翻页，单页不重复显示分类，世界脉络合并篇章与重大事件', () => {
+    const archivePool = Array.from({ length: 12 }, (_, i) => source(i + 1, note({ kind: 'faction', name: '分舵' + (i + 1), topic: '驻地' })));
+    archivePool.push(source(13, note({ kind: 'chapter', name: '渡口封锁', topic: '寻找出路' })), entry(14, {
+        placeNotes: [{ name: '东渡口', region: '', aliases: [], kind: 'event', people: [], visibility: 'public', thread: '', event: '码头发生火灾', evidence: '码头发生火灾。' }],
+    }));
+    const factions = { allowedCategories: ['faction'], idPrefix: 'td-factions', category: 'faction:2' };
+    const second = renderNarrativeView({ archivePool }, factions);
+    assert.match(second, /id="td-factions-category"/);
+    assert.match(second, /第 2\/2 页[\s\S]*分舵1 · 驻地/);
+    assert.doesNotMatch(second, /分舵12|td-narrative-|自然篇章|渡口封锁/);
+    const one = renderNarrativeView({ archivePool }, { ...factions, query: '分舵11' });
+    assert.match(one, /1 项 · 第 1\/1 页/);
+    assert.doesNotMatch(one, /<select/);
+    const story = renderNarrativeView({ archivePool }, { category: 'chronicle', allowedCategories: ['focus', 'clue', 'chronicle'] });
+    assert.match(story, /世界脉络[\s\S]*渡口封锁[\s\S]*码头发生火灾/);
+    assert.doesNotMatch(story, /分舵|自然篇章|个人时间线|关系图/);
+});
+
+test('个人经历按主人唯一别名筛选，旁观者与同场者不继承他人认知', () => {
+    const personal = (name, state) => note({ kind: 'experience', name, state, evidence: name + state, people: ['小青', '阮红'], visibility: 'private' });
+    const memory = { stateLedger: ledger('东市', { aliases: ['小青'] }),
+        archivePool: [source(1, personal('小青', '只见封皮')), source(2, personal('阮红', '见过正文'))] };
+    const options = { category: 'experience', allowedCategories: ['experience'], idPrefix: 'td-character-narrative', person: '阿青' };
+    const html = renderNarrativeView(memory, options);
+    assert.match(html, /id="td-character-narrative-person"[\s\S]*value="阿青" selected/);
+    assert.match(html, /只见封皮/);
+    assert.doesNotMatch(html, /见过正文|td-narrative-category/);
+    assert.match(renderNarrativeView(memory, { ...options, person: '' }), /2 项/);
+});
+
 test('native category selector, accessible counts and distinct empty states', () => {
     const html = renderNarrativeView(null);
     assert.match(html, /<label for="td-narrative-category">/);

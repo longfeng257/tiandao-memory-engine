@@ -171,6 +171,7 @@ export function buildWidgetMarkup() {
                     <nav class="tiandao-bookmarks" role="tablist" aria-label="档案分卷书签">
                         <button type="button" role="tab" id="tiandao_book_places" aria-controls="tiandao_places_panel" class="tiandao-bookmark active" aria-selected="true" tabindex="0">地点</button>
                         <button type="button" role="tab" id="tiandao_book_characters" aria-controls="tiandao_characters_panel" class="tiandao-bookmark" aria-selected="false" tabindex="-1">人物</button>
+                        <button type="button" role="tab" id="tiandao_book_factions" aria-controls="tiandao_factions_panel" class="tiandao-bookmark" aria-selected="false" tabindex="-1">势力</button>
                         <button type="button" role="tab" id="tiandao_book_world" aria-controls="tiandao_world_panel" class="tiandao-bookmark" aria-selected="false" tabindex="-1">支线</button>
                         <button type="button" role="tab" id="tiandao_book_narrative" aria-controls="tiandao_narrative_panel" class="tiandao-bookmark" aria-selected="false" tabindex="-1">脉络</button>
                         <button type="button" role="tab" id="tiandao_book_facts" aria-controls="tiandao_facts_panel" class="tiandao-bookmark" aria-selected="false" tabindex="-1">事实</button>
@@ -189,8 +190,30 @@ export function buildWidgetMarkup() {
                     </section>
                     <section class="tiandao-story-operations" id="tiandao_characters_panel" role="tabpanel" aria-labelledby="tiandao_book_characters" hidden>
                         <h3 class="tiandao-book-heading"><span class="tiandao-sec-mark" aria-hidden="true"></span><span class="tiandao-sec-title">人物档案</span></h3>
+                        <label class="tiandao-field-caption" for="tiandao_character_view">人物视图</label>
+                        <select id="tiandao_character_view" class="tiandao-select tiandao-full-width" aria-label="人物视图">
+                            <option value="ledger" selected>人物账本</option>
+                            <option value="experience">个人经历与知情范围</option>
+                            <option value="timeline">个人时间线</option>
+                            <option value="graph">关系图</option>
+                        </select>
                         <input id="tiandao_characters_search" type="search" class="tiandao-input tiandao-full-width" aria-label="搜索人物姓名或别名" aria-controls="tiandao_characters_list" placeholder="搜索人物姓名或别名" />
+                        <details id="tiandao_mvu_reader" class="tiandao-char-variables" hidden>
+                            <summary>MVU 楼层数值</summary>
+                            <p class="tiandao-field-caption">只读最近一条回复的数值和开关。保留卡片原路径，不写入账本或模型提示。</p>
+                            <div class="sw-narrative-tools">
+                                <input type="search" class="tiandao-input" aria-label="筛选 MVU 数值" placeholder="按人物或变量名筛选" />
+                                <button type="button" class="tiandao-btn tiandao-btn-sm">刷新数值</button>
+                            </div>
+                            <div role="status" class="tiandao-field-caption"></div>
+                            <div class="tiandao-char-variable-list"></div>
+                        </details>
                         <div id="tiandao_characters_list"></div>
+                    </section>
+                    <section class="tiandao-story-operations" id="tiandao_factions_panel" role="tabpanel" aria-labelledby="tiandao_book_factions" hidden>
+                        <h3 class="tiandao-book-heading"><span class="tiandao-sec-mark" aria-hidden="true"></span><span class="tiandao-sec-title">势力档案</span></h3>
+                        <input id="tiandao_factions_search" type="search" class="tiandao-input tiandao-full-width" aria-controls="tiandao_factions_list" aria-label="搜索势力、成员、驻地或关系" placeholder="搜索势力、成员、驻地或关系" />
+                        <div id="tiandao_factions_list"></div>
                     </section>
                     <section class="tiandao-story-operations" id="tiandao_world_panel" role="tabpanel" aria-labelledby="tiandao_book_world" hidden>
                         <h3 class="tiandao-book-heading"><span class="tiandao-sec-mark" aria-hidden="true"></span><span class="tiandao-sec-title">幕后支线</span></h3>
@@ -404,7 +427,7 @@ export function buildWidgetMarkup() {
                                 <span class="tiandao-toggle-label">剧情脉络</span>
                                 <input id="tiandao_narrative_memory" type="checkbox" class="tiandao-checkbox" />
                             </label>
-                            <p class="tiandao-field-caption">随状态更新记录线索、篇章、势力和个人经历。见「档案 → 脉络」。</p>
+                            <p class="tiandao-field-caption">线索和篇章见「档案 → 脉络」，组织动态见「档案 → 势力」，个人经历见「档案 → 人物」。</p>
                             <label class="tiandao-toggle-row">
                                 <span class="tiandao-toggle-label">总结参考用户/角色设定与世界书</span>
                                 <input id="tiandao_include_host_context" type="checkbox" class="tiandao-checkbox" />
@@ -423,7 +446,7 @@ export function buildWidgetMarkup() {
                                 <span class="tiandao-toggle-label">启用世界档案 · 人物关系</span>
                                 <input id="tiandao_relationship_memory" type="checkbox" class="tiandao-checkbox" />
                             </label>
-                            <p class="tiandao-field-caption">在「档案 → 关系」查看方向与变化。公开关系按人名本地召回。</p>
+                            <p class="tiandao-field-caption">在「档案 → 人物」查看关系数值、关系图和变化。公开关系按人名本地召回。</p>
                             <button type="button" id="tiandao_world_open" class="tiandao-link-btn">设置离场人物与剧情推进</button>
                         </div>
                         <div class="tiandao-card-panel" id="tiandao_long_term_settings">

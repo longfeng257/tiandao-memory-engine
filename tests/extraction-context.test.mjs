@@ -14,7 +14,7 @@ function ledger() {
             inventory: ['账册：随身携带'], statusAndAction: '清点账册' },
         白衣客: { canonicalName: '林绫', aliases: ['阿绫'], present: false, importance: 'supporting', importanceReason: '长期同伴',
             location: '远方港口', lastSeenRound: 1, wear: '墨色斗篷', inventory: ['玉佩：贴身收藏'],
-            placedItems: ['旧匣：放在港口屋内'], viewTarget: '远港密信内容', bodyStatus: '左手伤痕',
+            placedItems: ['旧匣：放在港口屋内'], viewTarget: '远港密信内容', bodyStatus: '左手伤痕', variables: { 港口声望: 82 },
             growth: [{ key: '谨慎', dimension: 'cognition', target: '', state: '出发前核实航线', evidence: '出发前核实航线' }] },
     }, todosAndPromises: [
         { id: 'local', text: '核实账册', ownerId: '沈舟', completed: false },
@@ -35,6 +35,7 @@ test('extraction context scopes full character fields and known todos without mu
     assert.deepEqual(source, before);
     const related = extractionContext(settings, source, '沈舟提到阿绫。', '沈舟');
     assert.ok(related.loaded.has('白衣客'));
+    assert.equal(related.ledger.characters.白衣客.variables.港口声望, 82);
     assert.equal(related.ledger.characters.白衣客.viewTarget, '远港密信内容');
     assert.ok(related.ledger.todosAndPromises.some(todo => todo.id === 'remote'));
     const explicitTodo = extractionContext(settings, source, '核对远港私人约定的事项。', '沈舟');

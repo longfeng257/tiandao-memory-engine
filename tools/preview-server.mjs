@@ -11,7 +11,7 @@ allowed.add("archive-view-ui.js");
 for (const module of ["todo-memory", "archive-cleanup", "ledger-cleanup", "memory-cleanup", "scene-memory", "narrative-memory", "narrative-view",
     "archive-insights", "growth-continuity", "place-identity", "host-context", "archive-events", "archive-index-cache", "archive-records",
     "archive-retrieval-index", "debounced-task", "evidence-view", "extraction-context", "far-history", "live-archive",
-    "memory-plan", "roleplay-context", "source-provenance", "story-clock"]) {
+    "memory-plan", "roleplay-context", "source-provenance", "story-clock", "state-variables", "mvu-reader"]) {
     allowed.add(module + ".js");
 }
 allowed.add("ui-redesign-preview.html");

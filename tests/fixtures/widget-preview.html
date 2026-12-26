@@ -1,6 +1,6 @@
 <!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>溯微 · 本地测试页</title><link rel="stylesheet" href="/style.css"><style>body{font:16px system-ui;background:#e8ece9;padding:30px;color:#2a332f}main{max-width:650px}button{cursor:pointer;padding:8px;margin:5px}#fixture_log{white-space:pre-wrap;overflow-wrap:anywhere}#fixture_controls{display:flex;flex-wrap:wrap}</style><body><main><h1>溯微本地交互测试</h1><p>全部为虚构测试数据，无 API 密钥；不接触实际酒馆或用户存档。</p><div id="fixture_controls"><button id="refresh">刷新本地注入</button><button id="continue">续写预览</button><button id="swipe">重 Roll 预览</button><button id="switch">切换测试聊天</button><button id="edit">模拟原文变化</button><button id="fail">切换保存失败</button><button id="backlog">加载 80 条 L0（模拟接口）</button><button id="mobile">窄屏预览提示</button></div><pre id="fixture_log"></pre><div id="chat"></div></main>
 <script type="module">
-import { createEmptyMemoryData, DEFAULT_SETTINGS } from "/memory-engine.js";
+import { createEmptyMemoryData, DEFAULT_SETTINGS, ensureLiveStateStorage } from "/memory-engine.js";
 import { applyFactChanges } from "/long-term-memory.js";
 let current = 0, failSave = false, mockMergeCalls = 0;
 const nativeConsoleError = console.error.bind(console);
@@ -62,13 +62,16 @@ function previewArchive(memory, chat) {
         status: 'active', visibility: 'limited', knownBy: ['林舟', '旅人'], evidence: '林舟说：“我带你到渡口。”' };
     const pledge = '旅人道：“林先生，请收好地图。”';
     const later = '旅人向林舟招手：“阿舟，我们出发吧。”';
-    Object.assign(ledger.characters.旅人, { addressing: '称林舟为阿舟', addressingRound: 14, addressingEvidence: later,
+    Object.assign(ledger.characters.旅人, { variables: { 体力: 0, 通行许可: true, relationships: { 守卫: { 信任: 68, 熟悉度: 45 } } },
+        addressing: '称林舟为阿舟', addressingRound: 14, addressingEvidence: later,
         locationRound: 12, locationEvidence: '旅人在城门比对地图。' });
     ledger.characters.旅人.growth[2].behavior = '先查原件再答复';
     ledger.characters.旅人.growth[2].situation = '核对行程';
     Object.assign(ledger.todosAndPromises[0], { ownerId: '旅人', due: '次日午前', sourceRound: 1, source: '旅人约好次日归还铜钥匙。' });
     const chapter = '北岸封渡，旅人与林舟在城门寻找旧航线。';
     record(2, pledge + chapter, { narrativeNotes: [{ ...note, kind: 'chapter', name: '北岸封渡', topic: '寻路', state: '寻找旧航线', evidence: chapter }] });
+    const faction = '渡船会迁至南港。';
+    record(4, faction, { narrativeNotes: [{ ...note, kind: 'faction', name: '渡船会', topic: '驻地', people: [], places: ['南港'], state: '迁至南港', evidence: faction }] });
     const clue = '林舟在城门指着铜钥匙说：“须带上铜钥匙到北岸渡口才能开闸。”';
     record(5, clue + edge.evidence, { narrativeNotes: [{ ...note, kind: 'clue', name: '铜钥匙', topic: '开闸', state: '尚未试过',
         trigger: { items: ['铜钥匙'], places: ['北岸渡口'] }, evidence: clue }], relationNotes: [edge] });
@@ -95,16 +98,29 @@ function previewArchive(memory, chat) {
     });
     for (let n = 2; n <= 14; n++) {
         const snapshot = structuredClone(ledger);
+        if (n < 14) snapshot.characters.旅人.variables.relationships.守卫.信任 = 54;
         if (n < 14) Object.assign(snapshot.characters.旅人, { addressing: '称林舟为林先生', addressingRound: 2, addressingEvidence: pledge });
         if (n < 12) delete snapshot.characters.旅人.locationRound;
         snapshot.characters.旅人.growth = snapshot.characters.旅人.growth.filter(item => item.sourceRound <= n);
         archive[n - 1].postStateSnapshot = snapshot;
+    }
+    const sync = ensureLiveStateStorage(memory);
+    for (const item of archive) {
+        const { startMessageId, endMessageId, roundRange, narrativeNotes } = item;
+        if (!narrativeNotes) continue;
+        sync.archives.push({ version: 1, startMessageId, endMessageId, roundRange, signature: 'preview-' + roundRange,
+            processed: ['narrativeNotes'], narrativeNotes });
+        delete item.narrativeNotes;
     }
 }
 const contexts=[makeContext("test-a"),makeContext("test-b")];
 // A single event bus models the host's global CHAT_CHANGED event.
 contexts[1].eventSource=contexts[0].eventSource;
 window.SillyTavern={getContext:()=>contexts[current]};
+window.TavernHelper = { getVariables({ type, message_id }) {
+    if (type !== 'message' || current !== 0 || message_id !== 27) return {};
+    return { stat_data: { 人物: { 林舟: { 好感: [63, '旧版条件'], 与旅人同行: true }, 旅人: { 疲劳: 0 } } } };
+} };
 window.fetch=async(url,options)=>{
  if(url==="https://fixture.invalid/v1/chat/completions"){
   mockMergeCalls++;log();
@@ -151,6 +167,7 @@ document.getElementById("backlog").onclick=async()=>{
  memory.archivePool=Array.from({length:80},(_,i)=>({id:"fixture-backlog-"+i,level:0,roundRange:String(i+1),startMessageId:i*2,endMessageId:i*2+1,text:"春日，守卫与旅人确认第"+(i+1)+"条线索。",keywords:[]}));
  memory.levels={0:memory.archivePool.slice(),1:[],2:[],3:[]};
  memory.lastProcessedRound=80;memory.lastProcessedMessageId=159;
+ delete memory.stateSync;
  memory.lastSummaryError=null;memory.lastMergeError=null;
  Object.assign(ctx.extensionSettings["tiandao-memory-engine"],{apiUrl:"https://fixture.invalid/v1",apiKey:"local-mock",model:"fixture",mergeChunkSize:2,l0RoundsPerSummary:1,summaryRetryCount:0});
  mockMergeCalls=0;persisted.set(ctx.chatId,structuredClone(ctx.chatMetadata));

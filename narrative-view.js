@@ -16,15 +16,23 @@ const join = (...values) => values.filter(Boolean).join(' · ');
 const list = values => Array.isArray(values) ? values.join('、') : '';
 const field = (label, value) => value ? `${label}：${value}` : '';
 
-function narrativeCards(archive, kind) {
-    const groups = narrativeGroups(archive, Infinity, {}, { includeRecords: true }).filter(group => group.kind === kind && group.records.length);
+function narrativeCards(archive, kind, characters = {}, person = '') {
+    const groups = narrativeGroups(archive, Infinity, characters, { includeRecords: true }).filter(group => group.kind === kind && group.records.length);
+    const owners = new Map();
+    if (kind === 'experience') for (const group of groups) {
+        const id = group.ownerEntityId || group.name;
+        const info = Object.hasOwn(characters, id) ? characters[id] : null;
+        owners.set(id, { id, name: info ? characterDisplayName(id, info) : group.name });
+    }
+    const active = owners.has(person) ? person : '';
     groups.sort((a, b) => kind === 'chapter' ? a.records[0].endMessageId - b.records[0].endMessageId
         : b.records.at(-1).endMessageId - a.records.at(-1).endMessageId);
-    return groups.map(({ name, topic, records }) => {
+    const cards = groups.filter(group => !active || (group.ownerEntityId || group.name) === active).map(({ name, topic, records, ownerEntityId }) => {
         const latest = records.at(-1);
-        return { title: join(name, topic !== name && topic), badge: status(latest.note),
+        return { title: join(name, topic !== name && topic), badge: status(latest.note), keywords: join(ownerEntityId, owners.get(ownerEntityId)?.name),
             main: [noteRow(latest)], history: records.slice(0, -1).reverse(), row: noteRow, label: '过往记录' };
     });
+    return { cards, active, people: [...owners.values()] };
 }
 
 // Resolve at most one prior delta chain for the whole view, never once per character.
@@ -169,12 +177,12 @@ function edgeHeading({ from, to, label, active }) {
     return `<h4 class="sw-relation-edge">${node(from)}<span>${escape(label)}<span class="sw-relation-arrow" role="img" aria-label="指向">→</span></span>${node(to)}</h4>`;
 }
 
-function personSelect({ people, active }, kind) {
+function personSelect({ people, active }, kind, personId = 'td-narrative-person') {
     if (!people?.length) return '';
     const options = people.map(({ id, name }) => `<option value="${escape(id)}"${active === id ? ' selected' : ''}>${escape(join(name, id !== name && id))}</option>`);
-    if (kind === 'graph') options.unshift(`<option value=""${active ? '' : ' selected'}>全部人物</option>`);
-    return `<div class="sw-narrative-tools"><label for="td-narrative-person">人物</label>
-        <select class="tiandao-select" id="td-narrative-person">${options.join('')}</select></div>`;
+    if (kind === 'graph' || kind === 'experience') options.unshift(`<option value=""${active ? '' : ' selected'}>全部人物</option>`);
+    return `<div class="sw-narrative-tools"><label for="${escape(personId)}">人物</label>
+        <select class="tiandao-select" id="${escape(personId)}">${options.join('')}</select></div>`;
 }
 
 function renderCard({ card, history, start, open, part }, actions) {
@@ -186,10 +194,11 @@ function renderCard({ card, history, start, open, part }, actions) {
             ${rows.map(item => renderRow(card.row(item), actions)).join('')}</details>` : ''}</article>`;
 }
 
-function categorySelect(kind, page, pages) {
-    const options = Object.entries(categories).map(([value, label]) => {
+function categorySelect(kind, page, pages, allowed, id) {
+    if (allowed.length === 1 && pages === 1) return '';
+    const options = allowed.map(value => {
         const selected = value === kind && !page;
-        return `<option value="${value}"${selected ? ' selected' : ''}>${label}${value === kind && pages > 1 ? ' · 第 1 页' : ''}</option>`;
+        return `<option value="${value}"${selected ? ' selected' : ''}>${categories[value]}${value === kind && pages > 1 ? ' · 第 1 页' : ''}</option>`;
     });
     if (pages > 1) {
         const extra = [];
@@ -198,8 +207,8 @@ function categorySelect(kind, page, pages) {
         }
         options.push(`<optgroup label="翻页">${extra.join('')}</optgroup>`);
     }
-    return `<label for="td-narrative-category">分类${pages > 1 ? '与翻页' : ''}</label>
-        <select class="tiandao-select" id="td-narrative-category">${options.join('')}</select>`;
+    return `<label for="${escape(id)}">${allowed.length === 1 ? '翻页' : pages > 1 ? '分类与翻页' : '分类'}</label>
+        <select class="tiandao-select" id="${escape(id)}">${options.join('')}</select>`;
 }
 
 const hints = {
@@ -212,15 +221,17 @@ const hints = {
 };
 const emptyStates = {
     focus: '暂无场景或未完成事项。', timeline: '暂无个人记录。', graph: '暂无人物关系记录。',
-    chronicle: '暂无篇章、势力或重大事件。', check: '现有记录中未发现可核对的疑点。',
+    chronicle: '暂无篇章或重大事件。', check: '现有记录中未发现可核对的疑点。',
     compare: '暂无可对照的账本、地点或已采纳支线记录。',
 };
 
-export function renderNarrativeView(memory, { query = '', category = 'clue', enabled = false, person = '', scene, actions } = {}) {
+export function renderNarrativeView(memory, { query = '', category = 'clue', enabled = false, person = '', scene, actions,
+    allowedCategories = Object.keys(categories), idPrefix = 'td-narrative' } = {}) {
     const [key, pageNumber] = String(category).split(':');
-    const kind = Object.hasOwn(categories, key) ? key : 'clue';
     const archivePool = Array.isArray(memory?.archivePool) ? memory.archivePool : [];
     const legacy = archivePool.filter(entry => !entry.stateArchiveSource && entry.narrativeNotes?.length);
+    const allowed = allowedCategories.filter(value => Object.hasOwn(categories, value) && (value !== 'legacy' || legacy.length));
+    const kind = allowed.includes(key) ? key : allowed.includes('clue') ? 'clue' : allowed[0] || 'clue';
     const current = archivePool.map(entry => {
         if (!entry.legacyNarrative || !entry.narrativeNotes) return entry;
         const { narrativeNotes, ...rest } = entry;
@@ -228,19 +239,19 @@ export function renderNarrativeView(memory, { query = '', category = 'clue', ena
     });
     const data = { ...memory, archivePool: current };
     const projection = Object.hasOwn(insightCategories, kind) ? archiveInsights(data, kind, { person, scene })
-        : { cards: kind === 'compare' ? comparisonCards(data) : kind === 'legacy'
-            ? ['clue', 'chapter', 'faction', 'experience'].flatMap(key => narrativeCards(legacy, key))
-            : narrativeCards(current, kind) };
+        : kind === 'compare' ? { cards: comparisonCards(data) }
+        : kind === 'legacy' ? { cards: ['clue', 'chapter', 'faction', 'experience'].flatMap(key => narrativeCards(legacy, key).cards) }
+        : narrativeCards(current, kind, data.stateLedger?.characters, person);
     const search = fold(query);
     const { count, segments } = segmentsFor(projection.cards, search, kind);
     const { items, page, pages } = paginateArchive(segments, Number(pageNumber) - 1);
     const hint = hints[kind];
     const empty = search ? '没有匹配的记录。请更换关键词或分类。' : emptyStates[kind]
         || `暂无${categories[kind]}记录。${enabled ? '有新进展时会显示在这里。' : '开启脉络记录后，从新归档开始收录。'}`;
-    return `<section class="sw-narrative" data-view="${kind}" aria-label="脉络">
-        <div class="sw-narrative-tools">${categorySelect(kind, page, pages)}
+    return `<section class="sw-narrative" data-view="${kind}" aria-label="${categories[kind]}">
+        <div class="sw-narrative-tools">${categorySelect(kind, page, pages, allowed, idPrefix + '-category')}
             <span role="status">${count} 项 · 第 ${page + 1}/${pages} 页</span></div>
-        ${personSelect(projection, kind)}
+        ${personSelect(projection, kind, idPrefix + '-person')}
         ${hint ? `<div class="sw-narrative-meta">${hint}</div>` : ''}
         ${items.length ? items.map(item => renderCard(item, actions)).join('') : `<div class="tiandao-empty-hint">${empty}</div>`}</section>`;
 }

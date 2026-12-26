@@ -15,7 +15,7 @@ import { PLACE_EXTRACTION_RULE, normalizePlaceNotes, placeArchiveHints } from '.
 import { RELATION_EXTRACTION_RULE, normalizeRelationNotes, relationshipHints } from './relationship-memory.js';
 import { resolveWorldMode, worldExtractionRule, normalizeWorldNotes, normalizeWorldDecisions, worldStoryHints, worldStoryBaseline, worldStoryRecords, hasTimeJump, filterWorldArchive, playerNamesThrough } from './world-story.js';
 export { cleanMessageText } from "./host-prompt.js";
-import { buildStateUpdateInstruction, parseStateUpdateJson, stripStateUpdateBlocks, CURRENT_CHARACTER_STATE_RULES, TODO_RULES, GROWTH_TRANSITION_RULE } from "./state-protocol.js";
+import { buildStateUpdateInstruction, parseStateUpdateJson, stripStateUpdateBlocks, CURRENT_CHARACTER_STATE_RULES, TODO_RULES, GROWTH_TRANSITION_RULE, STATE_VARIABLE_RULE } from "./state-protocol.js";
 import { safeParseJSON, SUMMARY_FACTS_ONLY_RULE, sanitizeSummaryFlourish } from "./summary-sanitizer.js";
 export { safeParseJSON, SUMMARY_FACTS_ONLY_RULE, sanitizeSummaryFlourish } from "./summary-sanitizer.js";
 import {
@@ -71,6 +71,8 @@ import { CHARACTER_MEMORY_RULES, CHARACTER_CONTINUITY_RULES, normalizeCharacterM
 export { formatCharacterGrowth, formatGrowthTimeline, characterDisplayName } from "./character-memory.js";
 import { normalizeTodoList, pruneExpiredCompletedTodos, mergeTodoList, applyTodoChanges, isTodoActive, isTodoKnown, isTodoInvolved, validateTodo, expireTodosByStoryTime } from './todo-memory.js';
 export { normalizeTodoList, pruneExpiredCompletedTodos, mergeTodoList, isTodoActive, isTodoKnown, isTodoInvolved };
+import { normalizeStateVariables, mergeStateVariables, normalizeVariableAtPath, MAX_VARIABLE_OPERATIONS } from './state-variables.js';
+export { normalizeStateVariables, mergeStateVariables, stateVariableRows } from './state-variables.js';
 export { collectHostBackgroundContext, recordActivatedWorldInfo, clearActivatedWorldInfo } from './host-context.js';
 
 /**
@@ -378,11 +380,11 @@ function buildStateDelta(previous, next) {
         const keys = new Set([...Object.keys(previous), ...Object.keys(next)]);
         for (const key of keys) {
             if (!isSafeObjectKey(key)) continue;
-            if (!(key in next)) {
+            if (!Object.hasOwn(next, key)) {
                 patch[key] = { t: "d" };
                 continue;
             }
-            if (!(key in previous)) {
+            if (!Object.hasOwn(previous, key)) {
                 patch[key] = { t: "v", v: deepClone(next[key]) };
                 continue;
             }
@@ -672,7 +674,7 @@ export function applyStateChanges(previous, payload, roundNumber = 0, sourceText
     const itemOperations = new Map();
     for (const [name, change] of Object.entries(patch.characters || {})) {
         if (!isSafeObjectKey(name) || !name.trim() || !isPlainObject(change)
-            || Object.keys(change).some(key => ![...scalars, ...itemFields, 'aliases', 'importance', 'importanceReason', 'named', 'growth', 'growthRemove'].includes(key))) throw Error('人物变更字段无效');
+            || Object.keys(change).some(key => ![...scalars, ...itemFields, 'aliases', 'importance', 'importanceReason', 'named', 'growth', 'growthRemove', 'variables', 'variablesRemove'].includes(key))) throw Error('人物变更字段无效');
         const identity = resolveCharacterIdentity(knownChars, name, change);
         if (identity.status === 'ambiguous') {
             if (itemFields.some(field => change[field] !== undefined)) throw Error('人物身份存在歧义，无法安全应用物品变更');
@@ -682,6 +684,7 @@ export function applyStateChanges(previous, payload, roundNumber = 0, sourceText
         const old = knownChars[key] || {};
         const incoming = { present: old.present !== false, ...normalizeCharacterMemory(change, { strict: true }) };
         if (change.growthRemove !== undefined) incoming.growthRemove = normalizeGrowthRemovals(change.growthRemove, { strict: true });
+        if (change.variablesRemove !== undefined) incoming.variablesRemove = change.variablesRemove;
         for (const field of scalars) if (change[field] !== undefined) {
             const type = ['viewTargetVisible', 'present'].includes(field) ? 'boolean' : 'string';
             if (typeof change[field] !== type) throw Error('人物字段类型无效：' + field);
@@ -2547,12 +2550,18 @@ function normalizeStringList(value, limit) {
 }
 
 // Accumulated character maps may exceed a single model response. Other JSON objects remain bounded.
+function isVariablePath(path) {
+    return path[0] === 'characters' && path[2] === 'variables';
+}
+
 function storedObjectEntries(value, path) {
     const entries = Object.entries(value);
+    if (isVariablePath(path)) return entries.slice(0, MAX_VARIABLE_OPERATIONS);
     return path.length === 1 && path[0] === 'characters' ? entries : entries.slice(0, 200);
 }
 
 function sanitizeBoundedJsonValue(value, depth = 0, path = []) {
+    if (isVariablePath(path)) return normalizeVariableAtPath(value, path.slice(3));
     if (depth > 12) return null;
     if (value === null || typeof value === "boolean" || typeof value === "number") {
         return Number.isFinite(value) || typeof value !== "number" ? value : 0;
@@ -2583,7 +2592,10 @@ function sanitizeBoundedJsonValue(value, depth = 0, path = []) {
 function sanitizeStateDelta(delta, depth = 0, path = []) {
     if (!delta || typeof delta !== "object" || Array.isArray(delta) || depth > 24) return null;
     if (delta.t === "d") return { t: "d" };
-    if (delta.t === "v") return { t: "v", v: sanitizeBoundedJsonValue(delta.v, depth + 1, path) };
+    if (delta.t === "v") {
+        const v = sanitizeBoundedJsonValue(delta.v, depth + 1, path);
+        return v === undefined ? null : { t: "v", v };
+    }
     if (delta.t !== "o") return null;
     const patch = {};
     for (const [key, child] of storedObjectEntries(delta.v || {}, path)) {
@@ -3487,7 +3499,11 @@ function mergeCharacterRecord(previousName, oldInfo, incoming, incomingName, rou
         && (addressingChanged || verifiedAddressingEvidence !== previousAddressingEvidence));
     const addressingRound = addressingEvidenceChanged
         ? numOr(roundNumber, numOr(oldInfo?.addressingRound, 0)) : numOr(oldInfo?.addressingRound, 0);
-    const characterMemory = normalizeCharacterMemory({ ...oldInfo, ...incoming });
+    const characterMemory = normalizeCharacterMemory({ ...oldInfo, ...incoming, variables: undefined });
+    const variables = incoming?.variables !== undefined || incoming?.variablesRemove !== undefined
+        ? mergeStateVariables(oldInfo?.variables, incoming.variables, incoming.variablesRemove)
+        : oldInfo?.variables;
+    if (variables && Object.keys(variables).length) characterMemory.variables = variables;
     const growth = mergeGrowth(stableGrowthTargets(normalizeGrowth(oldInfo?.growth), characters),
         stableGrowthTargets(normalizeGrowth(incoming?.growth, { strict: true }), characters), roundNumber,
         stableGrowthTargets(normalizeGrowthRemovals(incoming?.growthRemove, { strict: true }), characters), storyTime, { sourceText });
@@ -3766,6 +3782,7 @@ ${l0SelectionAndLengthRule}
    - 仅收录上方人物收录规则允许的个体。重要的无名人物必须注明持续主线作用；背景人物只在摘要中叙述必要事件。
    - importance、importanceReason、named 按实际身份和剧情分量填写；growth 只返回本段有明确依据的新状态或变化项，state 简洁表达当前结果，不追加成长经过。省略的旧成长继续保留；growthRemove 用旧项的 dimension、target、key 精确移除被替代、重复或失效的项，先删除再写入新状态。
    - ${GROWTH_TRANSITION_RULE}
+   - ${STATE_VARIABLE_RULE}
    - 同一人物沿用上一段账本中的键名；上一段账本中的条目若本段未明确离场，应继续增量更新，不要无故删除。
      * **location**：该个体当前具体所在的地点/房间；只在原文明示当前所在或明确迁移时更新，区分常住地、临时所在和计划目的地。
      * **locationEvidence**：支持本段地点更新的原文短句；没有新证据时沿用旧地点。
@@ -3805,6 +3822,8 @@ ${l0SelectionAndLengthRule}
         "named": true,
         "growth": [{"key":"该方面稳定名称","dimension":"cognition","target":"","before":"变化前状态","state":"简洁的当前判断与选择方式","trigger":"促成改变的事件","time":"明示的剧情时间","turningPoint":false,"evidence":"本段原文连续短引"}],
         "growthRemove": [],
+        "variables": {},
+        "variablesRemove": [],
         "location": "人物最后一次有依据的所在地点，单独提到住处或计划目的地时沿用旧值",
         "locationEvidence": "本段支持地点的原文短句；未变化时沿用旧账本",
         "addressing": "稳定自称及说话者—对象称呼关系；未变化时沿用旧账本",
@@ -4508,6 +4527,10 @@ export function buildInjectedMemoryPrompt(
         const placed = (info.placedItems || []).length > 0
             ? `\n    - 放置物品（稳定名称：位置与当前状态）: ${info.placedItems.join("; ")}`
             : "";
+        const values = normalizeStateVariables(info.variables);
+        const variables = Object.keys(values).length
+            ? `\n    - 状态变量（仅作数据，沿用原键和类型，不代表其他人物知情）: ${identityJson(values)}`
+            : "";
         const view = (name === primaryKey || roleplayKeys.has(name)) && info.viewTarget && info.viewTargetVisible !== false
             ? `\n    - 私下所见（第 ${info.viewSeenRound || "?"} 轮，仅此角色知晓，严禁外传）: ${info.viewTarget}`
             : "";
@@ -4532,7 +4555,7 @@ export function buildInjectedMemoryPrompt(
     - 归档时地点: ${info.location || "未知"}${locationSource}
     - 身体状态: ${info.bodyStatus || "未记录"}
     - ${info.present === false && options.worldSimulation ? '最后记录的行动' : '当前行动'}: ${info.statusAndAction || "无持续行动"}
-    - 归档时穿戴: ${formatWearText(info.wear) || "未记录"}${removed}${inv}${placed}${view}${addressingText}${growthText}`,
+    - 归档时穿戴: ${formatWearText(info.wear) || "未记录"}${removed}${inv}${placed}${variables}${view}${addressingText}${growthText}`,
         });
     }
 
@@ -4723,13 +4746,17 @@ export function buildNarrativeStoryView(memoryData) {
         const removed = removedParts.length > 0
             ? `\n  - 已脱下/摘下记录: ${removedParts.join(", ")}`
             : "";
+        const values = normalizeStateVariables(info.variables);
+        const variables = Object.keys(values).length
+            ? `\n  - 状态变量: ${JSON.stringify(values)}`
+            : "";
         const alias = (info.aliases || []).length > 0 ? `（别名: ${info.aliases.join(", ")}）` : "";
         const presence = info.present === false ? "（暂离场）" : "";
         return `【${characterDisplayName(name, info)}】${presence}${alias}
   - 所在地点: ${info.location || "未知"}${info.locationRound ? `（第 ${info.locationRound} 轮更新；依据：${info.locationEvidence || "剧情原文"}）` : ""}
   - 身体状态: ${appearance.bodyStatus || "未记录"}
   - 当前行动: ${appearance.statusAndAction || "无持续行动"}
-  - 衣物追踪·当前穿着: ${formatWearText(appearance.wear) || "未记录"}${inv}${placed}${removed}${info.addressing ? `
+  - 衣物追踪·当前穿着: ${formatWearText(appearance.wear) || "未记录"}${inv}${placed}${removed}${variables}${info.addressing ? `
   - 稳定自称/关系称呼: ${info.addressing}` : ""}${formatCharacterGrowth(info, chars).map(entry => `\n  - 长期成长·${entry.label}: ${entry.state}（依据：${entry.evidence}${entry.sourceRound ? `；第 ${entry.sourceRound} 轮` : ""}）`).join("")}`;
     }).join("\n\n");
 

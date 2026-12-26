@@ -109,6 +109,8 @@ export const CURRENT_CHARACTER_STATE_RULES = [
 export const GROWTH_TRANSITION_RULE = '沿用同一维度和 key，state 只写改变后的结果，before 只填有依据的旧状态，trigger 写转折事件，time 写原文明示的剧情时间，evidence 必须逐字摘取本段正文的连续原文短句，不用概述或旧证据。每项必填布尔 turningPoint，仅原文明示长期决定、明确转折或确立人生阶段/存在事实时为 true；单次表现填 false，只记暂态迹象。后续独立原文再次支持时沿用相同 state 和 key 并提供新引文，由插件判定稳定，不生成 phase、signal、support 或 history。可以动摇、退步或反复。单纯亲疏变化归人物关系，只有影响本人长期判断与行为的变化才记入成长。';
 export const TODO_RULES = '只记录需要跨轮跟进、且原文明示的承诺或约定；普通意图、设想、建议、询问、未回应的要求、日常计划和仅有未决状态都不是承诺，不建待办。承诺须写成可判断完成的动作，保留明确主责、对象及原文期限；不得把故事截止时间改写成现实时间。ownerId 为主责人的账本键，participantIds 只列明确共同参与者，awareIds 只列明确额外知情者。不默认玩家参与或知情，不用发言署名推测归属。只有剧情时间与明确期限可按同一可比较格式确认已过期时才标记 expired；时间不可解析、历法不同或只有“尽快/之后”等相对表达时保留待办，不猜测过期。未明确的字段用空字符串或空数组。私下约定不要写入公共摘要。';
 
+export const STATE_VARIABLE_RULE = 'variables 仅记录本段正文或状态栏明确给出的人物状态值，按原键名、层级和类型写入变化后的值，可为数字、布尔、文本、数组或对象。无须固定字段，不猜测、不因人物离场而清零，不从对话态度推算好感，不将私密内容、脚本、MVU 更新指令或整张卡写入。关系数值按对象的账本人物键放在 variables.relationships 下，已有路径照旧。只写变化项，省略沿用，数组整项替换。仅明确失效时用 variablesRemove 删除，如 ["relationships.乙.好感"]，键名含点号时用分段数组。';
+
 export function buildStateUpdateInstruction(baseRound = 0, mainResponse = false, archiveSettings = null, archiveOptions = {}) {
     const payload = { version: 1, baseRound, changes: {
         time: '仅明确变化时填写', characters: { '沿用账本人物名': {
@@ -116,6 +118,7 @@ export function buildStateUpdateInstruction(baseRound = 0, mainResponse = false,
             present: '正文明确重返当前镜头时为 true，明确离开时为 false；仅提到场外动向时保留原值',
             growth: [{ key: '沿用该方面的稳定名称', dimension: 'cognition', target: '', before: '变化前状态', state: '简洁的当前判断方式，不追加成长经过', trigger: '促成变化的事件', time: '明示的剧情时间', evidence: '本段连续原文短句', turningPoint: false, behavior: '可选，外显行为原话', situation: '可选，触发情境', publicReason: '可选，已公开的原因原文' }],
             growthRemove: [{ key: '需移除的旧项稳定名称', dimension: 'cognition', target: '' }],
+            variables: {}, variablesRemove: [],
             location: '仅变化时填写', locationEvidence: '本段支持新地点的原文短句', addressing: '稳定的自称/说话者对对象称呼关系', addressingEvidence: '本段支持称呼变化的原文对话', bodyStatus: '当前仍有效的身体状态，全部消退时用空字符串清空', statusAndAction: '当前仍在持续的可观察行动，结束时清空', wear: '变化时填写身上实际穿着的完整衣着，格式为衣服名：介绍',
             inventoryAdd: ['新增当前随身物品，格式为稳定名称：当前介绍'], inventoryRemove: ['明确消耗、放下或转交的随身物品名'],
             placedItemsAdd: ['新增或更新的放置物品，格式为稳定名称：具体位置与当前状态'], placedItemsRemove: ['明确取回、消耗或转交的放置物品名'],
@@ -137,6 +140,7 @@ export function buildStateUpdateInstruction(baseRound = 0, mainResponse = false,
         '发言署名不代表剧情身份；若用户以具体角色（含第一人称“我”）参与剧情，须追踪该用户角色，严禁只记其他角色而漏掉用户；仅在纯粹旁白/导演模式下不强制收录；同时保留虽未出场但有明确持续关系和后续可用事实的场外人物；不创建旁白、系统或占位人物。',
         'characters 使用既有人物键名；仅符合收录条件的新人物可新增。可用标量字段：canonicalName、location、locationEvidence、addressing、addressingEvidence、bodyStatus、statusAndAction、wear、viewTarget、viewTargetVisible、present、importance、importanceReason、named；aliases 可用字符串数组；growth 只填写有依据的新状态或变化项；growthRemove 精确指定被替代、重复或失效的旧成长。',
         '快照含“账本人物键（更新时沿用）”及“更新标识”时，characters 使用该 JSON 人物键；growth/growthRemove 精确沿用标识的 key、dimension、target，不用显示名或展示标签替代。',
+        STATE_VARIABLE_RULE,
         CURRENT_CHARACTER_STATE_RULES,
         CHARACTER_MEMORY_RULES,
         '物品增删使用 inventoryAdd、inventoryRemove、placedItemsAdd、placedItemsRemove；放下/取回时同批次更新来源与目标类别，转交时分别更新双方。重新穿戴时把物品写入 removedItemsLockRemove 并更新 wear；整套换装时 wear 写新衣着即可，上一身脱下的衣物由插件自动清除。',

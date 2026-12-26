@@ -4,7 +4,7 @@ import { createEmptyMemoryData, normalizeMemoryData, applyStateChanges, ensureLi
     recordStateLedger, getStateLedgerCursor, getStateLedgerAtMessage, rollbackMemoryFromMessageIndex,
     reconcileMemoryAfterMessageDeletion, buildChatMessageFingerprint, captureLatestL0StateStorage,
     stampLatestL0StateSnapshot, restoreLatestL0StateStorage, summarizeSingleTurn, DEFAULT_SETTINGS,
-    resolveStateUpdateMode, resolveStateLedgerAfterEntry, extractStateChanges, mergeStateLedger } from '../memory-engine.js';
+    resolveStateUpdateMode, resolveStateLedgerAfterEntry, extractStateChanges, mergeStateLedger, buildInjectedMemoryPrompt } from '../memory-engine.js';
 import { readMainResponseState, stripStateUpdateBlocks, parseStateUpdateJson, buildStateUpdateInstruction, stripStateUpdateMessage } from '../state-protocol.js';
 import { preparePromptHistory } from '../host-prompt.js';
 import { buildChatHistoryReplacement } from '../history-builder.js';
@@ -45,6 +45,117 @@ test('protocol instructions are explicit about deltas, physical identity and con
     for (const text of ['baseRound', '只返回变化字段', '物品不限条数', '衣物追踪', 'placedItems', 'inventoryAdd、inventoryRemove、placedItemsAdd、placedItemsRemove', '续写', 'data-suwei-state', '未回应的要求', '时间不可解析', '不猜测过期']) assert.ok(prompt.includes(text));
     assert.ok(prompt.includes('"baseRound":5'));
     assert.match(prompt, /<details hidden data-suwei-state="1">/);
+});
+
+test('generic state variables merge nested changes without replacing sibling fields', () => {
+    const memory = fixture();
+    memory.stateLedger.characters.甲.variables = {
+        affection: 42,
+        relationship: { 乙: { trust: 3, label: '谨慎' } },
+        flags: ['old'],
+    };
+    const next = applyStateChanges(memory.stateLedger, patch({ characters: {
+        甲: { variables: { relationship: { 乙: { trust: 4, score: 12 } }, energy: 99 }, variablesRemove: ['flags'] },
+    } }), 2);
+    assert.deepEqual(next.characters.甲.variables, {
+        affection: 42,
+        relationship: { 乙: { trust: 4, label: '谨慎', score: 12 } },
+        energy: 99,
+    });
+    recordStateLedger(memory, { endMessageId: 3, roundNumber: 2 }, next);
+    const restored = getStateLedgerAtMessage(memory, 3).ledger;
+    assert.deepEqual(restored.characters.甲.variables, next.characters.甲.variables);
+    assert.match(buildStateUpdateInstruction(0), /variablesRemove/);
+});
+
+test('离场四十轮后按唯一别名更新状态，备份、增量回放及回滚保留旧值和类型', () => {
+    const memory = fixture();
+    ensureLiveStateStorage(memory);
+    const original = { relationships: { 乙: { 信任: 70, 结盟: false } }, 能量: 0, 备注: null, '难度.上限': 6,
+        标签: Array.from({ length: 140 }, (_, index) => index), 计数: Object.fromEntries(Array.from({ length: 212 }, (_, n) => ['第' + n, n])) };
+    advance(memory, 1, { characters: { 甲: { variables: original, aliases: ['雪岚'] } } });
+    advance(memory, 2, { characters: { 甲: { present: false } } });
+    for (let n = 3; n <= 42; n++) advance(memory, n, { time: '第' + n + '天' });
+    assert.deepEqual(memory.stateLedger.characters.甲.variables, original);
+    assert.doesNotMatch(buildInjectedMemoryPrompt(memory, [], '', { loadedCharacters: [] }), /难度\.上限/);
+    assert.match(buildInjectedMemoryPrompt(memory, [], '', { loadedCharacters: ['甲'] }), /"信任":70/);
+    const changes = { relationships: { 乙: { 信任: 0 } }, 标签: [false], 备注: '<status>重逢</status>' };
+    advance(memory, 43, { characters: { 雪岚: { present: true, variables: changes, variablesRemove: [['难度.上限']] } } });
+    const loaded = parseMemoryBackup(JSON.stringify(createMemoryBackup(memory, 'branch')), 'branch').memory;
+    const variables = loaded.stateLedger.characters.甲.variables;
+    assert.equal(loaded.stateLedger.characters.雪岚, undefined);
+    assert.deepEqual(variables.relationships.乙, { 信任: 0, 结盟: false });
+    assert.deepEqual(variables.标签, [false]);
+    assert.equal(Object.hasOwn(variables, '难度.上限'), false);
+    assert.doesNotMatch(buildInjectedMemoryPrompt(loaded), /<status>/);
+    assert.deepEqual(getStateLedgerAtMessage(loaded, 1).ledger.characters.甲.variables, original);
+    assert.deepEqual(getStateLedgerAtMessage(loaded, 83).ledger.characters.甲.variables, original);
+    assert.equal(rollbackMemoryFromMessageIndex(loaded, 84), true);
+    assert.deepEqual(loaded.stateLedger.characters.甲.variables, original);
+    assert.equal(loaded.stateLedger.characters.甲.present, false);
+});
+
+test('变量删除只执行有效的显式路径，两种合并入口均拒绝畸形路径且不改原账本', () => {
+    const previous = fixture().stateLedger;
+    previous.characters.甲.variables = { a: { b: 3 }, 'a.b': false, toString: 7 };
+    const before = structuredClone(previous);
+    for (const update of [characters => applyStateChanges(previous, patch({ characters }), 2),
+        characters => mergeStateLedger(previous, { characters }, 2)]) {
+        for (const variablesRemove of ['a.b', null, ['a..b'], ['a.__proto__.b'], ['constructor.x'], [['a', 3]], [[]]]) {
+            assert.throws(() => update({ 甲: { variablesRemove } }), /变量|variablesRemove/);
+        }
+        const invalid = JSON.parse('{"__proto__":{"test":1}}');
+        for (const variables of [invalid, { x: Number.NaN }, { a: new Array(257) }, { a: 'x'.repeat(4001) }, [], { x: new Date() }]) {
+            assert.throws(() => update({ 甲: { variables } }), /变量/);
+        }
+        const next = update({ 甲: { variablesRemove: ['a.b', 'toString'] } });
+        assert.deepEqual(next.characters.甲.variables, { 'a.b': false });
+        assert.deepEqual(previous, before);
+    }
+});
+
+test('同轮替换整批变量时删除与新增分别计数，备份回放不截断后半段', () => {
+    const memory = fixture();
+    const batch = prefix => Object.fromEntries(Array.from({ length: 256 }, (_, i) => [prefix + i, i]));
+    const old = batch('旧'), current = batch('新');
+    advance(memory, 1, { characters: { 甲: { variables: old } } });
+    advance(memory, 2, { characters: { 甲: { variables: current, variablesRemove: Object.keys(old) } } });
+    advance(memory, 3);
+    const loaded = parseMemoryBackup(JSON.stringify(createMemoryBackup(memory, 'branch')), 'branch').memory;
+    assert.deepEqual(getStateLedgerAtMessage(loaded, 3).ledger.characters.甲.variables, current);
+    assert.deepEqual(getStateLedgerAtMessage(loaded, 1).ledger.characters.甲.variables, old);
+});
+
+test('备份中的变量增量按变量约束校验，禁止超长列表和伪造的根值', () => {
+    const memory = fixture();
+    advance(memory, 1, { characters: { 甲: { variables: { 能量: 4 } } } });
+    const delta = memory.stateSync.entries[0].postStateDelta.v.characters.v.甲.v;
+    for (const bad of [{ t: 'v', v: 123 }, { t: 'o', v: { 标签: { t: 'v', v: new Array(257).fill(1) } } }]) {
+        delta.variables = bad;
+        assert.throws(() => parseMemoryBackup(JSON.stringify(memory), ''), /变量/);
+    }
+});
+
+test('默认随 L0 更新与两种逐轮协议共用变量规则，整组省略旧键仍保留', async t => {
+    const memory = fixture();
+    memory.stateLedger.characters.甲.variables = { 体力: 0, 状态: { 寒冷: true }, 过期: 5 };
+    const calls = [];
+    t.mock.method(globalThis, 'fetch', async (_url, options) => {
+        calls.push(JSON.parse(options.body).messages);
+        const content = JSON.stringify({ l0_summary: '甲的寒冷状态已解除。', keywords: [], stateLedger: { characters: {
+            甲: { variables: { 状态: { 寒冷: false } }, variablesRemove: ['过期'] },
+        } } });
+        return new Response(JSON.stringify({ choices: [{ message: { content } }] }));
+    });
+    await summarizeSingleTurn(SETTINGS, memory, { startMessageId: 0, endMessageId: 1, roundNumber: 1, shouldCommit: () => true,
+        dialogueText: '甲的寒冷状态已解除。' });
+    assert.equal(calls.length, 1);
+    for (const prompt of [calls[0][0].content, buildStateUpdateInstruction(1, false), buildStateUpdateInstruction(1, true)]) {
+        assert.match(prompt, /variables\.relationships/);
+        assert.match(prompt, /variablesRemove/);
+        assert.match(prompt, /不因人物离场而清零/);
+    }
+    assert.deepEqual(memory.stateLedger.characters.甲.variables, { 体力: 0, 状态: { 寒冷: false } });
 });
 
 test('state instructions require exact snapshot identities within the existing protocol schema', () => {

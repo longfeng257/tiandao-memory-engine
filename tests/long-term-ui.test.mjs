@@ -84,7 +84,7 @@ function harness(count = 2) {
             runFactVectorSync, scheduleFactVectorSync, extractHistoryFacts, retryPendingSummarySave, getPendingSummarySave,
             resummarizeRoundInPlace, requestSummaryTaskStop, renderLongTermFacts, bindLongTermFactsUI,
             changeLongTermFact, registerMemoryEvents, memoryOperationBusy, bindSettingsUI, renderPlaceArchive, saveArchiveRecord, bindArchiveRecordUI,
-            renderNarrativeArchive, renderWorldStory, changeWorldDecision, processSingleAiTurn, buildLedgerHtml, bindArchiveRecordUI,
+            renderNarrativeArchive, renderFactionArchive, renderCharacterArchive, renderWorldStory, changeWorldDecision, processSingleAiTurn, buildLedgerHtml,
             pendingSaveCount: () => pendingSummarySaves.size + pendingStateSaves.size,
             confirm() { const ctx = getSTContext(); confirmedMemories.set(ctx.chatMetadata, clonePlainData(ctx.chatMetadata.tiandao_memory)); },
             invalidate() { invalidateActiveSummaryWork(); },
@@ -127,7 +127,8 @@ test('脉络面板绑定分类和搜索，切换聊天后清空搜索，开关�
     h.scope.saveSettings = () => {};
     h.settings.longTermMemory = false;
     const node = id => h.nodes.get('tiandao_' + id);
-    for (const id of ['narrative_panel', 'narrative_search', 'narrative_list', 'narrative_memory', 'scene_memory', 'scoped_ledger']) {
+    for (const id of ['narrative_panel', 'narrative_search', 'narrative_list', 'narrative_memory', 'scene_memory', 'scoped_ledger',
+        'factions_panel', 'factions_list', 'factions_search']) {
         h.nodes.set('tiandao_' + id, { hidden: false, value: '', innerHTML: '',
             addEventListener(type, listener) { listeners.set(id + ':' + type, listener); } });
     }
@@ -150,22 +151,45 @@ test('脉络面板绑定分类和搜索，切换聊天后清空搜索，开关�
     listeners.get('narrative_list:change')({ target: category });
     assert.match(node('narrative_list').innerHTML, /旧 L0 脉络/);
     assert.match(node('narrative_list').innerHTML, /漕帮/);
-    category.value = 'faction';
-    listeners.get('narrative_list:change')({ target: category });
-    assert.match(node('narrative_list').innerHTML, /盐帮/);
-    assert.doesNotMatch(node('narrative_list').innerHTML, /漕帮/);
+    assert.doesNotMatch(node('narrative_list').innerHTML, /value="(?:faction|timeline|experience|graph|chapter)"/);
+    h.api.renderFactionArchive();
+    assert.match(node('factions_list').innerHTML, /盐帮/);
+    assert.doesNotMatch(node('factions_list').innerHTML, /漕帮|td-narrative-category/);
+    node('factions_search').value = '渡';
+    listeners.get('factions_search:input')();
     node('narrative_search').value = '青石巷';
     listeners.get('narrative_search:input')();
     await new Promise(resolve => setTimeout(resolve, 130));
     assert.match(node('narrative_list').innerHTML, /没有匹配/);
+    assert.match(node('factions_list').innerHTML, /盐帮/);
     h.switchTo({ ...fixture(), chatId: 'elsewhere' });
     h.api.renderNarrativeArchive();
+    h.api.renderFactionArchive();
+    assert.equal(node('factions_search').value, '');
+    assert.doesNotMatch(node('factions_list').innerHTML, /盐帮/);
     assert.equal(node('narrative_search').value, '');
     assert.doesNotMatch(node('narrative_list').innerHTML, /漕帮/);
     node('narrative_memory').checked = true;
     listeners.get('narrative_memory:change')();
     assert.equal(h.settings.narrativeMemory, true);
     assert.equal(network.mock.callCount(), 0);
+});
+
+test('人物数值保留零与布尔值，总览只列变化的子键且转义变量名与内容', () => {
+    const h = harness(2), memory = h.current().chatMetadata.tiandao_memory;
+    const ledger = trust => ({ characters: { 旅人: { variables: {
+        relationships: { 林舟: { 信任: trust, 同盟: false } }, '<img src=x>': '<b>' + trust + '</b>', 体力: 0,
+    } }, 林舟: { present: false } } });
+    engine.recordStateLedger(memory, { endMessageId: 1, roundNumber: 1 }, ledger(10));
+    engine.recordStateLedger(memory, { endMessageId: 3, roundNumber: 2 }, ledger(0));
+    const card = h.api.buildLedgerHtml(memory, undefined, { view: 'characters' });
+    assert.match(card, /状态变量 · 2 项/);
+    assert.match(card, /关系数值[\s\S]*data-ledger-jump="林舟"[\s\S]*信任：<code>0<\/code>[\s\S]*同盟：<code>false<\/code>/);
+    assert.doesNotMatch(card, /<img src=x>|<b>0<\/b>/);
+    const overview = h.api.buildLedgerHtml(memory, undefined, { view: 'overview' });
+    assert.match(overview, /状态变量 · relationships › 林舟 › 信任[\s\S]*<s>10<\/s> → 0/);
+    assert.match(overview, /&lt;img src=x&gt;/);
+    assert.doesNotMatch(overview, /<img src=x>|同盟|体力/);
 });
 
 test('the opt-in place panel, preview and generation see only saved notes from the active chat', async t => {

@@ -2,6 +2,7 @@ import { normalizeFarHistory } from './far-history.js';
 import { normalizeMemoryData } from "./memory-engine.js";
 import { normalizeLongTermFacts, normalizeFactVectors } from "./long-term-memory.js";
 import { normalizeCharacterMemory } from "./character-memory.js";
+import { normalizeVariableAtPath, MAX_VARIABLE_KEYS } from './state-variables.js';
 import { normalizePlaceNotes } from './place-memory.js';
 import { validateTodo } from './todo-memory.js';
 import { normalizeNarrativeNotes } from './narrative-memory.js';
@@ -76,6 +77,16 @@ function validateLedger(value, path) {
 
 function validateStateDelta(value, path, depth = 0, valuePath = []) {
     requireValid(isRecord(value) && depth <= 24, path);
+    if (valuePath[0] === 'characters' && valuePath[2] === 'variables') {
+        try {
+            normalizeVariableAtPath(value.t === 'v' ? value.v : {}, valuePath.slice(3), { strict: true });
+            if (value.t === 'o') {
+                const changes = Object.values(value.v || {});
+                const removed = changes.filter(child => child?.t === 'd').length;
+                requireValid(removed <= MAX_VARIABLE_KEYS && changes.length - removed <= MAX_VARIABLE_KEYS, '状态变量字段数量');
+            }
+        } catch (error) { throw new Error(`${path}.variables：${error.message}`); }
+    }
     // 引擎按整组值保存数组，按对象回放会把旧待办列表变成空对象。
     if (valuePath.length === 1 && valuePath[0] === 'todosAndPromises') {
         requireValid(value.t !== 'o', `${path}.todosAndPromises`);

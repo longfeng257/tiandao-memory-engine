@@ -1,4 +1,5 @@
 import { advanceGrowth, growthSource, growthSituationMatches, independentGrowth, isPublicGrowth, isStaleGrowth, safeGrowthCue, TENTATIVE_GROWTH_MAX_AGE } from './growth-continuity.js';
+import { normalizeStateVariables } from './state-variables.js';
 
 // Character continuity is stored with the branch ledger, never written into cards or presets.
 export const GROWTH_DIMENSIONS = Object.freeze({
@@ -253,6 +254,10 @@ export function normalizeCharacterMemory(info = {}, { strict = false, maxGrowthE
     normalizeGrowthRemovals(info.growthRemove, { strict: true });
     const growth = normalizeGrowth(info.growth, { strict, maxEntries: maxGrowthEntries });
     if (growth.length) result.growth = growth;
+    if (info.variables !== undefined) {
+        const variables = normalizeStateVariables(info.variables, { strict });
+        if (Object.keys(variables).length) result.variables = variables;
+    }
     return result;
 }
 
@@ -278,8 +283,9 @@ export function shouldTrackCharacter(name, info = {}, { existing = false } = {})
     const identity = text(info.canonicalName) || name;
     if (info.named === false || anonymousName(identity)) {
         // Legacy unnamed quest holders are retained conservatively until classified.
-            return existing && info.importance === undefined && info.named === undefined
-            && Boolean(info.inventory?.length || info.placedItems?.length || info.removedItemsLock?.length || info.viewTarget || normalizeGrowth(info.growth).length);
+        return existing && info.importance === undefined && info.named === undefined
+            && Boolean(info.inventory?.length || info.placedItems?.length || info.removedItemsLock?.length || info.viewTarget
+                || normalizeGrowth(info.growth).length || Object.keys(normalizeStateVariables(info.variables)).length);
     }
     return true; // Existing named records remain compatible; the model classifies significance as it reads story.
 }

@@ -11,7 +11,7 @@ import { buildArchiveEventIndex } from './archive-events.js';
 import { growthRecord } from './archive-records.js';
 import { buildSourceProvenance } from './source-provenance.js';
 
-export const insightCategories = { focus: '剧情焦点', timeline: '个人时间线', graph: '关系图', chronicle: '世界大事年表', check: '剧情矛盾核对' };
+export const insightCategories = { focus: '剧情焦点', timeline: '个人时间线', graph: '关系图', chronicle: '世界脉络', check: '剧情矛盾核对' };
 const kinds = { chapter: '篇章', faction: '势力', clue: '线索', experience: '经历' };
 const perspectives = { experienced: '亲历', belief: '个人看法', misunderstanding: '误解', hearsay: '听闻', known: '知情', bias: '偏见', corrected: '已纠正' };
 const fold = value => String(value ?? '').trim().normalize('NFKC').toLowerCase();
@@ -231,7 +231,7 @@ function timeline(memory, person, index, atlas, groups, world) {
 function chronicle(groups, world, atlas) {
     const entries = [];
     const add = (r, badge, title, row) => entries.push({ end: r.endMessageId, time: r.note.occurredAt || r.note.time, ...card(badge, title, row) });
-    for (const group of groups) if (['chapter', 'faction'].includes(group.kind)) {
+    for (const group of groups) if (group.kind === 'chapter') {
         for (const r of group.records) add(r, kinds[group.kind], join(group.name, group.topic), noteRow(r));
     }
     for (const r of world) if (r.note.impact === 'major' || r.note.actorType === 'faction' || r.note.effects?.confirmed) {

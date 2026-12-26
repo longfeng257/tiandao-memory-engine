@@ -25,7 +25,7 @@ export function extractionContext(settings, ledger = {}, dialogue = '', primaryN
     return { ledger: { ...ledger, characters, todosAndPromises }, loaded, dialogue };
 }
 
-export const EXTRACTION_SCOPE_RULE = '\n【按需账本】场外未关联人物仅提供身份和地点简表；省略的衣着、物品、私密视角、成长与待办仍完整保存。只更新本段明确发生的变化，不补全简表、不清空未提供字段，不把简表当作新出场或新证据。';
+export const EXTRACTION_SCOPE_RULE = '\n【按需账本】场外未关联人物仅提供身份和地点简表；省略的衣着、物品、私密视角、成长、状态变量与待办仍完整保存。只更新本段明确发生的变化，不补全简表、不清空未提供字段，不把简表当作新出场或新证据。';
 
 export function extractionFacts(facts, context) {
     if (!context.loaded) return facts;
