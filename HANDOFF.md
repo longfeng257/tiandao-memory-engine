@@ -4,7 +4,7 @@
 
 按用户指定顺序完成伏笔提醒间隔，再完成多场景并行，验收看实际生成提示、人物档案、截止快照和回滚是否一致，并保持原有连续性、知情范围、消息传播与长期后果回归全部通过。
 
-本地验收已完成。接手时本地 `main` 为 `8143045`，工作区干净，原交接列举的代码均已提交。先复核并按用户要求将更正后的交接记录提交为 `3c0f8ff`，然后开发本批功能。当前 HEAD 为 `3c0f8ff`，比本地记录的 `origin/main`（`402e12d`）领先六个提交。没有刷新远端、推送或发布。后续功能和本文件保留在工作区，共 13 个已跟踪修改、4 个新文件。上轮完整验收记录可以从 `3c0f8ff:HANDOFF.md` 回看。
+本地验收已完成。接手时本地 `main` 为 `8143045`，先复核并将本批伏笔提醒与多场景并行功能提交为 `77c0fb5`。当前 HEAD 为 `77c0fb5`，比 `origin/main` 领先 7 个提交。没有刷新远端、推送或发布，提交后工作区保持干净。上轮完整验收记录可以从 `3c0f8ff:HANDOFF.md` 回看。
 
 ## 2. 已完成改动清单
 
@@ -32,16 +32,17 @@
 - `node .zcode/parallel-performance.mjs` 对 2,000 条 L0 和 30 人场景取三次中位数。10、200、2,000 条活跃伏笔的计划构建分别约为 69.6、74.3、125.7 毫秒。优化前最后一项为 1,634.9 毫秒。只作本机参考，日志在 `.zcode/parallel-before.log` 与 `.zcode/parallel-after.log`。
 - `node .zcode/continuity-review-bf7da62.mjs` 表格与旧验收表逐行一致，19/19。`node .zcode/seven-recheck-budget.mjs` 通过 1,292 组提示与 1,202 组分配检查。`node .zcode/propagation-matrix.mjs` 通过 28,800 组与 360 次生成。`node .zcode/consequence-matrix.mjs` 通过 115,200 组与 480 次提示及只读检查。`npm run benchmark:memory-views` 通过，地点、关系、世界记录与当前线程中位数为 42.69、4.78、6.78 毫秒。日志在 `.zcode/active-*.log`。
 - 当前无已知正式测试失败。所有功能验收使用合成聊天、模拟宿主和固定模型响应。没有连接真实酒馆、付费模型、MVU 或用户存档。
+- 提交后复核通过。`node --test tests/parallel-scenes.test.mjs tests/story-continuity.test.mjs tests/scene-memory.test.mjs tests/long-term-ui.test.mjs tests/clue-reminders.test.mjs tests/narrative-memory.test.mjs` 为 229/229，`npm run check` 为 123 个 JS/MJS，`npm test` 为 1,901/1,901，失败、跳过、取消均为 0。
 
 ## 4. 未完成事项与下一步第一条指令
 
-1. 本次要求已完成。下一次接手先读 `AGENTS.md`、本文件和对应关键文件，执行 `git status --short --branch` 与 `git log -2 --oneline`。保留用户新增修改。
-2. 若用户要求提交本批功能，先核对修改，特别是四个新文件 `clue-reminders.js`、`scene-journeys.js`、`tests/clue-reminders.test.mjs` 与 `tests/parallel-scenes.test.mjs`。不要重复提交既有的基线或自动推送。
+1. 本批功能与提交后回归已完成。下一次接手先读 `AGENTS.md`、本文件和对应关键文件，执行 `git status --short --branch` 与 `git log -2 --oneline`，保留用户新增修改。
+2. 若用户要求推送，先按 `AGENTS.md` 的 GitHub 官方 Meta API 回退流程读取远端基线，再使用单条命令的临时 `http.curloptResolve` 配置。不要改全局代理、关闭 TLS 校验或强推。
 3. 若要求实机验收，使用独立测试聊天。先让木匣第 3 天到期，第 5 天才拿到玉佩，第 8 天复查间隔。再让两队分开，核对在途、先后抵达、切回空客栈、备份恢复和删楼。查看实际注入通道，区分原文和插件额外补入的内容。
 
 ## 5. 关键约束与已排雷结论
 
 - 提醒间隔按分支上的有效剧情日期和符合条件的归档时点计算，不写真实发送回执。因预算或候选竞争被省略的时点也参与间隔。没有可比时间时不按现实时间或轮数补发。预览不改档案。
 - 行程只依赖明确公开动作，不靠经过天数推算抵达。自然语言匹配无法覆盖所有代词、同名、引语、陌生地点或复杂跨句转述。旧档不会凭空补出未归档的行程。不开新付费请求，不放宽人物私密授权、待办知情、消息确收或历史截止。
-- 本次本地提交授权用于先提交接手基线。工作区后续成果未提交。Git 全局忽略文件偶发权限警告不影响本地测试。不要更改全局代理、关闭 TLS 校验或强推。
+- 本次本地提交已完成，当前提交为 `77c0fb5`，工作区干净。Git 全局忽略文件偶发权限警告不影响本地测试。不要更改全局代理、关闭 TLS 校验或强推。
 - 按用户要求避免打印含凭据字段的 JSON、请求体、环境变量或疑似密钥的字符串，日志留在本机，只提取脱敏汇总。遵守项目根目录的 78～80 轮或约 180K～200K 输入交接规则。
