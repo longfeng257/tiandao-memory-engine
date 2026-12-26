@@ -121,6 +121,46 @@ function factListDOM(h) {
     };
 }
 
+test('人物目录和详情标明在途目的地、同行者与轮次，抵达后立即替换', () => {
+    const h = harness(3), memory = h.current().chatMetadata.tiandao_memory;
+    let ledger = { time: '第1天', characters: {
+        旅人: { present: true, location: '客栈' }, 舟子: { present: true, location: '客栈' },
+        守卫: { present: false, location: '渡口' },
+    }, todosAndPromises: [] };
+    const update = (n, text) => {
+        ledger = engine.applyStateChanges(ledger, { version: 1, baseRound: n - 1, changes: {} }, n, text,
+            { primaryName: '旅人' });
+        memory.stateLedger = ledger;
+        const before = structuredClone(ledger);
+        const html = h.api.buildLedgerHtml(memory);
+        assert.deepEqual(ledger, before);
+        return html;
+    };
+    const road = update(1, '旅人和舟子一起赶往渡口。');
+    assert.match(road, /<small>在途，前往渡口，尚未确认抵达 · 同行 舟子 · 第 1 轮/);
+    assert.match(road, /当前行程.*在途.*同行 舟子/);
+    const arrival = update(2, '旅人和舟子一起抵达渡口。');
+    assert.doesNotMatch(arrival, /尚未确认抵达/);
+    assert.match(arrival, /当前行程.*在渡口 · 同行 舟子 · 第 2 轮/);
+});
+
+test('伏笔间隔可设为仅首次或按剧情日重复，输入截断到范围内并在本地保存', () => {
+    const h = harness(1), events = new Map(), saved = [];
+    const el = { addEventListener(type, callback) { events.set(type, callback); } };
+    h.nodes.set('tiandao_clue_reminder_days', el);
+    h.scope.saveSettings = () => saved.push(h.settings.clueReminderDays);
+    h.settings.longTermMemory = false;
+    h.api.bindSettingsUI();
+    assert.equal(Number(el.value), 3);
+    for (const [value, expected] of [['0', 0], ['7', 7], ['999', 365], ['-3', 0], ['1.4', 1], ['', '']]) {
+        el.value = value;
+        events.get('change')();
+        assert.equal(h.settings.clueReminderDays, expected);
+        assert.equal(saved.at(-1), expected);
+        assert.equal(el.value, String(expected));
+    }
+});
+
 test('脉络面板绑定分类和搜索，切换聊天后清空搜索，开关不请求网络', async t => {
     const h = harness(3), listeners = new Map();
     const network = t.mock.method(globalThis, 'fetch', () => assert.fail('local only'));

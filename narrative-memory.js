@@ -320,7 +320,7 @@ function linkIndex(groups, scene) {
         byName.get(key).push(group);
         matters.set(identity(group), group);
     }
-    function lookup(ref, source, prerequisite) {
+    function lookup(ref, source, prerequisite, before = Infinity, time = scene.storyTime) {
         const target = matters.get(identity(ref));
         if (!target) return null;
         const siblings = byName.get(fold(ref.name));
@@ -329,8 +329,8 @@ function linkIndex(groups, scene) {
             const specific = siblings.filter(group => fold(group.name) !== fold(group.topic) && evidence.includes(fold(group.topic)));
             if (specific.length !== 1 || specific[0] !== target) return null;
         }
-        const last = currentNarrativeRecord(target.records);
-        if (!accessible(last.note, scene.storyTime) || last.note.trigger) return null;
+        const last = currentNarrativeRecord(target.records, before);
+        if (!last || !accessible(last.note, time) || last.note.trigger) return null;
         if (prerequisite) return closed(last.note) ? last : null;
         const prior = currentNarrativeRecord(target.records, source.endMessageId);
         if (!prior || !accessible(prior.note, scene.storyTime) || prior.note.trigger
@@ -410,11 +410,12 @@ function relevantGroups(groups, scene, primaryName, forHints) {
     const matchesPerson = term => people.has(fold(term)) || mentioned(term);
     const matchesPlace = term => places.has(fold(term)) || mentioned(term);
     const lookup = linkIndex(groups, scene);
-    const matchesScene = (trigger, source) => (!trigger.notBefore || reached(scene.storyTime, trigger.notBefore))
-        && (!trigger.people || trigger.people.every(term => present.has(fold(term))))
-        && (!trigger.places || trigger.places.every(term => current.has(fold(term))))
-        && (!trigger.items || trigger.items.every(term => items.has(fold(term))))
-        && (!trigger.resolved || trigger.resolved.every(ref => lookup(ref, source, true)));
+    const matchesScene = (trigger, source, time, scope, before = Infinity) =>
+        (!trigger.people || trigger.people.every(term => scope?.people.has(fold(term))))
+        && (!trigger.places || trigger.places.every(term => scope?.places.has(fold(term))))
+        && (!trigger.items || trigger.items.every(term => scope?.items.has(fold(term))))
+        && (!trigger.resolved || trigger.resolved.every(ref => lookup(ref, source, true, before, time)));
+    const now = { people: present, places: current, items };
     const candidates = [], names = new Map(), matches = new Map();
     for (const { kind, records } of groups) {
         const latest = currentNarrativeRecord(records, Infinity, scene.storyTime);
@@ -434,15 +435,14 @@ function relevantGroups(groups, scene, primaryName, forHints) {
             && (!resolved || resolved === ownerId));
         const eligible = accessible(note, scene.storyTime, ownerAuthorized);
         const cause = note.cause && lookup(note.cause, latest, false);
-        const ready = note.trigger && !forHints && matchesScene(note.trigger, latest);
-        // A time-gated clue may list the witnesses, venue, item, or prerequisite
-        // of its discovery. Those trigger terms are not incidental search hits.
-        // Only an explicit query can recall it outside the crossing, even while
-        // the discovery is still in raw chat.
-        const timed = !forHints && Boolean(note.trigger?.notBefore);
-        if (timed) directWords ??= typeof scene.directQuery === 'string'
+        const ready = note.trigger && !forHints && (!note.trigger.notBefore || reached(scene.storyTime, note.trigger.notBefore))
+            && matchesScene(note.trigger, latest, scene.storyTime, now);
+        // Discovery metadata and nearby dialogue are not direct requests.
+        const scheduled = !forHints && (note.trigger && (scene.reminderSlot || note.trigger.notBefore)
+            || closed(note) && records.some(record => record.note.trigger));
+        if (scheduled) directWords ??= typeof scene.directQuery === 'string'
             ? mentions(groups, fold(publicBody(scene.directQuery)), searchTerms) : words;
-        const requested = timed ? term => directWords.has(fold(term)) && !ambiguous.has(fold(term)) : mentioned;
+        const requested = scheduled ? term => directWords.has(fold(term)) && !ambiguous.has(fold(term)) : mentioned;
         const named = requested(note.name) || (kind === 'experience' && people.has(fold(note.name)));
         if (kind === 'experience' && (forHints || !ownerAuthorized
             || !mentions([], fold(note.evidence), identities).has(fold(note.name)))) continue;
@@ -451,12 +451,15 @@ function relevantGroups(groups, scene, primaryName, forHints) {
         const linked = kind === 'clue' || kind === 'chapter'
             ? records.filter(record => record === latest || (accessible(record.note, scene.storyTime) && !record.note.trigger)) : [latest];
         const tag = linked.some(({ note }) => note.tags.some(requested));
-        const place = !timed && linked.some(({ note }) => note.places.some(matchesPlace));
-        const participant = !timed && linked.some(({ note }) => note.people.some(matchesPerson));
-        const situated = ready && (note.trigger.people || note.trigger.items || note.trigger.places);
+        const place = !scheduled && linked.some(({ note }) => note.places.some(matchesPlace));
+        const participant = !scheduled && linked.some(({ note }) => note.people.some(matchesPerson));
+        const situated = !scheduled && ready && (note.trigger.people || note.trigger.items || note.trigger.places);
         const context = Number(topic) * 8 + Number(tag) * 4 + Number(place) * 2 + Number(participant) + (situated ? 3 : 0);
-        const reminder = timed && !named && !context && eligible && ready
-            && scene.firstTimeCrossing?.(note.trigger.notBefore, latest.endMessageId);
+        const slot = scheduled && !named && !context && eligible && ready && (!note.cause || cause)
+            ? scene.reminderSlot?.(latest, frame => (!note.knownAt || reached(frame.time, note.knownAt))
+                && (!note.occurredAt || reached(frame.time, note.occurredAt))
+                && matchesScene(note.trigger, latest, frame.time, frame.scene, frame.at + 1)) : null;
+        const reminder = Number.isInteger(slot);
         if (!named && !context && !reminder) continue;
         if (key && context) {
             const count = matches.get(key) || { topics: 0, contextual: 0 };
@@ -468,7 +471,7 @@ function relevantGroups(groups, scene, primaryName, forHints) {
         const shared = !forHints && note.visibility === 'public' && present.size >= 2
             && new Set(note.people.map(name => index.get(fold(name)) || name)).size === note.people.length
             && jointAction(note, present, identities);
-        candidates.push({ key, latest, named, topic, context, cause, shared, reminder, score: context + Number(named) * 8 + (shared ? 2 : 0) });
+        candidates.push({ key, latest, named, topic, context, cause, shared, reminder, slot, score: context + Number(named) * 8 + (shared ? 2 : 0) });
     }
     return candidates.filter(({ key, latest: { note }, named, topic, context }) => {
         if (key && names.get(key) > 1) {
@@ -521,11 +524,13 @@ export function recallNarrative(archive, { generationEnd = Infinity, scene = {},
         .map(name => typeof name === 'string' && nameIndex.get(fold(name))).filter(Boolean);
     const hits = relevantGroups(groups, { ...scene, characters, nameIndex, authorizedOwners }, primaryName, false);
     const seen = new Set(), result = [];
-    let suggestions = 0, reminded = false;
-    for (const { latest: { note, roundRange, endMessageId }, cause, shared, reminder } of hits) {
-        if (reminder && reminded) continue;
+    const automatic = hits.filter(hit => hit.reminder);
+    const chosen = automatic.length && automatic[automatic[0].slot % automatic.length];
+    let suggestions = 0;
+    for (const hit of hits) {
+        const { latest: { note, roundRange, endMessageId }, cause, shared, reminder } = hit;
+        if (reminder && (suggestions || hit !== chosen)) continue;
         if (note.trigger && ++suggestions > 2) continue;
-        if (reminder) reminded = true;
         let text = note.trigger ? `【伏笔 · 仅可自然呼应，不强推、不预设结果】${note.name} · ${note.topic}：${note.evidence}` : describe(note);
         // Only identify the established earlier matter. Its historical state need not be true today.
         if (cause) text += `\n【明确前因】${cause.note.name} · ${cause.note.topic} → ${note.name} · ${note.topic}`;

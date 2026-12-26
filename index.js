@@ -16,6 +16,7 @@ import {
     retrieveRelevantArchivedMemories,
     buildInjectedMemoryPrompt,
     characterActionLabel,
+    journeyLabel,
     estimatePromptTokens,
     mergeEditedMemoryWithEmbeddings,
     backfillExistingChatHistory,
@@ -75,7 +76,7 @@ import { clearDryRunPrompts, publishDryRunPrompts } from "./prompt-bridge.js";
 import { buildWidgetMarkup } from "./widget-template.js";
 import { normalizeNarrativeNotes } from './narrative-memory.js';
 import { buildLiveArchiveSource, getArchiveReadView, invalidateNarrativeArchiveRange, liveArchiveId } from './live-archive.js';
-import { buildEvidenceView } from './evidence-view.js';
+import { buildEvidenceView, publicEvidenceText } from './evidence-view.js';
 import { renderNarrativeView } from './narrative-view.js';
 import { bindMvuReader } from './mvu-reader.js';
 import { archiveRecordKey, locateArchiveRecord, changeArchiveRecord, archiveEditFields, growthRecord,
@@ -610,6 +611,10 @@ function commitSettingInput(entry, notify = true, notifyIfUnchanged = false) {
     if (entry.isNum) {
         value = raw === "" ? "" : (Number.isFinite(Number(raw)) ? Number(raw) : "");
         if (entry.key === "temperature" && value !== "") value = normalizeTemperature(value);
+        if (entry.key === 'clueReminderDays' && value !== '') {
+            value = Math.max(0, Math.min(365, Math.trunc(value)));
+            entry.el.value = String(value);
+        }
     }
     const settings = getSettings();
     if (settings[entry.key] === value) {
@@ -1606,6 +1611,16 @@ function buildSummaryHostContext(ctx, settings, memoryData, dialogueText = "", c
     });
 }
 
+function isPublicSceneMessage(item) {
+    return item && !item.is_system && !item.extra?.tool_invocations && !item.extra?.tool_call_id
+        && !item.extra?.suwei_history && (item.visibility === undefined || item.visibility === 'public');
+}
+
+function publicSceneSources(chat, start, end, settings) {
+    return chat.slice(start, end + 1).filter(isPublicSceneMessage)
+        .map(item => ({ text: publicEvidenceText(stripStateUpdateMessage(item).mes, settings), user: item.is_user }));
+}
+
 async function buildL0GroupSummaryInput(chat, turns, settings, ctx) {
     if (!Array.isArray(turns) || turns.length === 0) return null;
     const validTurns = turns.filter(turn =>
@@ -1619,7 +1634,7 @@ async function buildL0GroupSummaryInput(chat, turns, settings, ctx) {
 
     const userName = ctx.name1 || "User";
     const charName = validTurns.at(-1)?.msg?.name || ctx.name2 || "Character";
-    const blocks = [], evidenceTexts = [], archiveRounds = [];
+    const blocks = [], evidenceTexts = [], archiveRounds = [], sceneSources = [];
     for (const turn of validTurns) {
         const roundWindow = turn.window
             || getRoundMessageWindow(chat, turn.idx, settings.includeNativeHidden);
@@ -1629,6 +1644,8 @@ async function buildL0GroupSummaryInput(chat, turns, settings, ctx) {
         const read = index => {
             const raw = readPromptText(index);
             sources.push(raw);
+            const item = chat[index];
+            if (isPublicSceneMessage(item)) sceneSources.push({ round: turn.round, text: publicEvidenceText(raw, settings), user: item.is_user });
             return cleanMessageText(raw, settings.targetContentTags, settings.customStripTags);
         };
         if (roundWindow.openingMessageIndex >= 0) {
@@ -1672,7 +1689,7 @@ async function buildL0GroupSummaryInput(chat, turns, settings, ctx) {
         userName,
         playerNames: resolveWorldMode(settings) !== 'off' ? playerNamesThrough(chat, userName, last.idx) : undefined,
         charName,
-        evidenceTexts, archiveRounds,
+        evidenceTexts, archiveRounds, sceneSources,
         dialogueText,
         hostContext: buildSummaryHostContext(ctx, settings, currentMemoryReference(ctx), dialogueText, charName),
     };
@@ -2484,7 +2501,10 @@ function enqueueLiveStateUpdates(chat, upToIndex, options = {}) {
                     .filter(message => message && !message.is_system && !message.extra?.tool_invocations)
                     .map(message => stripStateUpdateMessage(message).mes);
                 const evidence = buildEvidenceView(raw, settings);
-                next = applyStateChanges(base.ledger, payload, target.round, evidence.sources);
+                next = applyStateChanges(base.ledger, payload, target.round, evidence.sources, {
+                    primaryName: ctx.name1, sceneMemory: settings.sceneMemory,
+                    sceneSources: publicSceneSources(chat, baseIndex + 1, target.idx, settings),
+                });
                 const startRound = pending[0].round, endRound = target.round;
                 archiveSource = buildLiveArchiveSource(payload, settings, { sourceText: evidence.text, publicText: evidence.publicText,
                     characters: next.characters, userName: playerNamesThrough(chat, ctx.name1, target.idx),
@@ -2627,7 +2647,10 @@ async function reorganizeCurrentRoundState() {
                 const sources = chat.slice(base.endMessageId + 1, latestTurn.idx + 1)
                     .filter(message => message && !message.is_system && !message.extra?.tool_invocations)
                     .map(message => cleanMessageText(stripStateUpdateMessage(message).mes, settings.targetContentTags, settings.customStripTags));
-                next = applyStateChanges(base.ledger, payload, latestTurn.round, sources);
+                next = applyStateChanges(base.ledger, payload, latestTurn.round, sources, {
+                    primaryName: ctx.name1, sceneMemory: settings.sceneMemory,
+                    sceneSources: publicSceneSources(chat, base.endMessageId + 1, latestTurn.idx, settings),
+                });
             } else {
                 const input = await buildL0GroupSummaryInput(chat, pendingTurns, settings, ctx);
                 if (!input) throw Error('当前轮次没有可提取的有效剧情文本');
@@ -2807,6 +2830,7 @@ async function processSingleAiTurn(targetMessageId, isManual = false, options = 
             dialogueText: summaryInput.dialogueText,
             hostContext: summaryInput.hostContext,
             evidenceTexts: summaryInput.evidenceTexts,
+            sceneSources: summaryInput.sceneSources,
             archiveRounds: summaryInput.archiveRounds,
             onMergeProgress: progress => {
                 const target = progress.level === 4 ? '远史' : 'L' + progress.level;
@@ -6096,6 +6120,7 @@ function buildLedgerReviews(records, candidates, busy) {
 function buildLedgerHtml(memoryData, freshness = getLedgerFreshness(memoryData), options = {}) {
     const ledger = memoryData.stateLedger || {};
     const chars = ledger.characters || {};
+    const routes = new Map((ledger.sceneState?.routes || []).map(route => [route.key, route]));
     const charCards = [];
     const ctx = getSTContext();
     const settings = getSettings();
@@ -6144,7 +6169,7 @@ function buildLedgerHtml(memoryData, freshness = getLedgerFreshness(memoryData),
             ${group.map(([name, info]) => `<button type="button" data-ledger-person="${escapeHTML(name)}" aria-pressed="${visibleSelection === name}">
                 <b>${escapeHTML(characterDisplayName(name, info))}</b>
                 ${delta.changes.has(name) ? '<span class="sw-ledger-tag">变动</span>' : ''}
-                <small>${escapeHTML(info.location || '未知位置')}</small>
+                <small>${escapeHTML(journeyLabel(routes.get(name), chars) || info.location || '未知位置')}</small>
             </button>`).join('')}</div>`;
     }).join('');
 
@@ -6279,7 +6304,7 @@ function buildLedgerHtml(memoryData, freshness = getLedgerFreshness(memoryData),
                     ${info.addressing ? `<div class="tiandao-char-alias">称呼：${escapeHTML(info.addressing)}</div>` : ''}
                     <div class="sw-ledger-heading"><strong>当前姿态与位置</strong></div>
                     <div class="sw-ledger-fields">
-                        <div class="tiandao-char-prop"><b>所在位置</b>: ${escapeHTML(info.location || '未知位置')}</div>
+                        <div class="tiandao-char-prop"><b>${routes.has(name) ? '当前行程' : '所在位置'}</b>: ${escapeHTML(journeyLabel(routes.get(name), chars) || info.location || '未知位置')}</div>
                         <div class="tiandao-char-prop"><b>当前穿着</b>: ${escapeHTML(formatWearText(appearance.wear) || "未记录")}</div>
                         <div class="tiandao-char-prop"><b>身体状态</b>: ${escapeHTML(appearance.bodyStatus || "未记录")}</div>
                         <div class="tiandao-char-prop"><b>${actionLabel}</b>: ${escapeHTML(appearance.statusAndAction || "无持续行动")}</div>
@@ -7653,6 +7678,7 @@ function bindSettingsUI() {
     };
     bindCheck('tiandao_scene_memory', 'sceneMemory', refreshScene);
     bindCheck('tiandao_scoped_ledger', 'scopedLedger', refreshScene);
+    bindInput('tiandao_clue_reminder_days', 'clueReminderDays', true, refreshScene, { selectOnFocus: true });
     bindCheck('tiandao_narrative_memory', 'narrativeMemory', enabled => {
         invalidateActiveSummaryWork('剧情脉络开关已变更');
         refreshScene();

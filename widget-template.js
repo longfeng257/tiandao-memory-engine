@@ -428,6 +428,11 @@ export function buildWidgetMarkup() {
                                 <input id="tiandao_narrative_memory" type="checkbox" class="tiandao-checkbox" />
                             </label>
                             <p class="tiandao-field-caption">行为后果、线索和篇章见「档案 → 脉络」，组织动态见「档案 → 势力」，个人经历见「档案 → 人物」。</p>
+                            <div class="tiandao-form-row">
+                                <label class="tiandao-field-label" for="tiandao_clue_reminder_days">伏笔提醒间隔（剧情日）</label>
+                                <input id="tiandao_clue_reminder_days" type="number" class="tiandao-input tiandao-input-sm" min="0" max="365" step="1" placeholder="3" aria-describedby="tiandao_clue_reminder_hint" />
+                            </div>
+                            <p id="tiandao_clue_reminder_hint" class="tiandao-field-caption">同时开启场景召回和剧情脉络后生效。填 0 只在首次满足条件时提醒，主动询问不受间隔限制。</p>
                             <label class="tiandao-toggle-row">
                                 <span class="tiandao-toggle-label">总结参考用户/角色设定与世界书</span>
                                 <input id="tiandao_include_host_context" type="checkbox" class="tiandao-checkbox" />

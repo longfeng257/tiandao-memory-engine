@@ -9,11 +9,11 @@ import { buildStateUpdateInstruction, stripStateUpdateMessage, stripStateUpdateB
 import { cleanMessageText } from './host-prompt.js';
 import { publicEvidenceText } from './evidence-view.js';
 import { planMemoryInjections } from './memory-plan.js';
-import { compareStoryTime, isStoryTimeAtOrAfter } from './story-clock.js';
+import { clueReminderSchedule } from './clue-reminders.js';
 import { buildSourceProvenance } from './source-provenance.js';
 import { getArchiveReadView } from './live-archive.js';
 import { playerArchiveView } from './archive-records.js';
-import { ledgerItemIdentity, sanitizeSummaryFlourish, buildInjectedMemoryPrompt, buildRoundMessageIndex, computeHiddenMessageCutoff, estimatePromptTokens, numOr, parseRoundRange, getL0CoverageRanges, hasSummaryFacts, isRoundRangeCovered, resolveStateLedgerAfterEntry, getStateLedgerAtMessage, resolveStateUpdateMode } from "./memory-engine.js";
+import { ledgerItemIdentity, sanitizeSummaryFlourish, buildInjectedMemoryPrompt, buildRoundMessageIndex, computeHiddenMessageCutoff, estimatePromptTokens, numOr, parseRoundRange, getL0CoverageRanges, hasSummaryFacts, isRoundRangeCovered, getStateLedgerAtMessage, resolveStateUpdateMode } from "./memory-engine.js";
 
 const hasHistoricalFacts = hasSummaryFacts;
 
@@ -43,36 +43,6 @@ function sceneInventory(ledger, participants) {
     return { items: [...items], ambiguousItems: [...ambiguousItems] };
 }
 
-// A reminder belongs to a boundary in the surviving story, never to a preview
-// or a wall-clock timestamp. Read earlier state only for an otherwise eligible clue.
-function firstTimeCrossing(memory, end, lastReply) {
-    if (end < 0 || end !== lastReply) return;
-    let previous, changes;
-    return (threshold, source) => {
-        if (source >= end) return false;
-        previous ??= getStateLedgerAtMessage(memory, end - 1);
-        if (compareStoryTime(previous.ledger?.time, threshold) !== 'before') return false;
-        if (!changes) {
-            changes = [];
-            const sync = memory.stateSync, base = sync?.base;
-            const read = (entry, cutoff) => {
-                const at = entry.stateMessageId ?? entry.endMessageId;
-                if (entry.endMessageId >= end || !Number.isSafeInteger(at) || at >= cutoff) return;
-                const delta = entry.postStateDelta;
-                const time = entry.postStateSnapshot?.time ?? (delta?.t === 'v' ? delta.v?.time : delta?.v?.time?.v);
-                if (time) changes.push({ at, time });
-            };
-            for (const entry of memory.archivePool || []) {
-                if (entry.level === 0) read(entry, Math.min(end, base?.endMessageId ?? end));
-            }
-            if (base && base.endMessageId < end) {
-                changes.push({ at: base.endMessageId, time: base.ledger.time });
-                for (const entry of sync.entries || []) read(entry, end);
-            }
-        }
-        return !changes.some(change => change.at >= source && isStoryTimeAtOrAfter(change.time, threshold));
-    };
-}
 
 // Only share an exact public quote within its source turn. Keep status, direction and scope on each record.
 function evidenceIndex(history, entries) {
@@ -368,8 +338,8 @@ export function buildChatHistoryReplacement(memory, fullChat, coreChat, settings
     const narrativeHits = settings.narrativeMemory === true ? cachedRecallNarrative(archiveReadView, {
         generationEnd: narrativeEnd, cacheOwner: memory.archivePool, primaryName, roleplayNames: options.roleplayNames, characters: ledger?.characters || {}, scene: sceneEnabled
             ? { ...scene, storyTime: ledger?.time, loaded: participants, presentPeople: participants,
-                firstTimeCrossing: !['impersonate', 'quiet'].includes(options.generationType)
-                    ? firstTimeCrossing(memory, ledgerSource.endMessageId, lastReply?.idx) : undefined,
+                reminderSlot: ['impersonate', 'quiet'].includes(options.generationType) ? () => null
+                    : clueReminderSchedule(memory, ledgerSource, lastReply?.idx, settings, primaryName, scene, sceneInventory),
                 ...sceneInventory(ledger, participants) }
             : { query: query || scene.query, storyTime: ledger?.time },
     }) : [];
@@ -402,6 +372,8 @@ export function buildChatHistoryReplacement(memory, fullChat, coreChat, settings
         const worldView = filterWorldArchive(archiveReadView, ledger?.characters, playerNamesThrough(fullChat, primaryName, narrativeEnd));
         const records = cachedWorldStoryRecords(worldView, narrativeEnd, memory.archivePool);
         const worldBaseline = allowWorldSimulation ? worldStoryBaseline(ledger?.characters, [], {
+            sceneState: sceneEnabled ? scene.sceneState : undefined,
+            scenePresent: sceneEnabled && scene.sceneState ? new Set(participants) : undefined,
             todosAndPromises: ledger?.todosAndPromises,
             storyTime: ledger?.time,
             viewer: primaryName,
@@ -481,6 +453,7 @@ export function buildChatHistoryReplacement(memory, fullChat, coreChat, settings
             roleplayNames: options.roleplayNames,
             loadedCharacters: settings.scopedLedger ? scene.loaded : undefined,
             sceneCharacters: sceneEnabled ? participants : undefined,
+            sceneState: sceneEnabled ? scene.sceneState : undefined,
             contextText: growthContext });
         const text = renderLedger(false, characterCosts);
         // A snapshot is inserted after its source round and before newer raw dialogue.

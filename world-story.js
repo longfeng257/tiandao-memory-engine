@@ -380,9 +380,10 @@ export function currentWorldThreads(records, { includeRecords = false } = {}) {
 // The proposal baseline carries bounded motivations, never entire cards or growth timelines.
 export function worldStoryBaseline(characters = {}, factions = [], {
     todosAndPromises = [], records = [], includePersonality = false, storyTime,
-    viewer = '', publicOnly = false, includePresent = true,
+    viewer = '', publicOnly = false, includePresent = true, sceneState, scenePresent,
 } = {}) {
     const present = [], offstage = [];
+    const routes = new Map((sceneState?.routes || []).map(route => [route.key, route]));
     const viewerKey = viewer ? characterNameIndex(characters).get(fold(viewer)) : '';
     const dated = todo => compareStoryTime(todo?.due, storyTime) !== 'incomparable';
     const deadlineOrder = (a, b) => Number(dated(b)) - Number(dated(a)) || (compareTime(a?.due, b?.due) ?? 0);
@@ -404,13 +405,16 @@ export function worldStoryBaseline(characters = {}, factions = [], {
         const canonical = typeof info.canonicalName === 'string' ? info.canonicalName.trim() : '';
         const person = { name };
         if (canonical && canonical !== name) person.canonicalName = canonical;
-        if (info.present !== false) {
+        if (scenePresent ? scenePresent.has(name) : info.present !== false) {
             if (includePresent) present.push(person);
             continue;
         }
         const allowed = value => typeof value === 'string' && value.trim()
             && (!publicOnly || !/私密|私下|秘密|暗自|暗中|心想|心中|隐瞒|不知情|未公开|偷偷|瞒着|[<>]/.test(value));
-        if (allowed(info.location) && info.location.trim() !== '未知位置') person.location = info.location.trim();
+        const route = routes.get(name);
+        const location = route ? route.status === 'at' && route.destination : info.location;
+        if (allowed(location) && location.trim() !== '未知位置') person.location = location.trim();
+        if (route?.status === 'travel' && allowed(route.destination)) person.journey = '在途，前往' + route.destination + '，尚未确认抵达';
         if (allowed(info.statusAndAction)) person.statusAndAction = info.statusAndAction.trim();
         if (person.statusAndAction && Number.isSafeInteger(info.actionRound) && info.actionRound > 0) person.actionRound = info.actionRound;
         if (Number.isInteger(info.lastSeenRound) && info.lastSeenRound > 0) person.lastSeenRound = info.lastSeenRound;

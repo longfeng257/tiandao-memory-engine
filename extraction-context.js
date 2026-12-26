@@ -32,6 +32,7 @@ export function worldExtractionProjection(ledger, { archive = [], factions = [],
     const prior = filterWorldArchive(archive.filter(entry => entry?.endMessageId < startMessageId), ledger.characters, playerNames);
     const records = worldStoryRecords(prior, startMessageId - 1);
     return worldStoryBaseline(ledger.characters, factions, {
+        sceneState: ledger.sceneState,
         todosAndPromises: ledger.todosAndPromises, records, includePersonality: true, storyTime: ledger.time,
     }) + worldStoryHints(prior, startMessageId, { dialogue, storyTime: ledger.time, characters: ledger.characters, records });
 }

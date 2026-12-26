@@ -36,7 +36,10 @@ export function storyTimeMentions(text) {
 }
 
 export function compareStoryTime(left, right) {
-    const a = parseStoryTime(left), b = parseStoryTime(right);
+    return compareParsedStoryTime(parseStoryTime(left), parseStoryTime(right));
+}
+
+export function compareParsedStoryTime(a, b) {
     if (!a || !b || a.calendar !== b.calendar) return 'incomparable';
     if (a.day !== b.day) return a.day < b.day ? 'before' : 'after';
     if (a.minute === b.minute) return 'same';

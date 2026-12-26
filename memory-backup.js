@@ -2,6 +2,7 @@ import { normalizeFarHistory } from './far-history.js';
 import { normalizeMemoryData } from "./memory-engine.js";
 import { normalizeLongTermFacts, normalizeFactVectors } from "./long-term-memory.js";
 import { normalizeCharacterMemory } from "./character-memory.js";
+import { normalizeSceneState } from './scene-journeys.js';
 import { normalizeVariableAtPath, MAX_VARIABLE_KEYS } from './state-variables.js';
 import { normalizePlaceNotes } from './place-memory.js';
 import { validateTodo } from './todo-memory.js';
@@ -47,6 +48,7 @@ function validateJsonTree(value, depth = 0) {
 
 function validateLedger(value, path) {
     requireValid(isRecord(value), path);
+    normalizeSceneState(value.sceneState, value.characters, true);
     optional(value, "time", isText, path);
     if (owns(value, "characters")) {
         requireValid(isRecord(value.characters), `${path}.characters`);
@@ -77,6 +79,10 @@ function validateLedger(value, path) {
 
 function validateStateDelta(value, path, depth = 0, valuePath = []) {
     requireValid(isRecord(value) && depth <= 24, path);
+    if (valuePath.length === 1 && valuePath[0] === 'sceneState') {
+        requireValid(value.t !== 'o', path);
+        if (value.t === 'v') normalizeSceneState(value.v, undefined, true);
+    }
     if (valuePath[0] === 'characters' && valuePath[2] === 'variables') {
         try {
             normalizeVariableAtPath(value.t === 'v' ? value.v : {}, valuePath.slice(3), { strict: true });

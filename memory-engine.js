@@ -1,6 +1,9 @@
 import { normalizeFarHistory, trimFarHistoryFromRound, invalidateFarHistoryRange, mapFarHistoryAfterDeletion, chooseFarHistorySegmentBaseline, buildFarHistoryCommit } from './far-history.js';
 import { parseStoryTime, storyTimeMentions } from './story-clock.js';
-import { buildEvidenceView, containsPublicEvidence } from './evidence-view.js';
+import { buildEvidenceView, containsPublicEvidence, publicEvidenceText } from './evidence-view.js';
+import { normalizeSceneState, journeyLabel } from './scene-journeys.js';
+import { settleScene } from './scene-memory.js';
+export { journeyLabel } from './scene-journeys.js';
 import { buildSourceProvenance } from './source-provenance.js';
 import { buildArchiveStateInstruction, buildLiveArchiveSource, normalizeLiveArchiveSource, getArchiveReadView, planArchiveExtraction, checkArchiveFields } from './live-archive.js';
 import { selectLexicalArchiveCandidates } from './archive-retrieval-index.js';
@@ -128,6 +131,7 @@ export const DEFAULT_SETTINGS = {
     sceneMemory: true,
     scopedLedger: false,
     narrativeMemory: false,
+    clueReminderDays: 3,
     placeMemory: false,
     relationshipMemory: false,
     worldMode: 'off',
@@ -374,7 +378,7 @@ function isPlainObject(value) {
     return Boolean(value) && typeof value === "object" && !Array.isArray(value);
 }
 
-function buildStateDelta(previous, next) {
+function buildStateDelta(previous, next, root = true) {
     if (isPlainObject(previous) && isPlainObject(next)) {
         const patch = {};
         const keys = new Set([...Object.keys(previous), ...Object.keys(next)]);
@@ -388,7 +392,11 @@ function buildStateDelta(previous, next) {
                 patch[key] = { t: "v", v: deepClone(next[key]) };
                 continue;
             }
-            const child = buildStateDelta(previous[key], next[key]);
+            if (root && key === 'sceneState') {
+                if (JSON.stringify(previous[key]) !== JSON.stringify(next[key])) patch[key] = { t: 'v', v: deepClone(next[key]) };
+                continue;
+            }
+            const child = buildStateDelta(previous[key], next[key], false);
             if (child) patch[key] = child;
         }
         return { t: "o", v: patch };
@@ -708,7 +716,7 @@ function restoreConflictingItems(previous, next, conflicts) {
     }
 }
 
-export function applyStateChanges(previous, payload, roundNumber = 0, sourceText) {
+export function applyStateChanges(previous, payload, roundNumber = 0, sourceText, sceneOptions) {
     // Treat model output as untrusted data; never apply arbitrary JSON paths or executable instructions.
     if (payload?.version !== 1 || !Number.isInteger(payload.baseRound) || payload.baseRound < 0 || !isPlainObject(payload.changes)) throw Error('状态变更结构无效');
     const patch = payload.changes;
@@ -783,7 +791,7 @@ export function applyStateChanges(previous, payload, roundNumber = 0, sourceText
         { ...patch, todosAdd: resolveTodoPeople(patch.todosAdd, identityChars) }, roundNumber);
     const ledger = normalizeStateLedger({ ...previous, time: clock.time,
         characters: chars, todosAndPromises: reviewDeadlines(previous, todos, clock) });
-    return reviewBodyChanges(previous, ledger, patch.characters, sourceText);
+    return settleScene(previous, reviewBodyChanges(previous, ledger, patch.characters, sourceText), sourceText, roundNumber, sceneOptions);
 }
 
 // 成长历史只用于账本回看，独立提取和合并归档都只发送当前项。
@@ -820,7 +828,9 @@ export async function extractStateChanges(settings, ledger, turn, options = {}) 
             ], { signal: options.signal });
             payload = parseStateUpdateJson(output);
             if (payload.baseRound !== baseRound) throw Error('状态基准轮次不匹配');
-            next = applyStateChanges(ledger, payload, turn.roundNumber, growthSource(turn));
+            next = applyStateChanges(ledger, payload, turn.roundNumber, growthSource(turn), {
+                primaryName: turn.userName, sceneMemory: settings.sceneMemory, sceneSources: turn.sceneSources,
+            });
             break;
         } catch (error) {
             if (options.signal?.aborted || error?.name === 'AbortError') throw error;
@@ -3421,8 +3431,10 @@ function normalizeStateLedger(value, { preserveLegacyAppearance = false } = {}) 
             }));
         }
     }
+    const sceneState = normalizeSceneState(source.sceneState, characters);
     return {
         time: asString(source.time, "未知时间"),
+        ...(sceneState ? { sceneState } : {}),
         characters,
         todosAndPromises: normalizeTodoList(resolveTodoPeople(source.todosAndPromises, characters)),
     };
@@ -3644,7 +3656,7 @@ function mergeCharacterRecord(previousName, oldInfo, incoming, incomingName, rou
  * wear 重新写出该物品或整套换装（仅限衣物）时解除，见 mergeRemovedItems。角色通过 canonicalName/aliases
  * 做稳定匹配，避免同一人物换称号或昵称后生成重复卡片。
  */
-export function mergeStateLedger(oldLedger, parsedLedger, roundNumber = 0, sourceText, onItemConflict) {
+export function mergeStateLedger(oldLedger, parsedLedger, roundNumber = 0, sourceText, onItemConflict, sceneOptions) {
     const previous = oldLedger && typeof oldLedger === "object" ? oldLedger : {};
     const previousChars = previous.characters && typeof previous.characters === "object"
         ? previous.characters
@@ -3661,11 +3673,11 @@ export function mergeStateLedger(oldLedger, parsedLedger, roundNumber = 0, sourc
     ), clock);
 
     if (!nextChars) {
-        return reviewBodyChanges(previous, {
+        return settleScene(previous, reviewBodyChanges(previous, {
             time: clock.time,
             characters: normalizeStateLedger(previous).characters,
             todosAndPromises: mergedTodos,
-        }, nextChars, sourceText);
+        }, nextChars, sourceText), sourceText, roundNumber, sceneOptions);
     }
 
     const mergedChars = {};
@@ -3729,7 +3741,7 @@ export function mergeStateLedger(oldLedger, parsedLedger, roundNumber = 0, sourc
         restoreConflictingItems(previousChars, ledger.characters, conflicts);
         onItemConflict?.([...conflicts.keys()]);
     }
-    return reviewBodyChanges(previous, ledger, nextChars, sourceText);
+    return settleScene(previous, reviewBodyChanges(previous, ledger, nextChars, sourceText), sourceText, roundNumber, sceneOptions);
 }
 
 function retainExtractedFactIds(changes, previousStore) {
@@ -4190,9 +4202,11 @@ ${dialogueText}
     const previousStateLedger = deepClone(working.stateLedger);
     const stateSource = getStateLedgerAtMessage(working, endMessageId);
     let itemConflicts;
-    const summaryState = parsedStateUpdate ? applyStateChanges(stateInputLedger, parsedStateUpdate, currentRound, growthSource(turnInfo))
+    const sceneOptions = { primaryName: userName, sceneMemory: settings.sceneMemory,
+        sceneSources: turnInfo.sceneSources?.filter(row => !incrementalState || !row.round || row.round > stateBaseRound) };
+    const summaryState = parsedStateUpdate ? applyStateChanges(stateInputLedger, parsedStateUpdate, currentRound, growthSource(turnInfo), sceneOptions)
         : (!summaryOnly && parsed.stateLedger ? mergeStateLedger(stateInputLedger, parsed.stateLedger, currentRound,
-            growthSource(turnInfo), conflicts => { itemConflicts = conflicts; }) : stateSource.ledger);
+            growthSource(turnInfo), conflicts => { itemConflicts = conflicts; }, sceneOptions) : stateSource.ledger);
     const hasStateUpdate = !summaryOnly && Boolean(parsedStateUpdate || parsed.stateLedger);
     const narrativeSource = hasStateUpdate && narrativeEvidence ? buildLiveArchiveSource(parsedStateUpdate || parsed.stateLedger,
         narrativeSettings, { sourceText: narrativeEvidence.text, publicText: narrativeEvidence.publicText,
@@ -4642,14 +4656,18 @@ export function buildInjectedMemoryPrompt(
     });
     const loaded = options.loadedCharacters && new Set(options.loadedCharacters);
     const onScene = new Set(options.sceneCharacters || []);
+    const routes = new Map((options.sceneState?.routes || []).map(route => [route.key, route]));
     const primaryKey = todoViewerId(chars, primaryName);
     const roleplayKeys = new Set((Array.isArray(options.roleplayNames) ? options.roleplayNames : [])
         .map(name => todoViewerId(chars, name)).filter(key => key && Object.hasOwn(chars, key)));
-    const limitedEntries = loaded ? entries.filter(([name, info]) => name === primaryKey || roleplayKeys.has(name) || info.present !== false || loaded.has(name))
+    const limitedEntries = loaded ? entries.filter(([name, info]) => name === primaryKey || roleplayKeys.has(name)
+        || (options.sceneState ? onScene.has(name) : info.present !== false) || loaded.has(name))
         : entries;
     for (const [name, original] of limitedEntries) {
         if (!original) continue;
         const info = { ...original, ...normalizeCharacterItems(original), ...normalizeCharacterAppearance(original) };
+        const route = routes.get(name);
+        const journey = journeyLabel(route, chars);
         const removed = (info.removedItemsLock || []).length > 0
             ? `\n    - 已脱下/摘下记录（防回滚，不是随身道具）: ${info.removedItemsLock.map(formatRemovedItem).join("; ")} [未描写重穿/重戴前严禁视为已穿戴]`
             : "";
@@ -4677,7 +4695,8 @@ export function buildInjectedMemoryPrompt(
             ? `\n    - 别名/称号: ${displayAliases.join("; ")}`
             : "";
         // Only world progression invites offstage development; otherwise the ledger just records absence.
-        const presence = info.present !== false ? ""
+        const presence = options.sceneState ? (onScene.has(name) ? "（当前镜头在场）" : "（当前镜头外）")
+            : info.present !== false ? ""
             : options.worldSimulation ? "（归档时离场，场外活动可继续发展）" : "（暂离场）";
         const characterIdentity = options.includeGrowthIdentity
             ? `\n    - 账本人物键（更新时沿用）: ${identityJson(name)}` : "";
@@ -4686,7 +4705,7 @@ export function buildInjectedMemoryPrompt(
             currentRound: numOr(options.currentRound, numOr(options.snapshotRound, 0)) });
 
         const expanded = `- **【${displayName}】**${presence}${aliasText}${characterIdentity}
-    - 归档时地点: ${info.location || "未知"}${locationSource}
+    - ${journey ? '行程: ' + journey : '归档时地点: ' + (info.location || "未知") + locationSource}
     - 身体状态: ${info.bodyStatus || "未记录"}
     - ${characterActionLabel(info)}: ${info.statusAndAction || "无持续行动"}
     - 归档时穿戴: ${formatWearText(info.wear) || "未记录"}${removed}${inv}${placed}${variables}${view}${addressingText}${growthText}`;
@@ -4695,7 +4714,7 @@ export function buildInjectedMemoryPrompt(
         if (options.compactOffstage && info.present === false && name !== primaryKey && !roleplayKeys.has(name)
             && !options.relatedCharacters?.has(name)) {
             const fields = [
-                info.location && info.location !== '未知位置' && '地点 ' + info.location + locationSource,
+                journey || (info.location && info.location !== '未知位置' && '地点 ' + info.location + locationSource),
                 info.bodyStatus && '身体 ' + info.bodyStatus,
                 info.statusAndAction && characterActionLabel(info) + ' ' + info.statusAndAction,
                 info.wear && '穿戴 ' + formatWearText(info.wear),
@@ -5190,13 +5209,18 @@ export async function backfillExistingChatHistory(
             const msgIdx = lastTurn.idx, roundNumber = lastTurn.round;
             const turnSourceSignature = sourceSignature(msgIdx);
             let mergeFailed = false;
-            const batchMsgs = [], archiveRounds = [];
+            const batchMsgs = [], archiveRounds = [], sceneSources = [];
             for (const turn of group) {
                 const sources = [];
                 archiveRounds.push({ round: turn.round, sources });
                 const read = index => {
                     const raw = readPromptText(index);
                     sources.push(raw);
+                    const item = chatMessages[index];
+                    if (item && !item.is_system && !item.extra?.tool_invocations && !item.extra?.tool_call_id && !item.extra?.suwei_history
+                        && (item.visibility === undefined || item.visibility === 'public')) {
+                        sceneSources.push({ round: turn.round, text: publicEvidenceText(raw, settings), user: item.is_user });
+                    }
                     return cleanMessageText(raw, settings.targetContentTags, settings.customStripTags);
                 };
                 const turnWindow = turn.window, turnParts = [];
@@ -5232,7 +5256,7 @@ export async function backfillExistingChatHistory(
                 const result = await summarizeSingleTurn(settings, memoryData, {
                     roundNumber, startRound: firstTurn.round, endRound: roundNumber,
                     startMessageId: firstTurn.window.startMessageId, endMessageId: msgIdx,
-                    userName: safeUserName, charName: safeCharName, dialogueText, hostContext, archiveRounds,
+                    userName: safeUserName, charName: safeCharName, dialogueText, hostContext, archiveRounds, sceneSources,
                     playerNames: resolveWorldMode(settings) !== 'off' ? playerNamesThrough(chatMessages, safeUserName, msgIdx) : undefined,
                     onRetry: typeof onRetry === "function" ? (attempt, total, error) => onRetry(attempt, total, error, roundNumber) : null,
                     shouldCommit: () => !signal?.aborted && !(typeof shouldAbort === "function" && shouldAbort())
