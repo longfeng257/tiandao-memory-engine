@@ -72,7 +72,31 @@ function encounter(text, { start, end }) {
         || /^(?:重逢|相逢|见面|碰面|好久不见)/.test(after) || /^,?\s*好久不见/.test(text.slice(end));
 }
 
-// Project only presence flags from L0 keyframes and t:o/v/d deltas. No character prose is replayed.
+// The live chain owns its interval, even after L0 backfill. Keep public evidence
+// on the same timeline without replaying the same state twice.
+function presenceTimeline(archive, sync, end) {
+    if (!sync?.base || sync.base.endMessageId > end) return archive;
+    const byEnd = new Map();
+    for (const entry of [sync.base, ...list(sync.entries)]) {
+        if (entry.endMessageId > end) break;
+        byEnd.set(entry.endMessageId, { endMessageId: entry.endMessageId, roundRange: String(entry.round),
+            postStateSnapshot: entry === sync.base ? entry.ledger : entry.postStateSnapshot,
+            postStateDelta: entry.postStateDelta });
+    }
+    const result = [];
+    for (const entry of archive) {
+        if (entry.endMessageId < sync.base.endMessageId) { result.push(entry); continue; }
+        const state = byEnd.get(entry.endMessageId);
+        if (state) {
+            byEnd.delete(entry.endMessageId);
+            result.push({ ...state, text: entry.text, placeNotes: entry.placeNotes });
+        } else result.push({ endMessageId: entry.endMessageId, roundRange: entry.roundRange,
+            text: entry.text, placeNotes: entry.placeNotes });
+    }
+    return result.concat([...byEnd.values()]);
+}
+
+// Project only presence flags from keyframes and t:o/v/d deltas. No character prose is replayed.
 function presenceChanges(entry, previous) {
     const delta = entry.postStateDelta;
     const chars = delta?.t === 'o' ? delta.v?.characters : null;
@@ -84,7 +108,7 @@ function presenceChanges(entry, previous) {
         }
         return flags;
     }
-    if (!previous || delta?.t !== 'o' || chars?.t === 'd') return null;
+    if (!previous || delta.t !== 'o' || chars?.t === 'd') return null;
     if (!chars) return previous;
     if (chars.t !== 'o') return null;
     for (const [name, change] of Object.entries(chars.v || {})) {
@@ -99,9 +123,10 @@ function departures(archive, names, candidates, placesAt) {
     const history = new Map();
     let flags = null;
     for (const entry of archive) {
-        flags = presenceChanges(entry, flags);
+        const state = entry.postStateSnapshot || entry.postStateDelta;
+        if (state) flags = presenceChanges(entry, flags);
         const states = new Map();
-        for (const [name, present] of flags || []) {
+        for (const [name, present] of state && flags || []) {
             const key = uniqueOwner(names, name);
             if (candidates.has(key)) states.set(key, present);
         }
@@ -154,10 +179,11 @@ function publicContext(key, partners, left, archive, names, relationships, place
     return lines;
 }
 
-function reunionNotes({ archive, names, characters, encounters, partners, relationships, placesAt, end }) {
+function reunionNotes({ archive, sync, names, characters, encounters, partners, relationships, placesAt, end }) {
     // A newly archived return can be followed by a pronoun-only reply. Check only the latest
     // one-turn window for an explicit arrival before replaying any older state.
-    for (const entry of archive) {
+    for (const entry of [...archive, ...list(sync?.entries)]) {
+        if (entry.endMessageId > end) continue;
         if (entry.endMessageId < end - 1) continue;
         const changes = entry.postStateDelta?.v?.characters?.v;
         for (const key of partners) {
@@ -168,6 +194,7 @@ function reunionNotes({ archive, names, characters, encounters, partners, relati
         }
     }
     if (!encounters.size) return [];
+    archive = presenceTimeline(archive, sync, end);
     archive.sort((a, b) => a.endMessageId - b.endMessageId);
     const history = departures(archive, names, encounters, placesAt), results = [];
     for (const [key, row] of encounters) {
@@ -248,17 +275,34 @@ function lastSpeakerTerms(rows, names, terms) {
 
 // A place mentioned in a question, plan or recollection can aid retrieval, but
 // only a present ledger location or an actual transition changes delivery scope.
-function transition(text, hit) {
+const reported = /听说|听闻|传闻|据说|提到|谈起|说起|回忆|想起|梦见|曾经|当年|上次|昨[天夜日]|从前|那年|如果|假如|要是|希望|也许|可能|即将|将要|计划|打算|准备|明天|明日|能否|是否|还没|没有|没能|未曾|并未|尚未|不曾|不要|不想|不会|(?:说|问|道)[:：]/;
+const camera = /(?:镜头|视角|画面)(?:切换|切|转|移)(?:至|向|到|回)\s*$/;
+
+function transition(text, hit, names, focus, user, explicitFocus) {
     const before = text.slice(0, hit.start).split(/[。！？!?;；\n]/).at(-1);
     const after = text.slice(hit.end).split(/[。！!;；\n,]/)[0];
+    if (reported.test(before) || /[?？]|的话|之后再|再说/.test(after) || /^(?:吗|么|吧|的消息|的传闻)/.test(after)) return;
+    if (camera.test(before)) return { action: 'cut' };
     const verb = before.match(/(?:离开|走出|告别|撤出|回|回到|返回|来到|走进|抵达|进入|到达|重返|赶到|身处|现在在|正在|站在|留在|位于|^在|我在|我们在|此刻在|就在)了?\s*$/);
-    if (!verb || /听说|听闻|传闻|据说|提到|谈起|说起|回忆|想起|梦见|曾经|当年|上次|如果|假如|要是|希望|也许|可能|即将|将要|计划|打算|准备|明天|明日|能否|是否|还没|没有|没能|未曾|并未|尚未|不曾|不要|不想|不会|[没未不想将要拟别会能](?:再|去|过|曾)?$/.test(before.slice(0, verb.index))
-        || /[?？]|的话|之后再|再说/.test(after) || /^(?:吗|么|吧|的消息|的传闻)/.test(after)) return '';
-    return /^(?:离开|走出|告别|撤出)/.test(verb[0]) ? 'leave' : 'arrive';
+    if (!verb) return;
+    const subject = before.slice(0, verb.index).split(/[,，:]/).at(-1).trim();
+    if (/[没未不想将要拟别会能](?:再|去|过|曾)?$/.test(subject)) return;
+    const named = matches(names, subject).map(item => item.key);
+    const together = /我们|同行|一同|一起|带着|跟着|[和与同]/.test(subject);
+    const first = /^(?:我|我们)|我$/.test(subject) || /^(?:我|我们)在/.test(verb[0]);
+    const pronoun = explicitFocus && /^(?:他|她|此人)(?:正|已|刚|随后|独自|此刻|现在)*$/.test(subject);
+    const owner = pronoun || (first && (!named.length || together)) ? focus : named.length === 1 ? named[0]
+        : named.length && together ? (named.includes(focus) ? focus : named[0])
+        : user && /^(?:随即|随后|接着|然后|终于|直接|独自|现在|此刻|再次|快步|慢慢|一同|一起)*$/.test(subject) ? focus : null;
+    if (!owner) return;
+    return { action: /^(?:离开|走出|告别|撤出)/.test(verb[0]) ? 'leave' : 'arrive',
+        owner, companions: together ? named : [], alone: /独自|一个人|单独/.test(subject) };
 }
 
-function sceneLocations(result, places, locations, archive, rows, settings, end, cacheOwner) {
+function sceneLocations(result, places, locations, archive, rows, settings, end, cacheOwner,
+    { names, primary, characters, present, encounters }) {
     const confirmed = new Set(), current = new Set(), ambiguous = new Set();
+    let focus = primary || '__scene_primary__';
     let atlas;
     if (settings.placeMemory === true && archive.some(entry => entry.placeNotes?.length)) {
         const context = { confirmed };
@@ -285,23 +329,67 @@ function sceneLocations(result, places, locations, archive, rows, settings, end,
         }
     };
     const clear = () => { places.clear(); current.clear(); confirmed.clear(); };
-    const ledger = [...places];
+    const ledger = present.has(primary) && location(characters[primary]?.location) ? [characters[primary].location.trim()] : [...places];
     clear();
     for (const name of ledger) add(atlas && resolvePlace(atlas, name), name);
+    const positions = new Map();
+    const leave = key => { present.delete(key); encounters.delete(key); };
+    const isolate = key => {
+        for (const id of present) if (id !== key) leave(id);
+        if (Object.hasOwn(characters, key)) present.add(key);
+    };
     for (const row of rows) {
-        const text = fold(row.text);
+        const text = fold(row.text).replace(/“[^”]*(?:”|$)|「[^」]*(?:」|$)|『[^』]*(?:』|$)|‘[^’]*(?:’|$)|"[^"]*(?:"|$)/g, '。');
         const known = atlas ? placeMentions(atlas, text) : [];
         const other = matches(locations, text).filter(hit => !known.some(k => hit.start < k.end && hit.end > k.start));
-        for (const hit of [...known, ...other].sort((a, b) => a.start - b.start)) {
-            const action = transition(text, hit);
-            if (!action) continue;
+        const people = matches(names, text).map(hit => ({ ...hit, person: true }));
+        for (const hit of [...people, ...known, ...other].sort((a, b) => a.start - b.start)) {
+            if (hit.person) {
+                const before = text.slice(0, hit.start).split(/[。！？!?;；\n]/).at(-1);
+                if (reported.test(before)) continue;
+                if (camera.test(before) || /切换到$/.test(before) && /^的?视角/.test(text.slice(hit.end))) {
+                    result.viewpoint = focus = hit.key;
+                    isolate(focus);
+                    clear();
+                    const at = positions.get(focus) || characters[focus].location;
+                    if (location(at)) add(atlas && resolvePlace(atlas, at), at);
+                    continue;
+                }
+                const action = encounter(text, hit);
+                if (action === 'left') leave(hit.key);
+                else if (action) { encounters.set(hit.key, row); present.add(hit.key); }
+                continue;
+            }
+            const transitionResult = transition(text, hit, names, focus, row.user, result.viewpoint === focus);
+            if (!transitionResult) continue;
+            const { action, owner, companions, alone } = transitionResult;
             const place = hit.choices ? (hit.choices.size === 1 && hit.choices.values().next().value) : null;
+            if (place === false) continue;
+            const destination = place?.name || hit.key;
+            if (action === 'cut') {
+                result.viewpoint = '';
+                isolate(null);
+                clear();
+                add(place, destination);
+                continue;
+            }
+            const movers = new Set([owner, ...companions]);
+            if (action === 'arrive') for (const key of movers) positions.set(key, destination);
+            if (owner !== focus) {
+                for (const key of movers) {
+                    if (action === 'leave' || !current.has(destination)) leave(key);
+                    else { present.add(key); encounters.set(key, row); }
+                }
+                continue;
+            }
             if (action === 'leave') {
                 if (place ? confirmed.has(place.id) : places.has(hit.key)) clear();
                 continue;
             }
             clear();
             add(place, hit.key);
+            if (alone) isolate(focus);
+            for (const key of companions) present.add(key);
         }
     }
     result.currentPlaces = [...current];
@@ -310,7 +398,7 @@ function sceneLocations(result, places, locations, archive, rows, settings, end,
 
 // The caller supplies the bounded, host-filtered narrative AND the ledger at that same inclusive cutoff.
 // In particular, generationEnd is already reduced for continue/impersonate. Never fall back to memory.stateLedger.
-export function buildSceneContext({ memory, ledger, primaryName, messages, query, generationEnd, settings = {} } = {}) {
+export function buildSceneContext({ memory, ledger, ledgerEnd = -1, primaryName, messages, query, generationEnd, settings = {} } = {}) {
     const end = Number.isSafeInteger(generationEnd) ? generationEnd : -1;
     const result = { query: '', people: [], places: [], loaded: [], reasons: {}, reunions: [] };
     if (end < 0) return Object.defineProperties(result, {
@@ -341,6 +429,7 @@ export function buildSceneContext({ memory, ledger, primaryName, messages, query
         }
     }
     const primary = uniqueOwner(names, primaryName);
+    const present = new Set(partners);
     if (primary) partners.add(primary);
     const enabled = settings.sceneMemory !== false, scoped = settings.scopedLedger === true;
     if (enabled || scoped) {
@@ -356,12 +445,11 @@ export function buildSceneContext({ memory, ledger, primaryName, messages, query
             const body = fold(row.text);
             for (const hit of matches(names, body)) {
                 add(hit.key, row.user ? '用户提及' : '近期正文提及');
-                const action = encounter(body, hit);
-                if (action === 'left') encounters.delete(hit.key);
-                else if (action) encounters.set(hit.key, row);
             }
         }
-        sceneLocations(result, places, locations, archive, rows, settings, end, memory?.archivePool);
+        const newer = rows.filter(row => row.sourceIndex === undefined || row.sourceIndex > ledgerEnd);
+        sceneLocations(result, places, locations, archive, newer, settings, end, memory?.archivePool,
+            { names, primary, characters, present, encounters });
         for (const { key, word } of matches(items, text)) {
             add(key, '正文提及关联物品');
             terms.add(word);
@@ -373,7 +461,8 @@ export function buildSceneContext({ memory, ledger, primaryName, messages, query
             for (const id of [from.id, to.id]) if (Object.hasOwn(characters, id)) add(id, '公开关系话题');
         }
         if (enabled) {
-            result.reunions = reunionNotes({ archive, names, characters, encounters, partners, relationships, placesAt, end });
+            result.reunions = reunionNotes({ archive, sync: memory?.stateSync, names, characters, encounters,
+                partners, relationships, placesAt, end }).filter(hit => present.has(hit.key));
             for (const { key } of result.reunions) reasons.set(key, '重逢 · 历史离场后再见');
             const context = [...people].map(key => characterDisplayName(key, characters[key])).filter(usableName);
             const userText = fold(result.query);
@@ -385,6 +474,7 @@ export function buildSceneContext({ memory, ledger, primaryName, messages, query
     }
     result.people = [...people];
     result.places = [...places];
+    result.present = [...present];
     result.loaded = scoped ? keys.filter(key => people.has(key) || key === primary) : keys;
     for (const key of result.loaded) if (!reasons.has(key)) reasons.set(key, key === primary ? '主视角' : '完整账本');
     result.reasons = Object.fromEntries(reasons);

@@ -276,6 +276,21 @@ export function characterDisplayName(key, info = {}) {
     return text(info?.canonicalName, 200) || String(key || '');
 }
 
+// A reference is weaker than an explicit ledger update. Shared names must not
+// select an owner, even when one of the spellings is another person's key.
+export function characterNameIndex(characters) {
+    const names = new Map();
+    for (const [id, info] of Object.entries(characters || {})) {
+        if (!info || typeof info !== 'object') continue;
+        for (const name of [id, info.canonicalName, ...(Array.isArray(info.aliases) ? info.aliases : [])]) {
+            if (typeof name !== 'string' || !name.trim() || (name !== id && isGenericCharacterAlias(name))) continue;
+            const key = name.trim().normalize('NFKC').toLowerCase();
+            names.set(key, names.has(key) && names.get(key) !== id ? null : id);
+        }
+    }
+    return names;
+}
+
 export function shouldTrackCharacter(name, info = {}, { existing = false } = {}) {
     if (!object(info)) return false;
     if (info.importance === 'incidental') return false;

@@ -1,42 +1,40 @@
-# 溯微档案分区与人物状态交接（2026-12-26）
-
-工作区为 `C:\Users\86198\Desktop\AI\溯微`，本地 `main` 基线 `402e12d`。上个窗口在全量测试失败后中断。本次已核实该窗口的两项原始需求并完成本地实现和验收。工作树仍未提交。2026-12-25 旧交接对应已入基线的另一批任务，原文保存在本机 `.zcode/HANDOFF-2026-12-25.md`。
+# 溯微交接 · 剧情连续性与离场人物支线（2026-12-26）
 
 ## 1. 当前总目标与验收标准
 
-精简脉络并独立展示势力和人物视图，让不同卡片明示的人物数值在长期离场、换称呼、保存重载和剧情回滚后仍正确，支持按楼层只读查看 MVU 变量，分区操作和聊天数据相互隔离且全量测试通过。
+按场景加载人物和离场 NPC 自主生活可以同时启用。三种状态更新方式都能复查有依据的独立事务，遵守审阅与传播边界。物品、分镜、插叙、人物身份、重逢和提示预算以实际生成提示、保存的账本、历史截止、回滚和自动化回归为验收依据。
+
+本轮已完成原交接 P0-1～P0-4、P1、P2 的本地修复与回归。工作区为 `C:\Users\86198\Desktop\AI\溯微`，HEAD 为 `cc4409b`。本地 `main` 比已记录的 `origin/main`（`402e12d`）领先一个提交。本轮接手时已有 13 个文件被修改，已在其基础上继续完善。下列变更留在工作区，未暂存、提交或推送。未联网刷新远端。
 
 ## 2. 已完成改动清单
 
-下列清单涵盖中断窗口与本次续作的累计改动。
-
-- `archive-insights.js` 的 `insightCategories`、`chronicle` 合并自然篇章、已采纳的世界大事和地方大事，普通势力资料由独立分区展示。`narrative-view.js` 的 `renderNarrativeView`、`narrativeCards`、`categorySelect`、`personSelect` 隔离可见分类、翻页和人物选择器，按经历主人及唯一别名归组。旧 L0 脉络有记录才显示入口。
-- `index.js` 的 `renderArchiveSection`、`renderFactionArchive`、`renderNarrativeArchive`、`renderCharacterArchive`、`bindWorldArchiveUI`、`bindSettingsUI` 处理分区、搜索、翻页、关系图聚焦、人物选择与切换聊天。总览跳转重置到人物账本。`buildLedgerHtml`、`buildCharacterVariablesHtml`、`buildCharacterRelationships` 展示普通变量和关系数值，`ledgerChanges` 仅比较变动的子键，键名与内容均转义。
-- `widget-template.js` 的 `buildWidgetMarkup` 和 `style.css` 新增势力书签、人物视图、状态变量折叠区与 MVU 只读入口，修正设置页路径。`README.md` 说明使用、类型、限制及只读边界。
-- 新文件 `state-variables.js` 的 `normalizeStateVariables`、`normalizeVariableAtPath`、`mergeStateVariables`、`stateVariableRows` 处理嵌套 JSON、显式删除、原型字段防护及逐项展示。`character-memory.js` 的 `normalizeCharacterMemory`、`shouldTrackCharacter` 保留变量，兼容旧档。`state-protocol.js` 的 `STATE_VARIABLE_RULE`、`buildStateUpdateInstruction` 和 `memory-engine.js` 的 `summarizeSingleTurn` 给三种模式统一变量规则。
-- `memory-engine.js` 的 `applyStateChanges`、`mergeCharacterRecord`、`buildStateDelta`、`storedObjectEntries`、`sanitizeBoundedJsonValue`、`sanitizeStateDelta` 处理变化合并、旧值保留及无损回放。`buildInjectedMemoryPrompt`、`buildNarrativeStoryView` 携带账本变量。`extraction-context.js` 的 `extractionContext` 在按需加载时只为关联人物携带完整变量。`memory-backup.js` 的 `validateStateDelta` 分别核对删除及新增，变量快照复用人物校验。
-- 新文件 `mvu-reader.js` 的 `bindMvuReader`、`readMvuMessage`、`mvuRows` 经酒馆助手或 MVU 的消息变量接口读取最近可用回复，支持原路径、旧式数值元组、筛选、刷新和聊天切换。读取结果仅在本地展示。
-- `tests/state-sync.test.mjs`、`tests/extraction-context.test.mjs`、`tests/long-term-ui.test.mjs`、`tests/narrative-view.test.mjs`、`tests/ui-structure.test.mjs` 和新增 `tests/mvu-reader.test.mjs` 覆盖状态、回放、备份、分区、转义、取值和隔离。`tests/fixtures/widget-preview.html` 与 `tools/preview-server.mjs` 增加虚构逐轮资料及新模块白名单。
+- **P0-1　场外事务**　`extraction-context.js` 的 `worldExtractionProjection` 和 `WORLD_EXTRACTION_RULE`、`memory-engine.js` 的 `extractStateChanges` 与 `summarizeSingleTurn`、`index.js` 的 `enqueueLiveStateUpdates` 共用区间开始时点的世界人物基准和支线提示。独立逐轮带入截止前档案，保留最新回复资格与各类档案的补缺语义。
+- `world-story.js` 的 `worldStoryBaseline`、`worldStoryHints`、`usableTrigger` 和 `scenePriority`，`history-builder.js` 的 `buildChatHistoryReplacement`，`live-archive.js` 的 `normalizeNotes`。按可比期限选择离场事务，限制单人事项与背景长度。正文状态块只补充公开行动和玩家已知待办，不能从可见后果推导私人目标。过滤明确无效的触发语句，同次写入对同一人物、线程和触发引文去重，严重程度不一致时保留重大版本。
+- **P0-2　物品**　`memory-engine.js` 的 `itemOwnershipIndex`、`itemOwnershipConflicts`、`restoreConflictingItems`、`applyStateChanges`、`mergeStateLedger`。完整账本发生归属冲突时，只恢复对应实物及原栏位，保留其他有效更新。`index.js` 的总结与重总结路径提示核对。增量冲突仍整批拒绝。
+- **P0-3、P1　场景和重逢**　`scene-memory.js` 的 `transition`、`sceneLocations`、`buildSceneContext`、`presenceTimeline`、`reunionNotes`。仅使用快照后的明确动作临时修正地点、参与者和切镜视角，区分检索词与实际出入。`history-builder.js` 用同一参与者名单判断收件人、伏笔与物品。逐轮快照／增量和 L0 重叠时只重放一次出入状态，公开经历另验。
+- **P0-4、P1　时序、知情与身份**　`narrative-memory.js` 的 `currentNarrativeRecord`、`stateHasEvidence`、`accessible`、`linkIndex`、`relevantGroups`；`archive-insights.js`、`narrative-view.js` 和 `memory-engine.js` 的焦点、卡片、提示和检索共用当前记录。保留楼层历史，区分发生与获知时间，阻止明确反向结论。仅有唯一授权及本人知情证据才可召回保密经历。
+- `character-memory.js` 的 `characterNameIndex`、`state-variables.js` 的 `mergeStateVariables`、`memory-engine.js` 的 `mergeCharacterRecord`。唯一账本名、本名和别名参与伏笔与关系变量解析。只归并 `variables.relationships` 下的直接人物键，保留普通路径、含点键、0、false 和 null。删除最后一个字段会清理空父对象。
+- `memory-engine.js` 的 `characterActionLabel`、`buildNarrativeStoryView` 及账本合并和规范化，`index.js` 的人物卡，`ledger-cleanup.js`、`memory-cleanup.js`、`memory-backup.js` 的行动轮次校验。可选 `actionRound` 记录行动依据轮次。离场旧档缺少此值时只标注上次在场或时点未记。
+- **P2　预算**　`memory-engine.js` 的 `buildInjectedMemoryPrompt` 和 `history-builder.js` 的 `buildChatHistoryReplacement` 在已知软预算紧张时，先消除无关离场人物的重复标签与空占位，再重新计算可注入内容。保留人物选择和变量值。`index.js` 的预览列出命中、注入、省略、主要人物及变量占用。`README.md` 说明通道差异、触发、物品、时序和预算。
+- **测试**　新增 `tests/story-continuity.test.mjs`，仍为未跟踪文件，后续提交请记得包含。更新 `tests/extraction-context.test.mjs`、`tests/narrative-memory.test.mjs`、`tests/scene-memory.test.mjs`、`tests/state-sync.test.mjs`、`tests/world-evolution.test.mjs`、`tests/world-story.test.mjs`。本文件 `HANDOFF.md` 记录实际进度。
 
 ## 3. 已运行验证与真实结果
 
-- 接手时运行 `npm test`，1,570 项中 1 项失败，原报错为 `TypeError [Error]: list.querySelector is not a function`，位于 `tests/long-term-ui.test.mjs:124`。已改为独立控件 ID 并从真正的势力分区验证。中途三个断言失败分别涉及标题分隔符、缺少主人名的无效经历样本、过时设置入口，已校正并复跑。
-- 额外复现一次同轮删 175 键、加 175 键时备份报 `stateSync.entries[1].postStateDelta.variables：状态变量字段数量 格式无效`，回放仅剩 81 键。已修复，并通过 256 键整批替换回归。另通过人物离场 40 轮后用别名重返、保留 0 和 false、历史截止、回滚与备份恢复测试。
-- Node.js v24.22.3。最后一次 `npm run check` 通过 114 个 JS/MJS 文件，`npm test` 通过 1,581 项，失败、取消、跳过均为 0。`git diff --check` 退出 0。日志为 `.zcode/continuation-final-check.log` 和 `.zcode/continuation-final-test.log`。Git 偶尔警告用户全局 ignore 无读取权限，未影响工作区检查。
-- `node tools/preview-server.mjs` 启动后在本地浏览器实测人物四视图、林舟个人经历、关系图点选旅人、个人时间线 12 项翻到第 2 页、换人重置为 6 项第 1 页、世界脉络 6 项、势力编辑后恢复点从 0 到 1。第 27 楼模拟 MVU 的 3 项可筛为 1 项，换聊天后旧值及关键词清空，势力为 0 项。页面无重复 ID，未见控制台错误。已停止预览服务。
-- 当前无已知失败测试。没有调用真实酒馆、付费模型或真实 MVU 卡片。
+- Node.js v24.22.3。接手时 `npm test` 共 1,590 项，1 项失败。原错误为 `TypeError: Cannot read properties of undefined (reading 'relationships')`。删除最后一个变量后空父对象按既有合同清理，已修正断言，并验证旧对象不被修改。
+- 最终 `npm run check` 通过 115 个 JS/MJS 文件；`npm test` 1,603 项全部通过，失败、取消、跳过均为 0。`git diff --check` 通过，新增测试文件也单独检查了空白。日志在被 Git 忽略的 `.zcode/resume-final-check.log`、`.zcode/resume-final.log`。
+- `node .zcode/continuity-scope-cc4409b.mjs` 复测私密修船交期。按场景开和关两组，三种路径均有许沧澜、芦荻港、修补旧船。后台两种请求有交期，正文不含未授权交期。公开交期、隐藏动机、审阅、重放和回滚由新增正式测试断言。
+- 修复前的 `.zcode/continuity-review-cc4409b.mjs` 预设反向证据能写入，运行到该处会报 `actual: ['narrativeNotes'], expected: []`。原脚本保留；本机另用 `node .zcode/dec26-verified.mjs` 按新预期检查，结果见 `.zcode/resume-cases.log`。1 名玩家加 30 位离场配角、每人 20 个变量、宿主容量 8,192、软目标 5,324 的样例，接手时全量约 6,401，修复后约 4,416，按场景约 1,313。保存人数均为 31，世界说明与线索均保留。估算不含完整预设。
+- `npm run benchmark:memory-views` 在 2,000 条合成 L0 上运行成功，地点、关系、世界记录与当前线程的五次中位耗时分别约 47.54、7.89、9.67 毫秒。仅作本机参考。当前无已知失败的正式测试。
 
 ## 4. 未完成事项与下一步第一条指令
 
-本轮本地需求已验收。若有后续反馈或需要实卡联调，按顺序继续。
-
-1. 先运行 `git status --short --branch` 和 `git diff --stat`。保留未提交改动，尤其不要漏掉未跟踪的 `state-variables.js`、`mvu-reader.js` 和 `tests/mvu-reader.test.mjs`。
-2. 可运行 `node tools/preview-server.mjs` 打开 `http://127.0.0.1:17851/` 复测。实卡联调需核对原始状态栏是否被预设过滤、实际宿主暴露的消息变量接口和卡片结算时点。若要将某张 MVU 卡的字段写回账本，先确认具体人物映射和哪些字段允许进入模型。
-3. 后续改动后重跑 `npm run check`、`npm test`、`git diff --check`。用户尚未要求提交、推送或发布。
+1. 若继续此批修改，先执行 `git status --short --branch`，核对上述改动和新增测试，再执行 `node --test tests/story-continuity.test.mjs`。无需重新实现已通过的项目。
+2. 当前验证使用合成聊天和固定模型响应，尚未接入真实酒馆、付费模型、MVU 或真实存档。如后续安排实机验收，可用独立测试聊天对照三种模式的交期、保密、审阅、切换回复与删楼回退。不要动用户的真实聊天。
+3. 用户未要求提交、推送或发布。后续若获授权提交，先复跑 `npm run check`、`npm test`、`git diff --check` 并检查新增测试文件。
 
 ## 5. 关键约束与已排雷结论
 
-- 遵循 `AGENTS.md` 的 78～80 轮和上下文交接规范。工作树已有的 `AGENTS.md` 改动和旧方案 `docs/live-archives-and-durable-facts-plan.md` 保持原样，切勿按旧方案替换当前分支。
-- 普通变量由现有状态更新请求提取，可能进入后续模型提示。离场、遗漏或空对象都不能抹掉旧值。只通过 `variablesRemove` 删除，字面键名含点号时用分段数组。不得复用普通增量的 100 项数组截断和 200 键限制。
-- MVU 只读取指定消息的 `stat_data`，不求值脚本、不回退到别的聊天或旧楼、不写回卡片或模型。未提供接口时隐藏入口，未完成结算时可手动刷新。不同卡片的身份、私密性与字段含义不能仅凭键名推定。
-- 旧 L0 脉络与逐轮来源分开，旧档仍可在原入口查阅。私密经历保留原知情范围。未修改用户真实存档、聊天正文、模型或 Git 全局设置。
+- 遵守根目录 `AGENTS.md` 的 78～80 轮或约 180K～200K 输入交接约定。Git 全局 ignore 的偶发权限警告不影响本地检查。不要改全局代理、关 TLS 或强推。
+- 场景推断是临时的。明确过时、假设、否定、引语与切镜的识别依赖规则，不能保证理解所有自然语言。模型仍需判断真实因果、行动结果与知情范围。正文模式没有安全来源时不推演秘密事项，不放宽 `isTodoKnown` 或角色授权。
+- 继续保留玩家不参与的独立支线范围、有效空数组去重、缺失或校验失败补缺、历史截止与审阅决策。不要为此增加付费请求。不要把真实时间、轮数或本地预览当剧情触发。
+- 未加载人物仍留在完整存档。MVU 只读，不复制整份变量。预算估算不等于宿主最终用量。遇到只能靠模型推断的边界，在独立合成样例中先验证提示和存档。

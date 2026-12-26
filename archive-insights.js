@@ -1,7 +1,7 @@
 // Player-facing projections only. Rebuild from the supplied chat on each render.
 import { characterDisplayName, GROWTH_DIMENSIONS, normalizeGrowth } from './character-memory.js';
 import { applyStateDelta, getStateLedgerCursor, ledgerItemIdentity, parseRoundRange } from './memory-engine.js';
-import { narrativeGroups, stateHasEvidence } from './narrative-memory.js';
+import { currentNarrativeRecord, narrativeGroups, stateHasEvidence } from './narrative-memory.js';
 import { buildPlaceAtlas, placeEventText, PLACE_KINDS } from './place-memory.js';
 import { buildRelationshipIndex, RELATION_KINDS } from './relationship-memory.js';
 import { isTodoActive, normalizeTodoList } from './todo-memory.js';
@@ -85,7 +85,7 @@ function focus(memory, scene, index, atlas, groups, world) {
     const here = Object.keys(chars).filter(id => chars[id].present === true);
     const nearby = new Set(scene?.people || here);
     const places = [...new Set(scene?.places?.length ? scene.places : here.map(id => chars[id].location).filter(Boolean))];
-    const active = groups.map(group => group.records.at(-1)).filter(r => !['resolved', 'ended'].includes(r.note.status))
+    const active = groups.map(group => currentNarrativeRecord(group.records)).filter(r => !['resolved', 'ended'].includes(r.note.status))
         .sort((a, b) => b.endMessageId - a.endMessageId);
     const sceneRows = active.filter(r => r.note.kind === 'chapter').map(r => prefix(join(r.note.name, r.note.topic), noteRow(r)));
     const cards = [];
@@ -346,7 +346,7 @@ function checks(memory, index, atlas, world, groups) {
 
     for (const group of groups) for (const record of group.records) {
         const note = record.note;
-        if (note.visibility === 'public' && !stateHasEvidence(note.state, note.evidence)) {
+        if (note.visibility === 'public' && !stateHasEvidence(note.state, note.evidence, note.name)) {
             cards.push(card('公开结论待核', join(kinds[note.kind], note.name, note.topic, round(record.roundRange)),
                 note.state));
         }

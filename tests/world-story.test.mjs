@@ -80,6 +80,34 @@ test('world prompt injects adopted observable effects only and respects disabled
     assert.equal(build(5, 'review', 'continue').messages.at(-1).mes, story[5].mes);
 });
 
+test('scoped main prompts receive only the public offstage projection for world simulation', () => {
+    const memory = createEmptyMemoryData();
+    memory.stateLedger = {
+        time: '第3天',
+        characters: {
+            阿青: { present: true, location: '客栈' },
+            许沧澜: { present: false, canonicalName: '许沧澜', aliases: ['船匠'], location: '芦荻港',
+                statusAndAction: '修补旧船', inventory: ['铜锤：随身'], viewTarget: '私下密信内容' },
+        },
+        todosAndPromises: [
+            { id: 'public', text: '第4天交付渡船', ownerId: '许沧澜', awareIds: ['阿青'], due: '第4天' },
+            { id: 'private', text: '私下调查船主', ownerId: '许沧澜', due: '第5天' },
+        ],
+    };
+    const chat = [
+        { is_user: true, mes: '我留在客栈。', index: 0 },
+        { is_user: false, mes: '继续。', index: 1 },
+        { is_user: true, mes: '然后呢？', index: 2 },
+    ];
+    const plan = buildChatHistoryReplacement(memory, chat, chat, {
+        ...settings, scopedLedger: true, sceneMemory: true, worldMode: 'review', stateUpdateMode: 'main_response', autoHideOldMessages: false,
+    }, [], '阿青', { generationType: 'normal' });
+    assert.match(plan.text, /世界人物基准/);
+    assert.match(plan.text, /修补旧船/);
+    assert.match(plan.text, /第4天交付渡船/);
+    assert.doesNotMatch(plan.text, /私下调查船主|铜锤：随身|私下密信内容/);
+});
+
 test('world sources and dated decisions survive backup, deletion remapping and source deletion', () => {
     const memory = createEmptyMemoryData(), story = chat(4);
     memory.archivePool = [entry(2, [note()]), entry(3, [], { worldDecisions: [{ id: 'progress', decision: 'accepted', atMessageId: 7 }] })];

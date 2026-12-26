@@ -15,6 +15,7 @@ import {
     calculateRoundForMessageIndex,
     retrieveRelevantArchivedMemories,
     buildInjectedMemoryPrompt,
+    characterActionLabel,
     estimatePromptTokens,
     mergeEditedMemoryWithEmbeddings,
     backfillExistingChatHistory,
@@ -1567,11 +1568,17 @@ function renderInjectionPreview() {
             + (preview.budget?.source === 'host contextSize'
                 ? " · 自适应软目标 " + preview.budget.limitTokens + "tk（宿主容量估算）"
                 : " · 上下文容量未知，本次未自动省略记忆")
+            + (preview.budget?.compactTokensSaved ? ' · 离场简表节省约 ' + preview.budget.compactTokensSaved + 'tk' : '')
+            + (preview.characterCosts?.length ? ' · 人物占用前 3 项（含变量）' + [...preview.characterCosts]
+                .sort((a, b) => b.tokens - a.tokens).slice(0, 3)
+                .map(item => item.name + ' ~' + item.tokens + 'tk，变量 ~' + item.variableTokens + 'tk').join('、') : '')
+            + (preview.selection?.length ? ' · 已注入 ' + preview.selection.filter(item => item.injected)
+                .map(item => item.kind + (item.roundRange ? ' 第 ' + item.roundRange + ' 轮' : '')).join('、') : '')
             + (preview.omitted?.length ? " · 预算省略：" + preview.omitted.map(item =>
                 item.kind + (item.roundRange ? ' 第 ' + item.roundRange + ' 轮' : '')).join('、') : '')
             + (preview.budget?.overflowTokens > 0 ? " · 原文/必要内容超软目标 " + preview.budget.overflowTokens + "tk，未裁剪原文" : '')
             + (preview.sceneSummary ? ' · ' + preview.sceneSummary : '')
-            + (preview.retrieval?.length ? " · 召回：" + preview.retrieval.map(item => "第 " + item.roundRange + " 轮（" + item.reason + "）").join("；") : "")
+            + (preview.retrieval?.length ? " · 召回命中：" + preview.retrieval.map(item => "第 " + item.roundRange + " 轮（" + item.reason + "）").join("；") : "")
         : "聊天记录区块预览，不含角色卡与其他预设，查看不调用 API。";
     const copy = document.getElementById("tiandao_injection_copy");
     if (copy) copy.disabled = !preview;
@@ -1775,6 +1782,10 @@ async function resummarizeRoundInPlace(
         signal,
     });
     if (!replacement) return false;
+    if (replacement.itemConflicts) {
+        updateStatusBar('物品归属冲突，已保留原记录，请核对：' + replacement.itemConflicts.join('、'), true);
+        delete replacement.itemConflicts;
+    }
     delete replacement.mergeStatus;
     // Rebuilding an unchanged range with extraction off keeps its original, still-verifiable notes.
     if (!settings.placeMemory && target?.placeNotes && target.startMessageId === groupStartMessageId
@@ -2457,6 +2468,8 @@ function enqueueLiveStateUpdates(chat, upToIndex, options = {}) {
             stateChatToken = markSummaryChat(chatKey);
             let next;
             const priorArchive = getArchiveReadView(memory, cursor.endMessageId);
+            const allowWorldSimulation = target.idx === getCachedRoundIndex(chat, settings.includeNativeHidden).aiTurns.at(-1)?.idx
+                && upToIndex === chat.length - 1;
             const registeredFactions = [...new Set(priorArchive.flatMap(entry => entry.narrativeNotes || [])
                 .filter(note => note.kind === 'faction' && note.visibility === 'public').map(note => note.name))];
             if (mode === "main_response") {
@@ -2478,16 +2491,14 @@ function enqueueLiveStateUpdates(chat, upToIndex, options = {}) {
                     startMessageId: cursor.endMessageId + 1, endMessageId: target.idx,
                     roundRange: startRound === endRound ? String(endRound) : `${startRound}-${endRound}`,
                     signature: recoveryChatSignature(chat.slice(baseIndex + 1, target.idx + 1)),
-                    allowWorldSimulation: target.idx === getCachedRoundIndex(chat, settings.includeNativeHidden).aiTurns.at(-1)?.idx
-                        && upToIndex === chat.length - 1,
+                    allowWorldSimulation,
                     factions: registeredFactions, storyTime: next.time });
             } else {
                 const input = await buildL0GroupSummaryInput(chat, pending, settings, ctx);
                 if (!input) return;
                 const extraction = await extractStateChanges(settings, memory.stateLedger, { ...input, roundNumber: target.round }, {
                     baseRound: cursor.round, signal, includeArchive: true,
-                    allowWorldSimulation: target.idx === getCachedRoundIndex(chat, settings.includeNativeHidden).aiTurns.at(-1)?.idx
-                        && upToIndex === chat.length - 1,
+                    allowWorldSimulation, priorArchive,
                     factions: registeredFactions,
                 });
                 next = extraction.ledger;
@@ -2849,7 +2860,9 @@ async function processSingleAiTurn(targetMessageId, isManual = false, options = 
                 ? `第 ${roundRange} 轮摘要已保存，但长期事实提取失败：${result.factError || '请在「档案 → 事实」重试提取'}`
                 : result.mergeStatus === 'failed' || result.mergeStatus === 'deferred'
                     ? `⚠️ 第 ${roundRange} 轮 L0 已保存，高层合并待重试`
-                    : `✅ 第 ${roundRange} 轮已归档为 L0`, result.factStatus === 'failed');
+                    : result.itemConflicts
+                        ? `第 ${roundRange} 轮已归档，物品归属冲突，保留原记录，请核对：${result.itemConflicts.join('、')}`
+                        : `✅ 第 ${roundRange} 轮已归档为 L0`, result.factStatus === 'failed' || Boolean(result.itemConflicts));
         }
         return result.mergeStatus === 'failed' ? { archived: true, mergeFailed: true } : true;
     } catch (err) {
@@ -6222,7 +6235,7 @@ function buildLedgerHtml(memoryData, freshness = getLedgerFreshness(memoryData),
                 + escapeHTML([note.occurredAt || note.time, note.location, note.activity].filter(Boolean).join(' · '))
                 + archiveRecordActions('worldNotes', record) + '</div>';
         }).join('');
-        const actionLabel = away ? '最后记录的行动' : '当前行动';
+        const actionLabel = characterActionLabel(info);
         const initial = escapeHTML(Array.from(String(displayName || "?"))[0] || "?");
         const selected = visibleSelection === name;
         const key = `${chatKey}::${name}`;

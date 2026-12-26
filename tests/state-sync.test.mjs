@@ -68,6 +68,45 @@ test('generic state variables merge nested changes without replacing sibling fie
     assert.match(buildStateUpdateInstruction(0), /variablesRemove/);
 });
 
+test('relationship variable targets resolve canonical names and aliases to one ledger key', () => {
+    const previous = {
+        time: '第1天',
+        characters: {
+            阿青: { present: true, variables: { relationships: { 白衣客: { 信任: 70 } } } },
+            白衣客: { present: false, canonicalName: '沈舟', aliases: ['阿舟'] },
+        },
+        todosAndPromises: [],
+    };
+    const updated = applyStateChanges(previous, patch({ characters: {
+        阿青: { variables: { relationships: { 沈舟: { 信任: 15 } } } },
+    } }), 2);
+    assert.deepEqual(updated.characters.阿青.variables.relationships, { 白衣客: { 信任: 15 } });
+    const removed = applyStateChanges(updated, patch({ characters: {
+        阿青: { variablesRemove: ['relationships.阿舟.信任'] },
+    } }), 3);
+    assert.equal(removed.characters.阿青.variables, undefined, '删除最后一个变量后应清理空的父对象');
+    assert.equal(updated.characters.阿青.variables.relationships.白衣客.信任, 15);
+});
+
+test('关系数值只归并唯一目标，保留字面路径和嵌套值，回滚恢复旧称', () => {
+    const memory = createEmptyMemoryData();
+    const variables = { relationships: { 阿舟: { 记录: { 信任: 70, 敌对: false } } }, '普通.阿舟': null };
+    memory.stateLedger.characters = { 阿青: { variables }, '白.衣客': { canonicalName: '沈舟', aliases: ['阿舟', '老友'] },
+        另一人: { aliases: ['老友'] } };
+    const changes = { characters: { 阿青: { variables: { relationships: { 沈舟: { 记录: { 信任: 0 } }, 老友: 3 } } } } };
+    const expected = { relationships: { '白.衣客': { 记录: { 信任: 0, 敌对: false } }, 老友: 3 }, '普通.阿舟': null };
+    assert.deepEqual(mergeStateLedger(memory.stateLedger, changes, 1).characters.阿青.variables, expected);
+    advance(memory, 1, changes);
+    assert.deepEqual(memory.stateLedger.characters.阿青.variables, expected);
+    advance(memory, 2, { characters: { 阿青: { variablesRemove: ['relationships.阿舟.记录.信任', ['普通.阿舟']] } } });
+    assert.deepEqual(memory.stateLedger.characters.阿青.variables, { relationships: { '白.衣客': { 记录: { 敌对: false } }, 老友: 3 } });
+    assert.deepEqual(getStateLedgerAtMessage(memory, 1).ledger.characters.阿青.variables, expected);
+    assert.deepEqual(getStateLedgerAtMessage(memory, -1).ledger.characters.阿青.variables, variables);
+    assert.throws(() => mergeStateLedger(memory.stateLedger, { characters: {
+        阿青: { variables: JSON.parse('{"relationships":{"__proto__":{}}}') },
+    } }), /字段名无效/);
+});
+
 test('离场四十轮后按唯一别名更新状态，备份、增量回放及回滚保留旧值和类型', () => {
     const memory = fixture();
     ensureLiveStateStorage(memory);
@@ -234,6 +273,54 @@ test('an item transfer updates both holders and an unrelated character remains i
     assert.deepEqual(next.characters.甲.inventory, []);
     assert.deepEqual(next.characters.乙.inventory, ['信件', '铜钥匙']);
     assert.equal(next.characters.乙.location, '城门');
+});
+
+test('default summaries keep the previous owner on an add-only transfer and save unrelated changes', async t => {
+    const memory = createEmptyMemoryData();
+    memory.stateLedger = {
+        time: '第1天',
+        characters: {
+            阿青: { present: true, inventory: ['铜印：随身'] },
+            白衣客: { present: true, inventory: [] },
+        },
+        todosAndPromises: [],
+    };
+    t.mock.method(globalThis, 'fetch', async () => new Response(JSON.stringify({ choices: [{ message: { content: JSON.stringify({
+        l0_summary: '阿青将铜印交给白衣客。', keywords: ['铜印'], stateLedger: {
+            characters: { 白衣客: { inventory: ['铜印：随身', '书信'], variables: { 体力: 20 } } },
+        },
+    }) } }] })));
+    const result = await summarizeSingleTurn({ ...SETTINGS, stateUpdateMode: 'with_summary' }, memory, {
+        roundNumber: 1, startRound: 1, endRound: 1, startMessageId: 0, endMessageId: 1,
+        userName: '阿青', dialogueText: '阿青将铜印交给白衣客。', shouldCommit: () => true,
+    });
+    assert.deepEqual(result.itemConflicts, ['铜印']);
+    assert.equal(memory.archivePool.length, 1);
+    assert.equal(memory.archivePool[0].postStateSnapshot.characters.白衣客.variables.体力, 20);
+    assert.deepEqual(memory.stateLedger.characters.阿青.inventory, ['铜印：随身']);
+    assert.deepEqual(memory.stateLedger.characters.白衣客.inventory, ['书信']);
+});
+
+test('default summaries accept a paired transfer and keep one physical owner', () => {
+    const previous = {
+        time: '第1天',
+        characters: {
+            阿青: { present: true, inventory: ['铜印：随身'] },
+            白衣客: { present: true, inventory: [] },
+        },
+        todosAndPromises: [],
+    };
+    const next = mergeStateLedger(previous, { characters: {
+        阿青: { inventory: [] }, 白衣客: { inventory: ['铜印：随身'] },
+    } }, 1);
+    assert.deepEqual(next.characters.阿青.inventory, []);
+    assert.deepEqual(next.characters.白衣客.inventory, ['铜印：随身']);
+    previous.characters.阿青.inventory.push('原有书信');
+    const incomplete = mergeStateLedger(previous, { characters: {
+        白衣客: { inventory: ['铜印：随身'] },
+    } }, 1);
+    assert.deepEqual(incomplete.characters.阿青.inventory, ['铜印：随身', '原有书信']);
+    assert.deepEqual(incomplete.characters.白衣客.inventory, []);
 });
 
 test('cross-character item ownership rejects add-only duplicates and incomplete transfers atomically', () => {

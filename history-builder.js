@@ -3,7 +3,7 @@ import { normalizeFarHistory } from './far-history.js';
 import { getActiveFacts } from './long-term-memory.js';
 import { formatPlaceHit, recallPlaces } from './place-memory.js';
 import { RELATION_KINDS, recallRelationships } from './relationship-memory.js';
-import { resolveWorldMode, worldProgressForPrompt, worldDirectorPrompt, filterWorldArchive, playerNamesThrough } from './world-story.js';
+import { resolveWorldMode, worldProgressForPrompt, worldDirectorPrompt, worldStoryBaseline, filterWorldArchive, playerNamesThrough } from './world-story.js';
 import { cachedBuildPlaceAtlas, cachedRecallNarrative, cachedBuildRelationshipIndex, cachedWorldStoryRecords } from './archive-index-cache.js';
 import { buildStateUpdateInstruction, stripStateUpdateMessage, stripStateUpdateBlocks } from "./state-protocol.js";
 import { cleanMessageText } from './host-prompt.js';
@@ -320,11 +320,10 @@ export function buildChatHistoryReplacement(memory, fullChat, coreChat, settings
     const query = options.sceneQuery ?? (options.relationshipQuery || options.placeQuery || '');
     const sceneMessages = raw.filter(item => Number.isInteger(item.sourceIndex) && item.sourceIndex <= narrativeEnd)
         .slice(-8).map(({ message, sourceIndex }) => ({ ...message, sourceIndex }));
-    const scene = buildSceneContext({ memory, ledger, primaryName, messages: sceneMessages, generationEnd: narrativeEnd,
+    const scene = buildSceneContext({ memory, ledger, ledgerEnd: ledgerSource.endMessageId, primaryName, messages: sceneMessages, generationEnd: narrativeEnd,
         query: query || sceneMessages.findLast(message => message.is_user)?.mes || '', settings: { ...settings, sceneMemory: sceneEnabled } });
     const sceneQuery = sceneEnabled ? scene.query : '';
-    const participants = scene.people.filter(key => ledger?.characters?.[key]?.present !== false
-        || scene.reunions.some(hit => hit.key === key));
+    const participants = scene.present || [];
     const relationshipQuery = [options.relationshipQuery, sceneQuery].filter(Boolean).join('\n');
     const placeQuery = [options.placeQuery, sceneQuery].filter(Boolean).join('\n');
     const archiveReadView = getArchiveReadView(memory, narrativeEnd);
@@ -355,14 +354,26 @@ export function buildChatHistoryReplacement(memory, fullChat, coreChat, settings
     }
     const worldMode = resolveWorldMode(settings);
     const worldActive = worldMode !== 'off' && !['quiet', 'impersonate'].includes(options.generationType);
+    const expectsStateUpdate = resolveStateUpdateMode(settings) === "main_response" && !["quiet", "impersonate"].includes(options.generationType);
+    const allowWorldSimulation = expectsStateUpdate && ['normal', 'continue'].includes(options.generationType);
     if (worldActive) {
-        events.push({ position: -0.75, sequence: events.length, message: narrator(worldDirectorPrompt(worldMode), 'world_director', null) });
         const roundOfIndex = index => roundIndex.roundByIndex.get(index)
             ?? roundIndex.aiTurns.findLast(turn => turn.idx <= index)?.round ?? 0;
         const worldView = filterWorldArchive(archiveReadView, ledger?.characters, playerNamesThrough(fullChat, primaryName, narrativeEnd));
         const records = cachedWorldStoryRecords(worldView, narrativeEnd, memory.archivePool);
+        const worldBaseline = allowWorldSimulation ? worldStoryBaseline(ledger?.characters, [], {
+            todosAndPromises: ledger?.todosAndPromises,
+            storyTime: ledger?.time,
+            viewer: primaryName,
+            publicOnly: true,
+            includePresent: false,
+        }) : '';
+        const director = worldDirectorPrompt(worldMode)
+            + (worldBaseline ? worldBaseline
+                + '\n以上为场外人物最后记录和玩家已知事项，仅供状态块复查。时间经过不等于成功、送达或知情。无明确触发或缺少依据时勿推演，正文仍需可感知渠道。' : '');
+        events.push({ position: -0.75, sequence: events.length, message: narrator(director, 'world_director', null) });
         for (const record of worldProgressForPrompt(records, { round: roundOfIndex(narrativeEnd), roundOfIndex,
-            scene: sceneEnabled ? { ...scene, present: participants } : undefined, storyTime: ledger?.time, primaryName })) {
+            scene: sceneEnabled ? scene : undefined, storyTime: ledger?.time, primaryName: scene.viewpoint ?? primaryName })) {
             const { note, roundRange } = record;
             const text = '【世界进展 · 第 ' + roundRange + ' 轮 · ' + (note.kind === 'observed' ? '正文记录' : '已采用推演') + '】\n'
                 + [note.occurredAt || note.time, note.region, note.location, note.channel && '经' + note.channel, note.knownAt && '获知于' + note.knownAt,
@@ -400,7 +411,7 @@ export function buildChatHistoryReplacement(memory, fullChat, coreChat, settings
     }
     const ledgerEnd = ledgerSource.endMessageId;
     const ledgerRound = ledgerSource.round;
-    const expectsStateUpdate = resolveStateUpdateMode(settings) === "main_response" && !["quiet", "impersonate"].includes(options.generationType);
+    let renderLedger, characterCosts = [];
     const hasLedger = ledger && (Object.keys(ledger.characters || {}).length || ledger.todosAndPromises?.some(item => !item.completed) || (ledger.time && !/^未知/.test(ledger.time)));
     if (hasLedger) {
         const growthContext = sceneEnabled ? raw.filter(({ message, sourceIndex }) => Number.isInteger(sourceIndex)
@@ -408,31 +419,51 @@ export function buildChatHistoryReplacement(memory, fullChat, coreChat, settings
             && !message.extra?.tool_invocations && !message.extra?.tool_call_id
             && (message.visibility === undefined || message.visibility === 'public')).slice(-8)
             .map(({ message }) => publicEvidenceText(message.mes, settings).slice(-1000)).join('\n') : '';
-        const text = buildInjectedMemoryPrompt({ stateLedger: ledger }, [], primaryName, { ledgerOnly: true, snapshotRound: ledgerRound, includeGrowthIdentity: expectsStateUpdate, worldSimulation: worldActive,
+        const relatedCharacters = new Set(scene.people);
+        renderLedger = (compactOffstage, costs) => buildInjectedMemoryPrompt({ stateLedger: ledger }, [], primaryName, {
+            ledgerOnly: true, snapshotRound: ledgerRound, includeGrowthIdentity: expectsStateUpdate, worldSimulation: worldActive,
+            characterCosts: costs, compactOffstage, relatedCharacters,
             currentRound: options.currentRound ?? roundIndex.aiTurns.findLast(turn => turn.idx <= narrativeEnd)?.round ?? 0,
             roleplayNames: options.roleplayNames,
             loadedCharacters: settings.scopedLedger ? scene.loaded : undefined,
             sceneCharacters: sceneEnabled ? participants : undefined,
             contextText: growthContext });
+        const text = renderLedger(false, characterCosts);
         // A snapshot is inserted after its source round and before newer raw dialogue.
         const position = ledgerEnd >= 0 ? ledgerEnd + 0.5 : -0.5;
         events.push({ position, sequence: events.length, message: narrator(text, 'ledger', ledgerRound) });
     }
     if (expectsStateUpdate) {
         const protocol = narrator(buildStateUpdateInstruction(ledgerRound, true, settings, {
-            allowWorldSimulation: ['normal', 'continue'].includes(options.generationType),
+            allowWorldSimulation,
         }), 'state_protocol', ledgerRound);
         events.push({ position: generationEnd + (preservesAssistantTail ? -0.1 : 1), sequence: events.length, message: protocol });
     }
     const rawTokensBeforeBudget = estimatePromptTokens(formatHistoryPreview(raw.map(item => item.message)));
     const injectionEvents = events.filter(event => event.message.extra?.suwei_history);
-    const memoryPlan = planMemoryInjections(injectionEvents.map((event, index) => ({
+    const candidates = injectionEvents.map((event, index) => ({
         id: `${event.message.extra.suwei_kind}:${event.message.extra.suwei_source_round ?? 'current'}:${index}`,
         kind: event.message.extra.suwei_kind,
         roundRange: event.message.extra.suwei_source_round,
         tokens: estimatePromptTokens(formatHistoryPreview([event.message])),
         event,
-    })), { contextSize: options.contextSize, rawTokens: rawTokensBeforeBudget });
+    }));
+    const limits = { contextSize: options.contextSize, rawTokens: rawTokensBeforeBudget };
+    let memoryPlan = planMemoryInjections(candidates, limits);
+    const ledgerCandidate = candidates.find(item => item.kind === 'ledger');
+    if (ledgerCandidate && (memoryPlan.omitted.length || memoryPlan.budget.overflowTokens > 0)) {
+        const costs = [];
+        const message = { ...ledgerCandidate.event.message, mes: renderLedger(true, costs) };
+        const tokens = estimatePromptTokens(formatHistoryPreview([message]));
+        if (tokens < ledgerCandidate.tokens) {
+            const saved = ledgerCandidate.tokens - tokens;
+            characterCosts = costs;
+            ledgerCandidate.event.message = message;
+            ledgerCandidate.tokens = tokens;
+            memoryPlan = planMemoryInjections(candidates, limits);
+            memoryPlan.budget.compactTokensSaved = saved;
+        }
+    }
     if (memoryPlan.historyOmitted && !options.forceRawHistory) {
         const historyOmission = memoryPlan.omitted.find(item => item.kind === 'history');
         return buildChatHistoryReplacement(memory, fullChat, coreChat, settings, retrieved, primaryName, {
@@ -441,6 +472,9 @@ export function buildChatHistoryReplacement(memory, fullChat, coreChat, settings
         });
     }
     const includedMessages = new Set(memoryPlan.included.map(item => item.event.message));
+    const selection = candidates.map(({ id, kind, roundRange, tokens, event }) => ({
+        id, kind, roundRange, tokens, injected: includedMessages.has(event.message),
+    }));
     events = events.filter(event => !event.message.extra?.suwei_history || includedMessages.has(event.message));
     const omitted = [...(options.budgetOmitted || []), ...memoryPlan.omitted.filter(item => item.kind !== 'history')];
     memoryPlan.budget.memoryUsedTokens = memoryPlan.included.reduce((sum, item) => sum + item.tokens, 0);
@@ -457,13 +491,14 @@ export function buildChatHistoryReplacement(memory, fullChat, coreChat, settings
         memoryMessages: injected.length,
         memoryTokens: estimatePromptTokens(formatHistoryPreview(injected)),
         coveredRounds: pastRound, generationEnd, keepRounds: coverage.keepRounds, retainedRounds: coverage.retainedRounds,
-        fallback: coverage.fallback, budget: memoryPlan.budget, omitted, restoredRawIndexes: [...restoredRawIndexes],
+        fallback: coverage.fallback, budget: memoryPlan.budget, omitted, selection, characterCosts,
+        restoredRawIndexes: [...restoredRawIndexes],
         injections: events.filter(event => event.message.extra?.suwei_history).map(event => ({
             text: event.message.mes, kind: event.message.extra.suwei_kind,
             depth: raw.filter(item => (item.sourceIndex ?? item.order + 0.01) > event.position).length,
         })),
-        sceneSummary: settings.scopedLedger ? '人物加载 ' + scene.loaded.length + '/' + Object.keys(ledger?.characters || {}).length
-            + ' 人（' + scene.loaded.map(key => key + ' · ' + scene.reasons[key]).join('、') + '）' : '',
+        sceneSummary: settings.scopedLedger ? '人物加载 ' + characterCosts.length + '/' + Object.keys(ledger?.characters || {}).length
+            + ' 人（' + characterCosts.map(({ name }) => name + ' · ' + (scene.reasons[name] || '扮演角色')).join('、') + '）' : '',
         retrieval: [
             ...scene.reunions.map(hit => ({ roundRange: hit.roundRange, reason: '重逢 · ' + hit.key, retainedRaw: hit.endMessageId >= rawStart })),
             ...narrativeHits.map(hit => ({ roundRange: hit.roundRange, reason: '剧情脉络', retainedRaw: hit.endMessageId >= rawStart })),

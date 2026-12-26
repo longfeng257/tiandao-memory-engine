@@ -111,6 +111,34 @@ test('地点采用最近明确到达的地点，地点档案和公开关系话�
     assert.equal(buildSceneContext(input).query, input.query);
 });
 
+test('NPC movement, quoted recollection and departure do not replace the player scene', () => {
+    const base = {
+        primaryName: '沈舟', generationEnd: 2, settings: { scopedLedger: true, sceneMemory: true },
+        ledger: { characters: {
+            沈舟: { present: true, location: '客栈' },
+            阿绫: { present: true, location: '客栈' },
+            船夫: { present: false, location: '码头' },
+        }, todosAndPromises: [] }, memory: { archivePool: [] },
+    };
+    const build = query => buildSceneContext({ ...base, query, messages: [{ is_user: true, mes: query, sourceIndex: 2 }] });
+    const npcMove = build('我留在客栈。阿绫独自走进码头。');
+    assert.deepEqual(npcMove.places, ['客栈']);
+    assert.deepEqual(npcMove.present, ['沈舟']);
+    const quote = build('我留在客栈。阿绫说：“昨夜我走进码头。”');
+    assert.deepEqual(quote.places, ['客栈']);
+    assert.deepEqual(quote.present, ['沈舟', '阿绫']);
+    const departure = build('我留在客栈。阿绫离开了。');
+    assert.deepEqual(departure.places, ['客栈']);
+    assert.deepEqual(departure.present, ['沈舟']);
+    assert.deepEqual(build('我走进码头。').places, ['码头']);
+    base.ledger.characters.阿舟 = { present: true, location: '客栈' };
+    assert.deepEqual(build('我留在客栈，阿舟和阿绫一起走进码头。').present, ['沈舟']);
+    const cut = build('镜头切到阿舟，他正站在码头。');
+    assert.deepEqual(cut.places, ['码头']);
+    assert.deepEqual(cut.present, ['阿舟']);
+    assert.deepEqual(build('阿舟说：“他正站在码头。”').places, ['客栈']);
+});
+
 test('重逢取实际离场的增量时点，保留当时公开单向承诺和共同经历', () => {
     const input = fixture();
     input.memory.archivePool.reverse();

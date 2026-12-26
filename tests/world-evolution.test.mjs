@@ -187,6 +187,23 @@ test('offstage baselines bound actionable goals and owned todos, and expose only
     assert.deepEqual({ characters, todosAndPromises, entries }, before);
 });
 
+test('a near deadline on the last card outranks distant tasks across bounded offstage rosters', () => {
+    const names = Array.from({ length: 100 }, (_, i) => '远客' + i);
+    const characters = Object.fromEntries(names.map(name => [name, { location: '异地', present: false, statusAndAction: '等待出发' }]));
+    characters.阿青 = { present: true };
+    const todosAndPromises = names.map((ownerId, i) => ({ ownerId, text: '名下事项' + i,
+        due: i === 99 ? '第4天' : '第10天', awareIds: ['阿青'] }));
+    for (const publicOnly of [true, false]) {
+        const prompt = worldStoryBaseline(characters, [], { publicOnly, includePresent: false,
+            viewer: '阿青', todosAndPromises, storyTime: '第3天' });
+        const { offstage } = JSON.parse(prompt.split('\n').at(-1));
+        assert.equal(offstage[0].name, '远客99');
+        assert.ok(offstage.length < names.length);
+        assert.ok(JSON.stringify(offstage).length <= (publicOnly ? 2402 : 8002));
+    }
+    assert.equal(todosAndPromises[0].ownerId, '远客0');
+});
+
 test('summary requests wire world baseline goals, todos and public personality from the interval start, never the future ledger', async t => {
     const memory = createEmptyMemoryData();
     const original = { time: '第2天', characters: {

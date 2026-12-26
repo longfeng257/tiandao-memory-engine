@@ -1,6 +1,6 @@
-import { characterDisplayName, normalizeGrowth } from './character-memory.js';
+import { characterDisplayName, characterNameIndex, normalizeGrowth } from './character-memory.js';
 import { growthSource, isPublicGrowth } from './growth-continuity.js';
-import { isTodoActive, isTodoInvolved, normalizeTodoList } from './todo-memory.js';
+import { isTodoActive, isTodoInvolved, isTodoKnown, normalizeTodoList } from './todo-memory.js';
 import { matchScenePlace } from './place-memory.js';
 import { publicEvidenceText } from './evidence-view.js';
 import { compareStoryTime, parseStoryTime } from './story-clock.js';
@@ -9,7 +9,8 @@ export const WORLD_MODES = Object.freeze({ off: '关闭剧情推进', routine: '
     autonomous: '全面自动推进', review: '先审阅再采用' });
 
 // Caps on what one request may carry. The archive itself is never trimmed.
-export const WORLD_PROMPT_LIMITS = Object.freeze({ activeHints: 16, closedHints: 48, injected: 12 });
+export const WORLD_PROMPT_LIMITS = Object.freeze({ activeHints: 16, closedHints: 48, injected: 12,
+    publicOffstageChars: 2400, privateOffstageChars: 8000 });
 
 export const resolveWorldMode = settings => Object.hasOwn(WORLD_MODES, settings?.worldMode) ? settings.worldMode : 'off';
 const text = (value, max, empty = false) => typeof value === 'string' && (empty || Boolean(value.trim()))
@@ -240,6 +241,7 @@ export function normalizeWorldNotes(value, { strict = false, sourceText, charact
             if (knownOrder === 'before' || knownOrder === 'incomparable') { invalid(); continue; }
         }
         if (evidenceSource !== undefined && !evidenceSource.includes(evidence)) continue;
+        if (fromModel && raw.kind === 'proposed' && !usableTrigger(evidence, evidenceSource)) continue;
         if (fromModel && raw.kind === 'observed' && raw.visibility === 'observable'
             && evidenceSource !== undefined && !evidenceSource.includes(raw.observable.trim())) continue;
         let actor = raw.actor.trim();
@@ -350,26 +352,41 @@ export function currentWorldThreads(records, { includeRecords = false } = {}) {
 // The proposal baseline carries bounded motivations, never entire cards or growth timelines.
 export function worldStoryBaseline(characters = {}, factions = [], {
     todosAndPromises = [], records = [], includePersonality = false, storyTime,
+    viewer = '', publicOnly = false, includePresent = true,
 } = {}) {
     const present = [], offstage = [];
-    const todos = normalizeTodoList(todosAndPromises).filter(isTodoActive);
-    const goals = currentWorldThreads(records).filter(({ note }) => {
+    const viewerKey = viewer ? characterNameIndex(characters).get(fold(viewer)) : '';
+    const dated = todo => compareStoryTime(todo?.due, storyTime) !== 'incomparable';
+    const deadlineOrder = (a, b) => Number(dated(b)) - Number(dated(a)) || (compareTime(a?.due, b?.due) ?? 0);
+    const todos = normalizeTodoList(todosAndPromises).filter(todo => isTodoActive(todo)
+        && (!publicOnly || (viewerKey && isTodoKnown(todo, viewerKey))))
+        .sort(deadlineOrder);
+    // Observable effects do not authorize the underlying goal, motive or
+    // constraints, including those inherited from a previously hidden record.
+    const goals = new Map();
+    for (const { note } of publicOnly ? [] : currentWorldThreads(records)) {
         const order = compareStoryTime(occurrence(note), storyTime);
-        return note.actorType !== 'faction' && note.stage === 'active' && Boolean(note.goal)
-            && (order === 'before' || order === 'same');
-    });
+        if (note.actorType === 'faction' || note.stage !== 'active' || !note.goal
+            || (order !== 'before' && order !== 'same')) continue;
+        const key = ledgerActorKey(characters, note.actor);
+        if (key) goals.set(key, [...(goals.get(key) || []).slice(-1), { thread: note.thread, ...note.goal }]);
+    }
     for (const [name, info] of Object.entries(characters || {})) {
         if (!name.trim() || !info || typeof info !== 'object') continue;
         const canonical = typeof info.canonicalName === 'string' ? info.canonicalName.trim() : '';
         const person = { name };
         if (canonical && canonical !== name) person.canonicalName = canonical;
-        if (info.present !== false) { present.push(person); continue; }
-        if (typeof info.location === 'string' && info.location.trim() && info.location.trim() !== '未知位置') person.location = info.location.trim();
-        if (typeof info.statusAndAction === 'string' && info.statusAndAction.trim()) person.statusAndAction = info.statusAndAction.trim();
+        if (info.present !== false) {
+            if (includePresent) present.push(person);
+            continue;
+        }
+        const allowed = value => typeof value === 'string' && value.trim()
+            && (!publicOnly || !/私密|私下|秘密|暗自|暗中|心想|心中|隐瞒|不知情|未公开|偷偷|瞒着|[<>]/.test(value));
+        if (allowed(info.location) && info.location.trim() !== '未知位置') person.location = info.location.trim();
+        if (allowed(info.statusAndAction)) person.statusAndAction = info.statusAndAction.trim();
+        if (person.statusAndAction && Number.isSafeInteger(info.actionRound) && info.actionRound > 0) person.actionRound = info.actionRound;
         if (Number.isInteger(info.lastSeenRound) && info.lastSeenRound > 0) person.lastSeenRound = info.lastSeenRound;
-        const ownGoals = goals.filter(({ note }) => ledgerActorKey(characters, note.actor) === name).slice(-2)
-            .map(({ note }) => ({ thread: note.thread, ...note.goal }));
-        if (ownGoals.length) person.goals = ownGoals;
+        if (goals.has(name)) person.goals = goals.get(name);
         const ownTodos = todos.filter(todo => isTodoInvolved(todo, name)).slice(0, 3).map(todo => ({
             text: todo.text.slice(0, 120), ...(usable(todo.due) ? { due: todo.due.slice(0, 80) } : {}),
         }));
@@ -381,13 +398,24 @@ export function worldStoryBaseline(characters = {}, factions = [], {
                 .map(entry => ({ dimension: entry.dimension, state: entry.state.slice(0, 120) }));
             if (personality.length) person.personality = personality;
         }
-        offstage.push(person);
+        if (!publicOnly || person.todos || person.statusAndAction) offstage.push(person);
     }
     const factionList = Array.isArray(factions)
         ? [...new Set(factions.filter(name => typeof name === 'string' && name.trim()).map(name => name.trim()))]
         : [];
     if (!present.length && !offstage.length && !factionList.length) return '';
-    const payload = { offstage, characters: present };
+    const priority = person => (person.todos?.some(todo => todo.due) ? 4 : 0)
+        + (person.goals || person.todos ? 2 : 0) + (person.statusAndAction ? 1 : 0);
+    const payload = { offstage: [], characters: present };
+    let remaining = publicOnly ? WORLD_PROMPT_LIMITS.publicOffstageChars : WORLD_PROMPT_LIMITS.privateOffstageChars;
+    // A near deadline at the end of a large roster must also outrank distant
+    // deadlines owned by other characters. Never truncate a person's JSON.
+    for (const person of offstage.sort((a, b) => deadlineOrder(a.todos?.[0], b.todos?.[0]) || priority(b) - priority(a))) {
+        const size = JSON.stringify(person).length + 1;
+        if (size > remaining) continue;
+        payload.offstage.push(person);
+        remaining -= size;
+    }
     if (factionList.length) payload.factions = factionList;
     return '\n【世界人物基准】\n' + JSON.stringify(payload);
 }
@@ -407,6 +435,21 @@ function hintThread(current, latest) {
     if (confirmed || ongoing) entry.effects = { confirmed, ongoing };
     if (current && latest !== current && latest.note.decision !== 'accepted') entry[latest.note.decision] = latest.note.activity;
     return entry;
+}
+
+// Reject clear non-events, including an elapsed-time fragment quoted out of a
+// hypothetical sentence. A concrete cause need not mention a duration.
+function usableTrigger(evidence, source = evidence) {
+    const body = fold(evidence).replace(/[\s\p{P}]/gu, '');
+    if (!body || /^(?:请)?(?:继续(?:剧情|故事|吧)?|然后呢|接下来呢|暂停|无变化|没有变化|时间(?:没有|并未|未)(?:变化|流逝|推进|过去))$/.test(body)) return false;
+    const prose = source.replace(/“[^”]*”|「[^」]*」|『[^』]*』|‘[^’]*’|"[^"\n]*"/gu, ' ');
+    for (let at = prose.indexOf(evidence); at !== -1; at = prose.indexOf(evidence, at + evidence.length)) {
+        const before = prose.slice(Math.max(0, at - 60), at).split(/[。！？!?\n；;]/u).at(-1);
+        const after = prose.slice(at + evidence.length, at + evidence.length + 30).split(/[。！!\n；;]/u)[0];
+        if (!/如果|假如|要是|假设|回忆|想起|梦见|现实(?:中|时间)|聊天轮数|(?:计划|打算|准备)(?:在|等|过|于)|并没有|尚未过去/.test(before + evidence)
+            && !/[?？]|的话/.test(evidence + (/[\n。！!]$/.test(evidence) ? '' : after))) return true;
+    }
+    return false;
 }
 
 // World hints review long jumps; short-lived bodily reactions also need an overnight boundary.
@@ -436,7 +479,7 @@ export function worldStoryHints(archive, startMessageId, limits = WORLD_PROMPT_L
     const jump = hasTimeJump(limits.dialogue, limits.storyTime);
     const activeLimit = Math.min(limits.activeHints ?? WORLD_PROMPT_LIMITS.activeHints, WORLD_PROMPT_LIMITS.activeHints);
     const closedLimit = Math.min(limits.closedHints ?? WORLD_PROMPT_LIMITS.closedHints, WORLD_PROMPT_LIMITS.closedHints);
-    const records = worldStoryRecords(archive, startMessageId - 1);
+    const records = limits.records ?? worldStoryRecords(archive, startMessageId - 1);
     const current = new Map(currentWorldThreads(records).map(record => [threadKey(record.note), record]));
     const latest = new Map();
     for (const record of records) latest.set(threadKey(record.note), record);
@@ -475,7 +518,8 @@ function sceneContext(scene, primaryName, current) {
     // anchor a revisit. Don't allow unmentioned places to fall back independently.
     const located = places.length > 0 || Boolean(query && current.some(({ note }) => note.visibility === 'observable'
         && usable(note.location) && query.includes(fold(note.location))));
-    return { people, present, places, query, viewer, located, placeContext: scene?.placeContext };
+    return { people, present, places, query, viewer, located, placeContext: scene?.placeContext,
+        inferredScene: Array.isArray(scene?.currentPlaces) };
 }
 
 // A mention can rank a relevant thread, but cannot turn someone into a recipient.
@@ -506,7 +550,8 @@ function scenePriority(note, context, storyTime) {
     const region = ongoing && usable(note.region) ? fold(note.region) : '';
     const regional = match !== false && region && ((context.placeContext
         ? matchScenePlace(context.placeContext, region) : null) ?? places.includes(region));
-    const local = (match ?? (location && (places.length ? places.includes(location) : query.includes(location)))) || regional;
+    const local = (match ?? (location && (places.length ? places.includes(location)
+        : !context.inferredScene && query.includes(location)))) || regional;
     const actor = fold(note.actor);
     const person = note.actorType !== 'faction' && people.has(actor);
     const topic = query.includes(fold(note.thread)) || query.includes(actor);

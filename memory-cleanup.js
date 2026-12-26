@@ -160,7 +160,7 @@ function verifyLedger(before, after, scopes) {
     const allowed = [];
     if (scopes.has('items')) allowed.push('inventory', 'placedItems', 'removedItemsLock', 'wear');
     if (scopes.has('characters')) allowed.push('location', 'locationEvidence', 'locationRound', 'addressing', 'addressingEvidence',
-        'addressingRound', 'bodyStatus', 'statusAndAction', 'wear', 'present', 'viewTarget', 'viewTargetVisible', 'viewSeenRound', 'lastSeenRound');
+        'addressingRound', 'bodyStatus', 'statusAndAction', 'actionRound', 'wear', 'present', 'viewTarget', 'viewTargetVisible', 'viewSeenRound', 'lastSeenRound');
     if (scopes.has('growth') || scopes.has('relations')) allowed.push('growth');
     if (!same(without(before, fields), without(after, fields)) || !same(Object.keys(before.characters), Object.keys(after.characters))) {
         throw Error('整理不能改动故事时间、人物身份或未选账本');

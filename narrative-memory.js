@@ -1,4 +1,4 @@
-import { isGenericCharacterAlias } from './character-memory.js';
+import { characterNameIndex, isGenericCharacterAlias } from './character-memory.js';
 import { compareTime } from './world-story.js';
 import { publicEvidenceText } from './evidence-view.js';
 
@@ -37,7 +37,8 @@ const validList = (list, check) => Array.isArray(list) && list.length <= 6 && [.
 const unique = list => [...new Set(list.map(value => value.trim()))];
 const privateClaim = /私密|私下|秘密|隐瞒|内心|心中|心里|心想|暗想|暗自|独白|未公开|不知情|不让.{0,12}知道|瞒着|真实动机|暗中|偷偷|不敢告诉|未说出口/i;
 
-export function stateHasEvidence(state, evidence) {
+export function stateHasEvidence(state, evidence, subject = '') {
+    if (contradictsEvidence(state, evidence, subject)) return false;
     const source = fold(evidence).replace(/[\p{P}\p{S}\s]/gu, '');
     const tokens = state.normalize('NFKC').toLowerCase().match(/[\p{Script=Han}]{2,}|[a-z0-9]{2,}/gu) || [];
     const words = tokens.flatMap(token => /[\p{Script=Han}]/u.test(token)
@@ -48,26 +49,33 @@ export function stateHasEvidence(state, evidence) {
     return matches > 0 && matches / Math.max(1, claims.length) >= 0.25;
 }
 
+const outcomeWords = ['找回', '解决', '完成', '确认', '收回', '送达', '抵达', '开启', '关闭'];
+// Only negate the predicate it modifies. A second clause such as “尚未归还”
+// says nothing about whether the object has already been recovered.
+const negativeOutcome = /(?:未|未能|未曾|没(?:有|能)?|不曾|无法|不能)(?:被|再|将其|把它|成功|顺利|如期|及时|真正)*$/u;
+function outcomePolarity(value, word, subject) {
+    if (subject) {
+        const clauses = value.split(/[。！？；，,\n]/).filter(line => line.includes(word) && line.includes(subject));
+        if (clauses.length) value = clauses.at(-1);
+    }
+    const index = value.lastIndexOf(word);
+    if (index < 0) return null;
+    return negativeOutcome.test(value.slice(0, index).trimEnd()) ? 'negative' : 'positive';
+}
+
+function contradictsEvidence(state, evidence, subject) {
+    for (const word of outcomeWords) {
+        if (!state.includes(word) || !evidence.includes(word)) continue;
+        const left = outcomePolarity(state, word, subject), right = outcomePolarity(evidence, word, subject);
+        if (left && right && left !== right) return true;
+    }
+    return false;
+}
+
 const plain = value => value && [Object.prototype, null].includes(Object.getPrototypeOf(value));
 const identity = note => JSON.stringify(note.kind === 'experience' && note.ownerEntityId
     ? [note.kind, note.ownerEntityId, fold(note.topic)] : [note.kind, fold(note.name), fold(note.topic)]);
 
-function resolveOwnerKey(characters, name) {
-    if (typeof name !== 'string' || !name.trim() || !characters || typeof characters !== 'object') return null;
-    const key = fold(name), entries = Object.entries(characters).filter(([, info]) => info && typeof info === 'object');
-    const named = entries.filter(([id, info]) => fold(id) === key
-        || (typeof info.canonicalName === 'string' && fold(info.canonicalName) === key));
-    if (named.length === 1) return named[0][0];
-    if (named.length > 1) return null;
-    const aliases = entries.filter(([, info]) => Array.isArray(info.aliases)
-        && info.aliases.some(alias => typeof alias === 'string' && fold(alias) === key));
-    return aliases.length === 1 ? aliases[0][0] : null;
-}
-
-function experienceOwnerKey(note, characters) {
-    return note.ownerEntityId && Object.hasOwn(characters || {}, note.ownerEntityId)
-        ? note.ownerEntityId : resolveOwnerKey(characters, note.name);
-}
 const publicBody = value => publicEvidenceText(value);
 const closed = note => note.status === 'resolved' || note.status === 'ended';
 const explicitTime = value => text(value, 80) && compareTime(value, value) === 0;
@@ -97,7 +105,7 @@ function conditions(value, note) {
     return result;
 }
 
-function normalizeNote(raw, sourceText, { characters, fromModel = false } = {}) {
+function normalizeNote(raw, sourceText, { nameIndex, fromModel = false } = {}) {
     if (!plain(raw)
         || ![...fields].every(key => Object.hasOwn(raw, key))) return null;
     const { kind, status, visibility } = raw;
@@ -131,8 +139,8 @@ function normalizeNote(raw, sourceText, { characters, fromModel = false } = {}) 
             if (!note.trigger) return null;
         } else return null;
     }
-    if (kind === 'experience' && !note.ownerEntityId && characters) {
-        const ownerEntityId = resolveOwnerKey(characters, note.name);
+    if (kind === 'experience' && !note.ownerEntityId && nameIndex) {
+        const ownerEntityId = nameIndex.get(fold(note.name));
         if (ownerEntityId) note.ownerEntityId = ownerEntityId;
     }
     if (note.knownAt && note.occurredAt && !reached(note.knownAt, note.occurredAt)) return null;
@@ -145,19 +153,20 @@ function normalizeNote(raw, sourceText, { characters, fromModel = false } = {}) 
         if (typeof sourceText !== 'string' || !sourceText.includes(evidence)
             || !anchors.every(term => sourceText.includes(term))) return null;
         if (note.visibility === 'public' && ([note.state, note.impact, note.scope].some(value => value && privateClaim.test(value))
-            || !stateHasEvidence(note.state, evidence))) return null;
+            || !stateHasEvidence(note.state, evidence, name))) return null;
     }
     return note;
 }
 
 // Optional model data can fail per item without retrying the paid summary. Imports may request all-or-nothing validation.
-export function normalizeNarrativeNotes(value, { sourceText, publicText, strict = false, characters, fromModel = false, sourceNotes } = {}) {
+export function normalizeNarrativeNotes(value, { sourceText, publicText, strict = false, characters, fromModel = false,
+    sourceNotes, nameIndex = characters && characterNameIndex(characters) } = {}) {
     const invalid = () => { if (strict) throw Error('叙事档案 narrativeNotes 格式或原文依据无效'); };
     if (!Array.isArray(value) || value.length > MAX_NOTES) { invalid(); return []; }
     const notes = [], seen = new Set();
     publicText = typeof sourceText === 'string' ? publicBody(publicText ?? sourceText) : sourceText;
     for (const raw of value) {
-        const note = normalizeNote(raw, raw?.visibility === 'public' ? publicText : sourceText, { characters, fromModel });
+        const note = normalizeNote(raw, raw?.visibility === 'public' ? publicText : sourceText, { nameIndex, fromModel });
         if (!note) { invalid(); continue; }
         const key = JSON.stringify(note);
         if (seen.has(key)) continue;
@@ -181,8 +190,9 @@ export function narrativeGroups(archive, generationEnd = Infinity, characters = 
     // Keep the pre-projection source only for player edits. Resolve aliases before
     // deduplication and do not send unprojected records to retrieval consumers.
     const sourceNotes = includeRecords ? new WeakMap() : undefined;
+    const nameIndex = characterNameIndex(characters);
     for (const { narrativeNotes, roundRange, endMessageId, visibility, id: sourceId } of sources) {
-        for (const note of normalizeNarrativeNotes(narrativeNotes, { characters, sourceNotes })) {
+        for (const note of normalizeNarrativeNotes(narrativeNotes, { nameIndex, sourceNotes })) {
             if (visibility !== undefined && visibility !== 'public') note.visibility = 'private';
             const { kind, name, topic } = note;
             const id = identity(note);
@@ -203,12 +213,43 @@ function reached(now, then) {
     return delta !== null && delta >= 0;
 }
 
+// The timeline stays in source order. Compare like clocks only, before
+// filtering visibility, so an undelivered update still masks obsolete facts.
+export function currentNarrativeRecord(records, before = Infinity) {
+    let selected;
+    for (const record of records) {
+        if (record.endMessageId >= before) continue;
+        const next = record.note, prior = selected?.note;
+        if (prior) {
+            const learned = next.kind === 'experience' && next.knownAt && prior.knownAt;
+            const order = learned || (!next.occurredAt && !prior.occurredAt)
+                ? compareTime(next.knownAt, prior.knownAt) : compareTime(next.occurredAt, prior.occurredAt);
+            if (order === -1) continue;
+        }
+        selected = record;
+    }
+    return selected;
+}
+
+function sceneIdentityTerms(values, index) {
+    const result = asSet(values);
+    const keys = new Set([...result].map(name => index.get(name)).filter(Boolean));
+    for (const [term, key] of index) if (key && keys.has(key)) result.add(term);
+    return result;
+}
+
 function accessible(note, storyTime, ownerAuthorized = false) {
     const privateExperience = note.kind === 'experience' && note.visibility === 'private' && ownerAuthorized;
     if ((note.visibility !== 'public' && !privateExperience) || (note.knownAt && !reached(storyTime, note.knownAt))
         || (note.occurredAt && !reached(storyTime, note.occurredAt))) return false;
+    if (contradictsEvidence(note.state, note.evidence, note.name)) return false;
     const body = [note.evidence, note.state, note.scope, note.impact].join(' ');
-    if (/私密|私下|暗自|心想|心中暗|保密|秘密|未公开|不知情|尚未获知|未(?:曾|能)?(?:收到|送达|传到|抵达|读到|告知)|没(?:有)?(?:收到|送达)|在途中|被截获/.test(body)) return false;
+    if (/不知情|并不知|不知道|尚不知|未(?:曾|能)?(?:获知|得知|知晓|收到|送达|传到|抵达|读到|告知)|没(?:有)?(?:收到|送达|得知)|在途中|被截获/.test(body)) return false;
+    if (/私密|私下|暗自|心想|心中暗|保密|秘密|未公开/.test(body)) {
+        if (!privateExperience || !note.perspective || !stateHasEvidence(note.state, note.evidence, note.name)) return false;
+        const subject = note.evidence.split(/[。！？；，,]/).find(part => part.includes(note.name));
+        if (!subject || !/^(?:在|当时|随后|此时|这时|第[一二三四五六七八九十\d]+天)?\s*$/u.test(subject.split(note.name)[0])) return false;
+    }
     if (/寄出|寄给|发出信|托人带|派人送|准备送/.test(note.evidence) && !/收到|收悉|送达|读到|公开宣读/.test(note.evidence)) return false;
     if (note.perspective === 'corrected' && !/纠正|改正|改口|澄清|改观|才知|得知|明白|恍然|醒悟|确认|认清|不再|意识到|承认|消除|误会解开/.test(note.evidence)) return false;
     return true;
@@ -269,10 +310,10 @@ function linkIndex(groups, scene) {
             const specific = siblings.filter(group => fold(group.name) !== fold(group.topic) && evidence.includes(fold(group.topic)));
             if (specific.length !== 1 || specific[0] !== target) return null;
         }
-        const last = target.records.at(-1);
+        const last = currentNarrativeRecord(target.records);
         if (!accessible(last.note, scene.storyTime) || last.note.trigger) return null;
         if (prerequisite) return closed(last.note) ? last : null;
-        const prior = target.records.findLast(record => record.endMessageId < source.endMessageId);
+        const prior = currentNarrativeRecord(target.records, source.endMessageId);
         if (!prior || !accessible(prior.note, scene.storyTime) || prior.note.trigger
             || (source.note.occurredAt && prior.note.occurredAt && !reached(source.note.occurredAt, prior.note.occurredAt))) return null;
         return prior;
@@ -281,15 +322,21 @@ function linkIndex(groups, scene) {
 }
 
 function relevantGroups(groups, scene, primaryName, forHints) {
-    const people = asSet(scene.people), places = asSet(scene.places), owners = asSet(scene.loaded);
-    const present = scene.presentPeople === undefined ? new Set([...people].filter(name => owners.has(name))) : asSet(scene.presentPeople);
+    const characters = scene.characters || {};
+    const index = scene.nameIndex ?? characterNameIndex(characters);
+    const people = sceneIdentityTerms(scene.people, index), places = asSet(scene.places), owners = sceneIdentityTerms(scene.loaded, index);
+    const present = scene.presentPeople === undefined ? new Set([...people].filter(name => owners.has(name)))
+        : sceneIdentityTerms(scene.presentPeople, index);
     const current = asSet(scene.currentPlaces ?? scene.places), items = asSet(scene.items);
-    const authorizedOwners = asSet(scene.authorizedOwners);
+    const authorizedOwners = new Set(scene.authorizedOwners);
     const ambiguous = asSet(scene.ambiguousPeople);
+    for (const [name, key] of index) if (!key) ambiguous.add(name);
     for (const name of ambiguous) { present.delete(name); owners.delete(name); people.delete(name); }
     for (const name of asSet(scene.ambiguousPlaces)) { current.delete(name); places.delete(name); }
     for (const name of asSet(scene.ambiguousItems)) items.delete(name);
-    const primary = person(primaryName) && !ambiguous.has(fold(primaryName)) ? fold(primaryName) : '';
+    const primaryKey = person(primaryName) && index.get(fold(primaryName));
+    const primary = person(primaryName) && !ambiguous.has(fold(primaryName))
+        ? fold(primaryKey || primaryName) : '';
     if (primary) owners.add(primary);
     const query = typeof scene.query === 'string' ? fold(publicBody(scene.query)) : '';
     const identities = new Set([...people, ...present, ...owners, ...ambiguous]);
@@ -309,12 +356,14 @@ function relevantGroups(groups, scene, primaryName, forHints) {
         && (!trigger.resolved || trigger.resolved.every(ref => lookup(ref, source, true)));
     const candidates = [], names = new Map(), matches = new Map();
     for (const { kind, records } of groups) {
-        const latest = records.at(-1), { note } = latest;
+        const latest = currentNarrativeRecord(records), { note } = latest;
         // Multiple clues called 铜印 are alternatives. Different faction matters or experiences can coexist.
         const key = kind === 'clue' || kind === 'chapter' ? JSON.stringify([kind, fold(note.name)]) : null;
         if (key) names.set(key, (names.get(key) || 0) + 1);
-        const ownerId = kind === 'experience' ? experienceOwnerKey(note, scene.characters) : null;
-        const ownerAuthorized = Boolean(ownerId && authorizedOwners.has(fold(ownerId)));
+        const resolved = kind === 'experience' && index.get(fold(note.name));
+        const ownerId = note.ownerEntityId && Object.hasOwn(characters, note.ownerEntityId) ? note.ownerEntityId : resolved;
+        const ownerAuthorized = Boolean(ownerId && authorizedOwners.has(ownerId) && !ambiguous.has(fold(note.name))
+            && (!resolved || resolved === ownerId));
         const eligible = accessible(note, scene.storyTime, ownerAuthorized);
         const cause = note.cause && lookup(note.cause, latest, false);
         const ready = note.trigger && !forHints && matchesScene(note.trigger, latest);
@@ -338,7 +387,9 @@ function relevantGroups(groups, scene, primaryName, forHints) {
             matches.set(key, count);
         }
         if (!eligible || (note.cause && !cause) || (note.trigger && !forHints && !ready)) continue;
-        const shared = !forHints && present.size >= 2 && jointAction(note, present, identities);
+        const shared = !forHints && note.visibility === 'public' && present.size >= 2
+            && new Set(note.people.map(name => index.get(fold(name)) || name)).size === note.people.length
+            && jointAction(note, present, identities);
         candidates.push({ key, latest, named, topic, context, cause, shared, score: context + Number(named) * 8 + (shared ? 2 : 0) });
     }
     return candidates.filter(({ key, latest: { note }, named, topic, context }) => {
@@ -383,9 +434,10 @@ function describe(note) {
 export function recallNarrative(archive, { generationEnd = Infinity, scene = {}, primaryName = '', groups: suppliedGroups,
     includeSourceNote = false, roleplayNames = [], characters = {} } = {}) {
     const groups = suppliedGroups ?? narrativeGroups(archive, generationEnd, characters);
-    const authorizedOwners = [...new Set((Array.isArray(roleplayNames) ? roleplayNames : [])
-        .map(name => resolveOwnerKey(characters, name)).filter(Boolean))];
-    const hits = relevantGroups(groups, { ...scene, characters, authorizedOwners }, primaryName, false);
+    const nameIndex = characterNameIndex(characters);
+    const authorizedOwners = (Array.isArray(roleplayNames) ? roleplayNames : [])
+        .map(name => typeof name === 'string' && nameIndex.get(fold(name))).filter(Boolean);
+    const hits = relevantGroups(groups, { ...scene, characters, nameIndex, authorizedOwners }, primaryName, false);
     const seen = new Set(), result = [];
     let suggestions = 0;
     for (const { latest: { note, roundRange, endMessageId }, cause, shared } of hits) {

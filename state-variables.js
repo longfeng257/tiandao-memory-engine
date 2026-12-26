@@ -82,15 +82,31 @@ function merge(result, patch) {
     }
 }
 
-export function mergeStateVariables(previous, patch, remove = []) {
+export function mergeStateVariables(previous, patch, remove = [], names) {
     if (!Array.isArray(remove) || remove.length > MAX_VARIABLE_KEYS) throw Error('variablesRemove 必须为变量路径数组');
-    const result = normalizeStateVariables(previous);
-    if (patch !== undefined) merge(result, normalizeStateVariables(patch, { strict: true }));
+    const targetKey = name => {
+        const key = names?.get(name.trim().normalize('NFKC').toLowerCase());
+        return validKey(key) ? key : name;
+    };
+    function resolveTargets(values) {
+        if (names && record(values.relationships)) {
+            const targets = {};
+            for (const [name, data] of Object.entries(values.relationships)) {
+                merge(targets, { [targetKey(name)]: data });
+            }
+            values.relationships = targets;
+        }
+        return values;
+    }
+    const result = resolveTargets(normalizeStateVariables(previous));
+    if (patch !== undefined) merge(result, resolveTargets(normalizeStateVariables(patch, { strict: true })));
     for (const key of remove) {
-        const parts = typeof key === 'string' ? key.split('.') : key;
+        const parts = typeof key === 'string' ? key.split('.') : Array.isArray(key) ? [...key] : key;
         if (!Array.isArray(parts) || !parts.length || parts.length > MAX_DEPTH || !parts.every(validKey)) {
             throw Error('状态变量删除路径无效');
         }
+        // Resolve after parsing. A ledger key may itself contain a literal dot.
+        if (parts.length > 1 && parts[0] === 'relationships') parts[1] = targetKey(parts[1]);
         let target = result;
         const parents = [];
         for (const part of parts.slice(0, -1)) {

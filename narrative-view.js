@@ -1,6 +1,6 @@
 // Archive projection with optional actions supplied by the widget. No prompt construction, DOM state or cross-chat cache.
 import { paginateArchive } from './archive-view-ui.js';
-import { narrativeGroups } from './narrative-memory.js';
+import { currentNarrativeRecord, narrativeGroups } from './narrative-memory.js';
 import { characterDisplayName } from './character-memory.js';
 import { archiveInsights, growthRows, insightCategories, noteRow, placeRow, status, worldRow } from './archive-insights.js';
 import { formatRemovedItem, formatWearText, getStateLedgerAtMessage, getStateLedgerCursor,
@@ -28,9 +28,9 @@ function narrativeCards(archive, kind, characters = {}, person = '') {
     groups.sort((a, b) => kind === 'chapter' ? a.records[0].endMessageId - b.records[0].endMessageId
         : b.records.at(-1).endMessageId - a.records.at(-1).endMessageId);
     const cards = groups.filter(group => !active || (group.ownerEntityId || group.name) === active).map(({ name, topic, records, ownerEntityId }) => {
-        const latest = records.at(-1);
+        const latest = currentNarrativeRecord(records);
         return { title: join(name, topic !== name && topic), badge: status(latest.note), keywords: join(ownerEntityId, owners.get(ownerEntityId)?.name),
-            main: [noteRow(latest)], history: records.slice(0, -1).reverse(), row: noteRow, label: '过往记录' };
+            main: [noteRow(latest)], history: records.filter(record => record !== latest).reverse(), row: noteRow, label: '过往记录' };
     });
     return { cards, active, people: [...owners.values()] };
 }
@@ -216,7 +216,7 @@ const hints = {
     graph: '箭头从主体指向对象。点人物聚焦。', chronicle: '按故事时间排列，时间不明时保留归档顺序。',
     check: '仅提示疑点，请对照两侧记录。不会自动修改。',
     compare: '仅对照留存记录。支线推演单列，不能据此认定人物知情或地点现状。',
-    clue: '按最近记录标注状态。搜索“未解”或“已解”可筛选线索。',
+    clue: '按可比较的发生时间标注状态，插叙保留在历史中。搜索“未解”或“已解”可筛选线索。',
     experience: '涉及人物不一定知情。个人看法、误解和听闻均按原记录展示。',
 };
 const emptyStates = {

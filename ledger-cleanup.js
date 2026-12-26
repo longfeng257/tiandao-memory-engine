@@ -174,6 +174,10 @@ function statusPart(ledger, name, key, value, round, evidence, visible) {
     } else if (key === 'present') {
         stamp = 'lastSeenRound';
         fields.push(stamp);
+    } else if (key === 'statusAndAction') {
+        stamp = 'actionRound';
+        fields.push(stamp);
+        check(!(info.lastSeenRound > round), `${name} 的行动有更新记录`);
     }
     check(!(info[stamp] > round || (!stamp && info.lastSeenRound > round)), `${name} 的${labels[key]}有更新记录`);
     const next = changeCharacter(name, info, patch, round);

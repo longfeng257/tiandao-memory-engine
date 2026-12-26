@@ -43,10 +43,26 @@ function normalizeNotes(field, value, context) {
         characters: context.characters || {}, fromModel: true });
     if (field === 'narrativeNotes') return normalizeNarrativeNotes(value, { sourceText: context.text, publicText: context.publicText,
         characters: context.characters || {}, fromModel: true });
-    return normalizeWorldNotes(value, { sourceText: context.publicText, characters: context.characters || {},
+    const notes = normalizeWorldNotes(value, { sourceText: context.publicText, characters: context.characters || {},
         factions: context.factions || [], storyTime: context.storyTime || '',
-        mode: resolveWorldMode(context.settings), fromModel: true, userName: context.userName, onSkip: context.onSkip })
-        .filter(note => note.kind === 'observed' || context.allowWorldSimulation === true);
+        mode: resolveWorldMode(context.settings), fromModel: true, userName: context.userName, onSkip: context.onSkip });
+    const result = [], proposed = new Map();
+    for (const note of notes) {
+        if (note.kind === 'observed') { result.push(note); continue; }
+        if (!context.allowWorldSimulation) continue;
+        const trigger = JSON.stringify([note.actorType ?? 'character', note.actor, note.thread.normalize('NFKC').toLowerCase(),
+            note.evidence.normalize('NFKC').replace(/[\s\p{P}]/gu, '')]);
+        if (proposed.has(trigger)) {
+            // Conflicting severity must never auto-accept a major event as routine.
+            const index = proposed.get(trigger);
+            if (note.impact === 'major' && result[index].impact !== 'major') result[index] = note;
+            context.onSkip();
+        } else {
+            proposed.set(trigger, result.length);
+            result.push(note);
+        }
+    }
+    return result;
 }
 
 // A grouped summary can read the whole dialogue, but each archive category owns only its gaps.

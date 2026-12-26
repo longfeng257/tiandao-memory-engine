@@ -1,6 +1,7 @@
 import { buildSceneContext } from './scene-memory.js';
 import { isTodoKnown } from './todo-memory.js';
 import { extractBigramsAndTokens } from './raw-vectors.js';
+import { filterWorldArchive, worldStoryBaseline, worldStoryHints, worldStoryRecords } from './world-story.js';
 
 const list = value => Array.isArray(value) ? value : [];
 const fold = value => String(value || '').normalize('NFKC').toLowerCase();
@@ -24,6 +25,18 @@ export function extractionContext(settings, ledger = {}, dialogue = '', primaryN
         || typeof todo?.text === 'string' && todo.text.trim() && fold(dialogue).includes(fold(todo.text)));
     return { ledger: { ...ledger, characters, todosAndPromises }, loaded, dialogue };
 }
+
+// Both background extractors use the same pre-interval state and decision cutoff.
+// Private hints must never enter the main generation channel.
+export function worldExtractionProjection(ledger, { archive = [], factions = [], playerNames, startMessageId = 0, dialogue }) {
+    const prior = filterWorldArchive(archive.filter(entry => entry?.endMessageId < startMessageId), ledger.characters, playerNames);
+    const records = worldStoryRecords(prior, startMessageId - 1);
+    return worldStoryBaseline(ledger.characters, factions, {
+        todosAndPromises: ledger.todosAndPromises, records, includePersonality: true, storyTime: ledger.time,
+    }) + worldStoryHints(prior, startMessageId, { dialogue, storyTime: ledger.time, records });
+}
+
+export const WORLD_EXTRACTION_RULE = '\n【场外推演资料】该区块仅供 worldNotes 推演离场人物在明确时间或因果触发下的独立生活。稳定身份、最后地点、最后行动、未结事项和目标可以作为推演依据；不要把其中的幕后进展当作正文事实，不要把私密待办或推演动机写入 l0_summary、stateLedger、stateUpdate、人物私下所见或其他公共档案。没有明确触发时返回空数组。';
 
 export const EXTRACTION_SCOPE_RULE = '\n【按需账本】场外未关联人物仅提供身份和地点简表；省略的衣着、物品、私密视角、成长、状态变量与待办仍完整保存。只更新本段明确发生的变化，不补全简表、不清空未提供字段，不把简表当作新出场或新证据。';
 

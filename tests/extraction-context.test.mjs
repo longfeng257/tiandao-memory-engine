@@ -62,6 +62,46 @@ test('empty subjects and missing todo text never match every scene, while lexica
     assert.equal(extractionFacts(candidates, { loaded: null }), candidates);
 });
 
+test('world simulation receives a bounded offstage projection without widening the scene ledger', async t => {
+    const source = ledger();
+    const requests = [];
+    t.mock.method(globalThis, 'fetch', async (_url, options) => {
+        requests.push(JSON.parse(options.body));
+        return new Response(JSON.stringify({ choices: [{ message: { content: JSON.stringify({
+            version: 1, baseRound: 0, changes: {},
+        }) } }] }));
+    });
+    await extractStateChanges({ ...settings, worldMode: 'review' }, source, {
+        roundNumber: 2, startMessageId: 2, endMessageId: 3, userName: '沈舟',
+        dialogueText: '三天过去了。',
+    }, { baseRound: 0, allowWorldSimulation: true });
+    const prompt = requests[0].messages.find(message => message.role === 'user').content;
+    assert.match(prompt, /远方港口/);
+    assert.match(prompt, /远港私人约定/);
+    assert.match(prompt, /场外推演资料/);
+    assert.match(prompt, /世界人物基准[\s\S]*出发前核实航线/);
+    assert.doesNotMatch(prompt, /墨色斗篷|玉佩|旧匣|远港密信内容|左手伤痕|港口声望|history|evidence/);
+    assert.match(requests[0].messages[0].content, /worldNotes/);
+    assert.match(requests[0].messages[0].content, /不要把其中的幕后进展当作正文事实/);
+});
+
+test('world projection is absent when the current request cannot simulate offstage life', async t => {
+    const source = ledger();
+    const requests = [];
+    t.mock.method(globalThis, 'fetch', async (_url, options) => {
+        requests.push(JSON.parse(options.body));
+        return new Response(JSON.stringify({ choices: [{ message: { content: JSON.stringify({
+            version: 1, baseRound: 0, changes: {},
+        }) } }] }));
+    });
+    await extractStateChanges({ ...settings, worldMode: 'review' }, source, {
+        roundNumber: 2, startMessageId: 2, endMessageId: 3, userName: '沈舟',
+        dialogueText: '继续。',
+    }, { baseRound: 0, allowWorldSimulation: false });
+    const prompt = requests[0].messages.find(message => message.role === 'user').content;
+    assert.doesNotMatch(prompt, /场外推演资料|远港私人约定/);
+});
+
 test('scoped fact selection is capped and preserves original source order without trimming stored facts', () => {
     const context = extractionContext(settings, ledger(), dialogue, '沈舟');
     const candidates = Array.from({ length: 60 }, (_, i) => fact(`f${i}`, ['沈舟']));

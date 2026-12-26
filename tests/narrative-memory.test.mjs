@@ -41,6 +41,88 @@ test('跨阶段追溯旧标签，已解不重复，私密覆盖及回退遵守�
     assert.deepEqual(search('铜钱', 22), []);
 });
 
+test('发生时间决定插叙后的当前脉络，明确相反状态不会通过文字重合校验', () => {
+    const dated = extra => ({ kind: 'clue', name: '铜印', topic: '下落', state: '铜印遗失', status: 'active',
+        people: [], places: [], tags: [], evidence: '第2天铜印遗失。', visibility: 'public', ...extra });
+    const archive = [
+        entry(1, dated({ occurredAt: '第2天' })),
+        entry(2, dated({ state: '铜印已找回', status: 'resolved', evidence: '第5天铜印已找回。', occurredAt: '第5天' })),
+        entry(3, dated({ occurredAt: '第2天' })),
+    ];
+    const current = recallNarrative(archive, { generationEnd: 20, scene: { query: '铜印', storyTime: '第6天' } });
+    assert.equal(current.length, 1);
+    assert.match(current[0].text, /已找回/);
+    assert.doesNotMatch(current[0].text, /铜印遗失/);
+    const reopened = recallNarrative([...archive, entry(4, dated({ state: '铜印再次遗失', evidence: '第6天铜印再次遗失。', occurredAt: '第6天' }))],
+        { generationEnd: 20, scene: { query: '铜印', storyTime: '第6天' } });
+    assert.match(reopened[0].text, /再次遗失/);
+    const contradiction = dated({ state: '铜印已找回', evidence: '第1天铜印尚未找回。' });
+    assert.deepEqual(normalizeNarrativeNotes([contradiction], { sourceText: contradiction.evidence }), []);
+    assert.deepEqual(recallNarrative([entry(1, contradiction)], { scene: { query: '铜印' } }), []);
+});
+
+test('伏笔在场条件按人物唯一身份匹配本名、账本键和别名', () => {
+    const note = { kind: 'clue', name: '铜印', topic: '核验', state: '可核验', status: 'active', people: [], places: [], tags: [],
+        evidence: '只有沈舟在场，才可核验铜印。', visibility: 'public', trigger: { people: ['沈舟'] } };
+    const archive = [entry(1, note)];
+    for (const identity of ['白衣客', '沈舟', '阿舟']) {
+        const text = recallNarrative(archive, { characters: { 白衣客: { canonicalName: '沈舟', aliases: ['阿舟'] } },
+            scene: { people: [identity], presentPeople: [identity], loaded: [identity], query: '铜印' } })
+            .map(item => item.text).join('\n');
+        assert.match(text, /伏笔/);
+    }
+});
+
+test('本人知道但保密的亲历只允许唯一授权，未送达和同名歧义仍受限', () => {
+    const characters = { 白衣客: { canonicalName: '沈舟', aliases: ['阿舟'] }, 阿青: {} };
+    const recall = (evidence, roleplayNames, extra = {}) => {
+        const note = clue({ kind: 'experience', name: '沈舟', topic: '守桥', visibility: 'private',
+            perspective: 'experienced', state: '决定替老人守桥', evidence });
+        return recallNarrative([entry(1, note)], { characters: { ...characters, ...extra }, roleplayNames,
+            scene: { people: ['沈舟'], query: '沈舟守桥' } });
+    };
+    for (const marker of ['私下', '暗自']) {
+        const text = '沈舟' + marker + '决定替老人守桥。';
+        assert.match(recall(text, ['阿舟'])[0].text, /仅限沈舟的亲历/);
+        assert.deepEqual(recall(text, ['阿青']), []);
+        assert.deepEqual(recall(text, []), []);
+        assert.deepEqual(recall(text, ['阿舟'], { 老友: { aliases: ['阿舟'] } }), []);
+        assert.deepEqual(recall(text, ['白衣客'], { 老友: { canonicalName: '沈舟' } }), []);
+    }
+    for (const text of ['沈舟尚未获知有人私下决定替老人守桥。', '沈舟还未收到信，老人私下决定替老人守桥。',
+        '阿青瞒着沈舟私下决定替老人守桥。', '沈舟不知道阿青暗自决定替老人守桥。']) {
+        assert.deepEqual(recall(text, ['沈舟']), []);
+    }
+});
+
+test('当前线索的依赖、获知截止与插叙不会复活过时公开信息', () => {
+    const found = clue({ status: 'resolved', state: '铜钱已找回', evidence: '第5天铜钱已找回。', occurredAt: '第5天' });
+    const earlier = clue({ evidence: '第2天铜钱遗失。', occurredAt: '第2天' });
+    const trigger = clue({ name: '旧信', topic: '开启', evidence: '只有铜钱找回才可开启旧信。',
+        trigger: { resolved: [{ kind: 'clue', name: '铜钱', topic: '纹路' }] } });
+    const recall = (later, query = '铜钱和旧信') => recallNarrative([entry(1, earlier), entry(2, later),
+        entry(3, earlier), entry(4, trigger)], { scene: { query, storyTime: '第6天' } });
+    assert.equal(recall(found).length, 2);
+    assert.deepEqual(recall({ ...found, visibility: 'private' }), []);
+    assert.deepEqual(recall({ ...found, evidence: '第5天铜钱已找回，第7天消息送达。', knownAt: '第7天' }), []);
+    const verify = evidence => normalizeNarrativeNotes([{ ...found, places: [], tags: [], evidence }], { sourceText: evidence });
+    assert.equal(verify('第5天铜钱已找回，但旧信尚未送达。').length, 1);
+    assert.deepEqual(verify('第5天铜钱尚未被找回，旧信已找回。'), []);
+});
+
+test('本人对旧事的认知按获知时间纠正，其他人物和早期楼层不会提前获知', () => {
+    const belief = clue({ kind: 'experience', name: '沈舟', topic: '真相', state: '误以为遗失', perspective: 'misunderstanding',
+        evidence: '第3天沈舟误以为第2天遗失。', occurredAt: '第2天', knownAt: '第3天' });
+    const correction = { ...belief, state: '得知从未遗失', perspective: 'corrected', occurredAt: '第1天', knownAt: '第5天',
+        evidence: '第5天沈舟才得知第1天从未遗失。' };
+    const recall = (generationEnd, name = '沈舟') => recallNarrative([entry(1, belief), entry(2, correction)], {
+        generationEnd, roleplayNames: [name], characters: { 沈舟: {}, 阿青: {} }, scene: { query: '沈舟真相', storyTime: '第6天' },
+    });
+    assert.match(recall(1)[0].text, /误以为遗失/);
+    assert.match(recall(3)[0].text, /得知从未遗失/);
+    assert.deepEqual(recall(3, '阿青'), []);
+});
+
 test('同名线索不能混淆，已结束篇章可保留影响，经历区分听闻与客观事实', () => {
     const archive = [entry(1, clue(), clue({ topic: '来源', places: ['北城'], tags: [] }),
         clue({ kind: 'chapter', name: '流亡', topic: '离城', status: 'resolved', impact: '旧宅查封' }),
