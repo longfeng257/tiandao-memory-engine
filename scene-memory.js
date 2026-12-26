@@ -62,11 +62,22 @@ function recentBody(messages, query, end, settings) {
     return rows;
 }
 
+// A report about an arrival is not the arrival itself. Check the same
+// qualifier after a name, an unlisted destination and a known place.
+const motionQualifier = /[之以]前|[之以]?后(?:再|才会)|的(?:消息|传闻|传言|说法|计划|打算)|了[吗么吧]|[吗么吧](?:\s*$|[?？])/;
+const unconfirmedDestination = suffix => suffix.search(motionQualifier) === 0;
+function unconfirmedMotion(text) {
+    const index = text.search(motionQualifier);
+    // Someone who returned carrying news did actually return.
+    return index >= 0 && !/带来|带回|听到|得知|收到|获悉|转达/.test(text.slice(0, index));
+}
+
 function encounter(text, { start, end }) {
     const before = text.slice(Math.max(0, start - 30), start).split(/[。！？!?\n;]/).at(-1);
-    const after = text.slice(end, end + 24).split(/[。！!\n;,]/)[0];
+    const after = text.slice(end, end + 48).split(/[。！!\n;,]/)[0];
     if (/回忆|想起|提到|谈起|听说|据说|传闻|梦见|曾经|当年|上次|如果|要是|假如|希望|期待|打算|准备|想要|想再|能否|是否|也许|可能|没有|没能|并未|不曾|未曾/.test(before)
-        || /^(?:的|没|未|并未|不|会|将|可能|也许|要是)/.test(after) || /[?？]|的话/.test(after)) return false;
+        || /^(?:的|没|未|并未|不|会|将|可能|也许|要是)/.test(after) || /[?？]|的话/.test(after)
+        || unconfirmedMotion(after)) return false;
     if (/^(?:又|已经|终于|刚刚|再次|重新|突然|也|正|缓缓|从.{1,6}){0,3}(?:离开|离场|走了|走出|告别|离去|离席)/.test(after)) return 'left';
     return /(?:重逢|遇见|遇到|见到|碰见|碰到|看见|迎来|迎面走来|站在面前的(?:人)?是|认出|抱住|叫住)了?$/.test(before)
         || /^(?:又|已经|终于|刚刚|再次|重新|突然|也|正|缓缓|从.{1,6}){0,3}(?:回来|回到|返回|归来|走来|走进|走了进来|推门|进门|进来|出现|现身|抵达|来到|迎面|站在.{0,4}面前|向我|朝我|对我|与我重逢)/.test(after)
@@ -281,13 +292,17 @@ function lastSpeakerTerms(rows, names, terms) {
 // only a present ledger location or an actual transition changes delivery scope.
 const reported = /听说|听闻|传闻|据说|提到|谈起|说起|回忆|想起|梦见|曾经|当年|上次|昨[天夜日]|从前|那年|如果|假如|假设|倘若|要是|希望|也许|可能|即将|将要|计划|打算|准备|明天|明日|能否|是否|(?:说|问|道)[:：]/;
 const negated = /还没|没有|没能|未曾|并未|尚未|不曾|不要|不想|不会|[不没未](?:独自|一个人|单独|一起|一同)/;
-const nonAction = before => reported.test(before) || negated.test(before.split(/[,，]/).at(-1));
+const nonAction = before => {
+    const clause = before.split(/[,，]/).at(-1);
+    return reported.test(before) || negated.test(clause) || /(?:^\s*|未|没|不|先|须|要|在)等/.test(clause);
+};
 const camera = /(?:镜头|视角|画面)(?:切换|切|转|移)(?:至|向|到|回)\s*$/;
 
 function transition(text, hit, names, focus, user, explicitFocus, departure) {
     const before = text.slice(0, hit.start).split(/[。！？!?;；\n]/).at(-1);
     const after = text.slice(hit.end).split(/[。！!;；\n,]/)[0];
-    if (nonAction(before) || /[?？]|的话|之后再|再说/.test(after) || /^(?:吗|么|吧|的消息|的传闻)/.test(after)) return;
+    if (nonAction(before) || /[?？]|的话|再说/.test(after) || /^(?:吗|么|吧)/.test(after)) return;
+    if (unconfirmedDestination(after) || (hit.unlisted && unconfirmedMotion(hit.label || ''))) return;
     if (camera.test(before)) return { action: 'cut' };
     const trip = before.match(/(?:(?:出发|动身|启程|改道)(?:前往|赶往|去|往)|正?在去|前往|赶往|奔赴|驶向|奔向)了?\s*$/)
         || (/^(?:出发|启程|进发|动身)/.test(after) && before.match(/(?:朝着?|向|往)\s*$/));
@@ -332,7 +347,7 @@ function unlistedMoves(text, places) {
 }
 
 function sceneLocations(result, places, locations, archive, rows, settings, end, cacheOwner,
-    { names, primary, characters, present, encounters, stored, round = 0, onArrival }) {
+    { names, primary, characters, previousCharacters, present, encounters, stored, round = 0, onArrival }) {
     const confirmed = new Set(), current = new Set(), ambiguous = new Set();
     let focus = primary || '__scene_primary__';
     let atlas;
@@ -366,6 +381,7 @@ function sceneLocations(result, places, locations, archive, rows, settings, end,
     clear();
     for (const name of ledger) add(atlas && resolvePlace(atlas, name), name);
     const positions = new Map();
+    const occupants = new Set(stored?.occupants);
     const leave = key => { present.delete(key); encounters.delete(key); };
     const samePlace = at => at?.status === 'at' && (at.place ? confirmed.has(at.place.id) : current.has(at.destination));
     const reconcile = (except = focus, encounterMoves = true) => {
@@ -383,10 +399,21 @@ function sceneLocations(result, places, locations, archive, rows, settings, end,
         for (const id of present) if (id !== key) leave(id);
         if (Object.hasOwn(characters, key)) present.add(key);
     };
+    const rememberOccupant = key => {
+        if (!positions.has(key) && location(characters[key]?.location)) occupants.add(key);
+    };
     let cutRound = stored?.cutRound;
     const cameraOn = (key, row) => {
         if (row) {
             cutRound = row.round ?? round;
+            // A first cut can precede any recorded movement. Preserve known occupants
+            // before changing the frame, even if the model already marked them offscreen.
+            if (result.viewpoint === undefined && previousCharacters) {
+                for (const [id, info] of Object.entries(previousCharacters)) {
+                    if (info?.present !== false && location(info?.location)) rememberOccupant(id);
+                }
+            }
+            for (const id of present) rememberOccupant(id);
             encounters.clear();
         }
         result.viewpoint = key;
@@ -398,11 +425,25 @@ function sceneLocations(result, places, locations, archive, rows, settings, end,
         if (location(name)) add(at?.place || (atlas && resolvePlace(atlas, name)), name);
         reconcile(focus, false);
     };
+    const cameraAt = (place, name, row) => {
+        cameraOn('', row);
+        add(place, name);
+        reconcile(focus, false);
+        // A location shot can restore the known occupants of that place.
+        // A personal shot must not turn a shared address into a travel party.
+        for (const key of occupants) {
+            const address = characters[key]?.location;
+            if (!location(address)) continue;
+            const local = atlas && resolvePlace(atlas, address);
+            if (local ? confirmed.has(local.id) : current.has(address.trim())) present.add(key);
+        }
+    };
     const anchorOthers = movers => {
         for (const key of present) {
             if (movers.has(key) || positions.has(key)) continue;
             const name = characters[key]?.location;
             if (!location(name) || !current.has(name)) continue;
+            occupants.delete(key);
             positions.set(key, { status: 'at', destination: name, place: atlas && resolvePlace(atlas, name),
                 round, companions: [] });
         }
@@ -411,6 +452,7 @@ function sceneLocations(result, places, locations, archive, rows, settings, end,
         for (const at of positions.values()) at.companions = at.companions.filter(key => !movers.has(key));
         const party = [...movers].filter(key => Object.hasOwn(characters, key));
         for (const key of party) {
+            occupants.delete(key);
             const prior = positions.get(key);
             const start = prior?.status === 'at' && prior.destination !== destination
                 ? prior.destination : prior?.origin || characters[key]?.location;
@@ -428,9 +470,7 @@ function sceneLocations(result, places, locations, archive, rows, settings, end,
     };
     for (const at of stored?.routes || []) remember(at.key, at);
     if (stored?.viewpoint === '') {
-        cameraOn('');
-        add(atlas && resolvePlace(atlas, stored.place), stored.place);
-        reconcile();
+        cameraAt(atlas && resolvePlace(atlas, stored.place), stored.place);
     } else if (stored?.viewpoint) cameraOn(stored.viewpoint);
     else if (positions.size) {
         const at = positions.get(focus);
@@ -459,8 +499,11 @@ function sceneLocations(result, places, locations, archive, rows, settings, end,
                 }
                 const action = encounter(text, hit);
                 if (action === 'left') {
-                    assign(new Set([hit.key]), 'away', undefined, null, row);
-                    leave(hit.key);
+                    const movers = new Set([hit.key]);
+                    if (hit.key === focus) anchorOthers(movers);
+                    assign(movers, 'away', undefined, null, row);
+                    if (hit.key === focus) { clear(); isolate(focus); }
+                    else leave(hit.key);
                 } else if (action) {
                     if (positions.get(hit.key)?.status === 'travel' && present.has(hit.key)) continue;
                     const name = [...places][0];
@@ -484,9 +527,7 @@ function sceneLocations(result, places, locations, archive, rows, settings, end,
                 && action !== 'leave' && action !== 'travel') continue;
             const destination = place?.name || hit.key || (action === 'travel' ? hit.label : undefined);
             if (action === 'cut') {
-                cameraOn('', row);
-                add(place, destination);
-                reconcile(focus, false);
+                cameraAt(place, destination, row);
                 continue;
             }
             if (action === 'travel' && !location(destination)) continue;
@@ -508,10 +549,9 @@ function sceneLocations(result, places, locations, archive, rows, settings, end,
                 continue;
             }
             if (action === 'leave') {
-                if (hit.unlisted || (place ? confirmed.has(place.id) : places.has(hit.key))) {
-                    clear();
-                    reconcile();
-                }
+                clear();
+                isolate(focus);
+                reconcile();
                 continue;
             }
             clear();
@@ -526,6 +566,7 @@ function sceneLocations(result, places, locations, archive, rows, settings, end,
             ...(at.origin ? { origin: at.origin } : {}),
             ...(at.destination ? { destination: at.destination } : {}), companions: at.companions }));
         result.sceneState = normalizeSceneState({ routes, viewpoint: result.viewpoint, cutRound,
+            ...(occupants.size ? { occupants: [...occupants] } : {}),
             ...(result.viewpoint === '' ? { place: [...places][0] } : {}) }, characters);
     }
     result.currentPlaces = [...current];
@@ -562,6 +603,7 @@ export function settleScene(previous, ledger, sourceText, round, { primaryName, 
     const arrivals = new Map();
     const onArrival = (movers, destination, row) => {
         const lines = row.text.split(/[,，。！？；;\n]/).filter(line => line.includes(destination)
+            && !unconfirmedDestination(line.slice(line.lastIndexOf(destination) + destination.length))
             && /走进|进入|来到|到达|抵达|赶到|重返|回到|返回|留在|留守|留宿|身处|站在|正在|位于|就在|我在/.test(line)
             && !nonAction(line) && !/[“”「」『』<>]|秘密|私下|心想|暗自|偷偷/.test(line));
         for (const key of movers) {
@@ -572,7 +614,8 @@ export function settleScene(previous, ledger, sourceText, round, { primaryName, 
         }
     };
     sceneLocations(result, places, locations, [], rows, {}, -1, null,
-        { names, primary, characters, present, encounters: new Map(), stored, round, onArrival });
+        { names, primary, characters, previousCharacters: previous?.characters,
+            present, encounters: new Map(), stored, round, onArrival });
     if (result.sceneState) {
         ledger.sceneState = result.sceneState;
         if (primary || result.viewpoint !== undefined) {

@@ -8,7 +8,7 @@ export function normalizeSceneState(value, characters, strict = false) {
     if (value === undefined) return;
     const person = key => safe(key) && (!characters || Object.hasOwn(characters, key));
     if (!Array.isArray(value?.routes) || value.routes.length > 200
-        || Object.keys(value).some(key => !['routes', 'viewpoint', 'place', 'cutRound'].includes(key))) return invalid();
+        || Object.keys(value).some(key => !['routes', 'viewpoint', 'place', 'cutRound', 'occupants'].includes(key))) return invalid();
     const routes = new Map();
     for (const item of value.routes) {
         if (!person(item?.key) || routes.has(item.key) || !['at', 'travel', 'away'].includes(item.status)
@@ -46,6 +46,19 @@ export function normalizeSceneState(value, characters, strict = false) {
     if (value.cutRound !== undefined) {
         if (result.viewpoint === undefined || !Number.isSafeInteger(value.cutRound) || value.cutRound < 0) invalid();
         else result.cutRound = value.cutRound;
+    }
+    // Occupants retain their ledger location across camera cuts. A later
+    // explicit route supersedes that fallback and owns the person's location.
+    if (value.occupants !== undefined) {
+        if (result.viewpoint === undefined || !Array.isArray(value.occupants) || value.occupants.length > 200) invalid();
+        else {
+            const occupants = new Set();
+            for (const key of value.occupants) {
+                if (!person(key) || routes.has(key) || occupants.has(key)) invalid();
+                else occupants.add(key);
+            }
+            if (occupants.size) result.occupants = [...occupants];
+        }
     }
     return routes.size || result.viewpoint !== undefined ? result : invalid();
 }
