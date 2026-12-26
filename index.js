@@ -2503,6 +2503,8 @@ function enqueueLiveStateUpdates(chat, upToIndex, options = {}) {
                 const evidence = buildEvidenceView(raw, settings);
                 next = applyStateChanges(base.ledger, payload, target.round, evidence.sources, {
                     primaryName: ctx.name1, sceneMemory: settings.sceneMemory,
+                    priorArchive, startMessageId: baseIndex + 1,
+                    placeMemory: settings.placeMemory, narrativeMemory: settings.narrativeMemory,
                     sceneSources: publicSceneSources(chat, baseIndex + 1, target.idx, settings),
                 });
                 const startRound = pending[0].round, endRound = target.round;
@@ -2641,6 +2643,7 @@ async function reorganizeCurrentRoundState() {
                 detail: paid ? `正在从第 ${base.round} 轮快照重提第 ${latestTurn.round} 轮状态（保留剧情）` : `正在重读第 ${latestTurn.round} 轮正文状态区块`,
             });
             let next;
+            const priorArchive = getArchiveReadView(memory, base.endMessageId);
             if (!paid) {
                 const payload = readMainResponseState(chat[latestTurn.idx]?.mes);
                 if (payload.baseRound !== base.round) throw Error('正文状态与历史快照的基准轮次不匹配，已保留原状态');
@@ -2649,13 +2652,16 @@ async function reorganizeCurrentRoundState() {
                     .map(message => cleanMessageText(stripStateUpdateMessage(message).mes, settings.targetContentTags, settings.customStripTags));
                 next = applyStateChanges(base.ledger, payload, latestTurn.round, sources, {
                     primaryName: ctx.name1, sceneMemory: settings.sceneMemory,
+                    priorArchive, startMessageId: base.endMessageId + 1,
+                    placeMemory: settings.placeMemory, narrativeMemory: settings.narrativeMemory,
                     sceneSources: publicSceneSources(chat, base.endMessageId + 1, latestTurn.idx, settings),
                 });
             } else {
                 const input = await buildL0GroupSummaryInput(chat, pendingTurns, settings, ctx);
                 if (!input) throw Error('当前轮次没有可提取的有效剧情文本');
                 if (!valid() || signal.aborted) return false;
-                next = await extractStateChanges(settings, base.ledger, { ...input, roundNumber: latestTurn.round }, { baseRound: base.round, signal });
+                next = await extractStateChanges(settings, base.ledger, { ...input, roundNumber: latestTurn.round },
+                    { baseRound: base.round, signal, priorArchive });
             }
             if (!valid() || signal.aborted) return false;
             const before = clonePlainData(memory);

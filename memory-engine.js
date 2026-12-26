@@ -830,6 +830,8 @@ export async function extractStateChanges(settings, ledger, turn, options = {}) 
             if (payload.baseRound !== baseRound) throw Error('状态基准轮次不匹配');
             next = applyStateChanges(ledger, payload, turn.roundNumber, growthSource(turn), {
                 primaryName: turn.userName, sceneMemory: settings.sceneMemory, sceneSources: turn.sceneSources,
+                priorArchive: options.priorArchive, startMessageId: turn.startMessageId,
+                placeMemory: settings.placeMemory, narrativeMemory: settings.narrativeMemory,
             });
             break;
         } catch (error) {
@@ -4203,6 +4205,7 @@ ${dialogueText}
     const stateSource = getStateLedgerAtMessage(working, endMessageId);
     let itemConflicts;
     const sceneOptions = { primaryName: userName, sceneMemory: settings.sceneMemory,
+        priorArchive, startMessageId, placeMemory: settings.placeMemory, narrativeMemory: settings.narrativeMemory,
         sceneSources: turnInfo.sceneSources?.filter(row => !incrementalState || !row.round || row.round > stateBaseRound) };
     const summaryState = parsedStateUpdate ? applyStateChanges(stateInputLedger, parsedStateUpdate, currentRound, growthSource(turnInfo), sceneOptions)
         : (!summaryOnly && parsed.stateLedger ? mergeStateLedger(stateInputLedger, parsed.stateLedger, currentRound,

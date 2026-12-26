@@ -1,14 +1,21 @@
-# 溯微交接 · 多场景的在场名单、行程和旧地点（2026-12-26）
+# 溯微交接 · 多场景的地点消歧、在场名单与伏笔复核（2026-12-26）
 
 ## 1. 当前总目标与验收标准
 
 先完成伏笔提醒间隔，再完成多场景并行。以实际生成提示、人物档案、截止快照和回滚中的在场人员、行程、消息、物品与伏笔一致为通过条件。保留原有知情限制、消息传播、长期后果和连续性回归。
 
-本轮从干净的 `main`、`1b365de` 接手，无旧改动需要先提交。原功能提交为 `77c0fb5`。本轮完成本地复核和修复，未刷新远端、推送或发布。最新提交请以 `git log -2 --oneline` 为准。
+本轮从干净的 `main`、`3e28b77` 接手，无旧改动需要先提交。原功能提交为 `77c0fb5`。本轮完成本地复核和修复，未刷新远端、推送或发布。最新提交请以 `git log -2 --oneline` 为准。
 
 ## 2. 已完成改动清单
 
-### 本轮复核与修复
+### 本轮复核与修复（基于 3e28b77）
+
+- `scene-memory.js` 的 `sceneArchive`、`sceneLocations`、`settleScene`、`buildSceneContext` 统一预览与归档使用的公开地点和剧情脉络地名。结算只看当前区间之前的有效来源。用可定位的别称或完整路径保存行程与镜头，展示名称可相同，南北两城的西厢仍各自独立。位置引文按规范化后的文本匹配，保留原文。
+- `scene-memory.js` 的 `transition`、`unconfirmedGroupLocation`、`reconcile` 与 `anchorOthers` 保留有明确同行记录的复数主语，过滤提议和他人行动。主角名称未命中或有歧义时，指名动作仍更新在场名单。全员离开后可恢复原地空镜头。用动作前的人员和行程确定地点，避免被模型提前写入的离场及返回标记影响。
+- `memory-engine.js` 的 `extractStateChanges`、`summarizeSingleTurn` 与 `index.js` 的 `enqueueLiveStateUpdates`、`reorganizeCurrentRoundState` 传入对应区间的起点、历史档案和功能开关，覆盖随总结、独立逐轮、正文状态及重读。没有增加请求或更改存档结构。
+- `tests/parallel-scenes.test.mjs` 增加 10 项测试，扩充已有的三种状态路径对照。`tests/widget-behavior.test.mjs` 增加 1 项模拟宿主的正文结算与本地重读。`README.md` 补充地点、同名房间及未匹配主角的写法。`HANDOFF.md` 更新进度。补充检查在本机忽略目录 `.zcode/scene-venue-check.mjs` 和 `.zcode/scene-venue-model-check.mjs`。
+
+### 上一轮的在场人员与旧起点（3e28b77）
 
 - `scene-memory.js` 的 `sceneLocations`、`reconcile`、`cameraOn`、`cameraAt` 按已存的在场标记恢复镜头。独自抵达后不会因重读而带入同地的另一人、其消息和随身物。明确切到地点时仍能看到实际到场者。地点镜头中的第一人称行动由在场的主角执行，镜头留在原地。
 - `startingLocation`、`beforeSwitch`、`anchorOthers` 与 `assign` 依据转场前的地址和在场人员确定留守者及起点。模型提前更新位置或在场标记不再影响结算。原地互动保留同行与行程。无明确地点的相遇可以延续到下轮，不会恢复旧地址或推断目的地。
@@ -41,6 +48,17 @@
 
 ## 3. 已运行验证与真实结果
 
+### 本轮
+
+- 先复现未匹配主角时的离队和复数主语问题，第一批 3 项均失败。地点专项 5 项中 4 项失败，典型错误为 `actual: undefined, expected: '西渡'`。扩展模型回填检查时出现 88 处差异，原地全员离开后得到 `actual: [], expected: [ '客栈' ]`。全角路径引文与复数主语计划句也先复现了 2 项失败。修复后均通过。
+- `node --test tests/parallel-scenes.test.mjs tests/story-continuity.test.mjs tests/scene-memory.test.mjs tests/long-term-ui.test.mjs tests/clue-reminders.test.mjs tests/narrative-memory.test.mjs tests/world-propagation.test.mjs tests/world-story.test.mjs tests/story-consequences.test.mjs tests/place-hierarchy.test.mjs tests/widget-behavior.test.mjs` 通过 661/661。`npm run check` 通过 123 个 JS/MJS。`npm test` 通过 1,946/1,946，失败、取消、跳过均为 0，比上一轮增加 11 项。`git diff --check` 通过。
+- `node .zcode/scene-venue-check.mjs` 检查 13,690 组动作，54,760 次比对无差异。`node .zcode/scene-venue-model-check.mjs` 验证 3,552 组模型更新，28,416 次比对无差异。联动用例检查木匣第 3 天缺玉佩、第 5 天首次提示、第 8 天切回持有人才再提示，包含同日续轮、备份、历史截止和回滚。
+- 复跑下方上轮的 `resume-scene-sequences`、`resume-scene-model-roster`、`parallel-reminders-matrix`、`continuity-review-bf7da62`、`seven-recheck-budget`、`propagation-matrix`、`consequence-matrix` 七份本机脚本，均正常退出，检查数量与上轮相同，19 项连续性表逐行一致。
+- `node .zcode/parallel-performance.mjs` 的三次采样中位数为 112.8、98.7、191.8 毫秒。另用 `node .zcode/scene-venue-performance.mjs` 在同一进程交替测试 `3e28b77` 和当前的场景及历史生成代码，共用当前引擎，预热后每档 11 对。10、200、2,000 条活跃伏笔的中位数分别从 53.04、64.45、137.93 变为 49.37、59.28、138.02 毫秒，生成文本一致。`npm run benchmark:memory-views` 三项中位数为 36.94、4.74、4.97 毫秒。仅作本机参考。
+- 所有测试使用本地合成数据、模拟宿主和固定响应。没有连接真实酒馆、付费模型、MVU 或用户存档。检查日志在被忽略的 `.zcode/local-journey-*.log`，只查看脱敏汇总。
+
+### 上一轮（3e28b77）
+
 - 从 `1b365de` 复现连续动作 6,075 组中 170 处保存和恢复差异，另有 41 处拆分轮次差异。第一批新增用例 5/5 失败，典型错误为 `actual: [ '阿绫', '阿舟' ], expected: [ '阿舟' ]`。后续复现多站回切、异地抵达、在场标记和新目的地问题。初版「前」的匹配误伤了「站在我面前」，已改为只检查地点后缀并补充回归。
 - `node --test tests/parallel-scenes.test.mjs tests/story-continuity.test.mjs tests/scene-memory.test.mjs tests/long-term-ui.test.mjs tests/clue-reminders.test.mjs tests/narrative-memory.test.mjs tests/world-propagation.test.mjs tests/world-story.test.mjs tests/story-consequences.test.mjs tests/place-hierarchy.test.mjs` 通过 441/441。`npm run check` 通过 123 个 JS/MJS。`npm test` 通过 1,935/1,935，失败、取消、跳过均为 0，比上次 1,918 项增加 17 项。`git diff --check` 通过。
 - `node .zcode/resume-scene-sequences.mjs` 检查 6,075 组动作与 8,000 步连续剧情，其中备份、回滚各 1,000 次。预览、归档、拆分轮次、静默续轮和历史截止均无差异。`node .zcode/resume-scene-model-roster.mjs` 将有无位置、在场更新分别交给随总结与增量路径，1,800 组、12,600 次预览无差异。
@@ -50,12 +68,13 @@
 
 ## 4. 未完成事项与下一步第一条指令
 
-1. 本地验收已完成。下次接手先读 `AGENTS.md`、本文件和相关关键文件，执行 `git status --short --branch` 与 `git log -2 --oneline`。有旧改动则按用户要求先提交再修改，避免重复实现已验收的功能。
+1. 本地验收已完成，无已知测试失败。下次接手先读 `AGENTS.md`、本文件和相关关键文件，执行 `git status --short --branch` 与 `git log -2 --oneline`。有旧改动则按用户要求先提交再修改，避免重复实现已验收的功能。
 2. 如用户要求实机验收，使用独立测试聊天。木匣第 3 天到期，第 5 天拿到玉佩，第 8 天复查。随后让两队分开，阿绫先到港、镜头跟随的阿舟独自到港，检查读档后只有阿舟，切到港口后两人都在。再转场一次，切回空客栈，复核备份、删楼和实际注入通道，区分原文与额外提示。
 3. 仅在用户要求推送时核对远端分支。若常规连接失败，按 `AGENTS.md` 的 GitHub 官方 Meta API 和单条命令临时配置回退。不要更改全局代理、关闭 TLS 校验或强推。
 
 ## 5. 关键约束与已排雷结论
 
+- 地点档案和剧情脉络分别受原有开关限制，按当前区间起点截断。不要把同轮新提取或更晚的记录当作更早动作的定位依据。不要将有歧义的房名当作可单独恢复的地点，也不要用模型更新后的在场名单反推动作发生前的原址。
 - 自动伏笔按当前分支的有效剧情日期及满足全部条件的归档时点计算。因预算或竞争被省略的时点也算入间隔。日期不可比较时不按现实时间或轮数补发。预览不写档案。
 - 只按公开正文确认行程，时间流逝不代表到达。区分恢复旧现场、主动切镜与实际移动。不要仅凭相同地址推定人员在场。曾因这个原因在传播检查中出现 `2 !== 1`，复查时一起跑多场景和传播检查。
 - 旧存档没有保留的地点、行程或人员不能凭空重建。自然语言规则仍可能漏掉复杂引语、同名、代词与陌生地点。不开新付费请求，不放宽私密授权、待办知情、消息确收或历史截止。

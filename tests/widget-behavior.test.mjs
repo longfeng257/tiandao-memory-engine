@@ -3223,6 +3223,25 @@ test('reorganizeCurrentRoundState re-extracts current round state from prior bas
     assert.equal(engine.resolveStateLedgerAfterEntry(memory, memory.archivePool[1]).characters.旅人.location, '卧房');
 });
 
+test('正文状态结算和重读都可以切往仅在上轮公开档案里出现过的地点', async t => {
+    const { h, ctx, memory } = liveModeHarness('main_response', {
+        autoSummarizePerTurn: false, sceneMemory: true, placeMemory: true,
+    });
+    const requests = t.mock.method(globalThis, 'fetch', () => { throw Error('重读正文不应另发请求'); });
+    const note = { name: '西渡', kind: 'event', evidence: '西渡举办过灯会。', visibility: 'public' };
+    appendLiveRound(h, ctx, 1, { version: 1, baseRound: 0, changes: {}, archive: { placeNotes: [note] } }, note.evidence);
+    await h.api.enqueueLiveStateUpdates(ctx.chat, 1);
+    assert.equal(engine.getStateLedgerCursor(memory).round, 1);
+    appendLiveRound(h, ctx, 2, { version: 1, baseRound: 1, changes: {}, archive: { placeNotes: [] } }, '镜头切到西渡。');
+    await h.api.enqueueLiveStateUpdates(ctx.chat, 3);
+    assert.equal(memory.stateLedger.sceneState?.place, '西渡');
+    assert.equal(memory.stateLedger.characters.旅人.present, false);
+    assert.equal(await h.api.reorganizeCurrentRoundState(), true);
+    assert.equal(memory.stateLedger.sceneState?.place, '西渡');
+    assert.equal(engine.getStateLedgerAtMessage(memory, 1).ledger.sceneState, undefined);
+    assert.equal(requests.mock.callCount(), 0);
+});
+
 test('reorganizeCurrentRoundState in main_response mode re-reads embedded state block without API call', async t => {
     const { h, ctx, memory } = liveModeHarness('main_response', { autoSummarizePerTurn: false });
     const fetch = t.mock.method(globalThis, 'fetch', () => { throw Error('main_response 重整不得调用独立 API'); });
