@@ -37,6 +37,37 @@ export function cleanMessageText(rawText, targetContentTagsStr = "", customStrip
 
     return text.trim();
 }
+
+/**
+ * 判断清理后的角色回复是否还包含可用于剧情归档的正文。
+ *
+ * 文生图插件有时会把图片标签、Markdown 图片或生成结果提示写进正文，
+ * 这些内容不能单独构成一轮剧情。若同时存在自然语言，只移除媒体标记后
+ * 仍会返回 true，避免误伤正常叙事。
+ */
+export function isSubstantiveStoryText(value) {
+    let text = String(value ?? "")
+        .replace(/<!--[\s\S]*?-->/g, " ")
+        .replace(/<figure\b[^>]*>[\s\S]*?<\/figure>/gi, " ")
+        .replace(/<img\b[^>]*>/gi, " ")
+        .replace(/<image\b[^>]*>[\s\S]*?<\/image>/gi, " ")
+        .replace(/<image\b[^>]*\/?\s*>/gi, " ")
+        .replace(/<(?:generated-image|image-generation|image_result|image-result)\b[^>]*>[\s\S]*?<\/(?:generated-image|image-generation|image_result|image-result)>/gi, " ")
+        .replace(/<(?:generated-image|image-generation|image_result|image-result)\b[^>]*\/?\s*>/gi, " ")
+        .replace(/!\[[^\]]*\]\([^)]*\)/g, " ")
+        .replace(/!\[[^\]]*\]\[[^\]]*\]/g, " ")
+        .replace(/(?:^|\n)\s*\[[^\]]+\]:\s*(?:<[^>]+>|\S+)\s*(?=\n|$)/gim, " ")
+        .replace(/(?:^|\n)\s*(?:data:image\/[^\s]+|image_url\s*[:：].*|image(?:_generation)?\s*[:：].*)\s*(?=\n|$)/gim, " ")
+        .replace(/\{[^{}\r\n]*["']?(?:type|kind|format)["']?\s*[:：]\s*["']?(?:image|image_generation|generated_image)["']?[^{}\r\n]*\}/gim, " ")
+        .replace(/\{[^{}\r\n]*(?:data:image\/|image_url\s*[:：]|generated[_-]?image\s*[:：])[^{}\r\n]*\}/gim, " ")
+        .replace(/(?:^|\n)\s*(?:图片已生成|已生成图片|图像已生成|生成完成|出图完成)\s*[：:]\s*(?:https?:\/\/\S+|data:image\/\S+)\s*(?=\n|$)/gim, " ")
+        .replace(/(?:^|\n)\s*(?:图片已生成|已生成图片|图像已生成|生成完成|出图完成)[。.!！]?\s*(?=\n|$)/gim, " ")
+        .replace(/https?:\/\/\S+\.(?:png|jpe?g|gif|webp|avif|svg)(?:\?[^\s]*)?/gi, " ")
+        .replace(/^(?:(?:图片|图像)\s*(?:链接|地址)|出图链接|image(?:_url)?)[：:。.!！\s]*$/iu, "")
+        .replace(/^(?:图片已生成|已生成图片|图像已生成|生成完成|出图完成)[：:。.!！\s]*$/iu, "")
+        .trim();
+    return text.length > 1 && /[\p{L}\p{N}]/u.test(text);
+}
 // Use the host engine so global, character and preset regex scopes stay native.
 let hostRegexModule;
 export async function loadHostPromptProcessor(ctx = {}) {

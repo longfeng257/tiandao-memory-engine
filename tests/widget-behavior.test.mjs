@@ -456,6 +456,45 @@ function mockSummary(t, h) {
     return () => calls;
 }
 
+test('blank or image-only replies advance the cursor without a summary request', async t => {
+    const h = harness(), calls = mockSummary(t, h), ctx = h.current();
+    ctx.chat[1].mes = '图片已生成：<img src="/generated.png">';
+    assert.equal(await h.api.processSingleAiTurn(1), true);
+    assert.equal(calls(), 0);
+    assert.equal(ctx.chatMetadata.tiandao_memory.lastProcessedMessageId, 1);
+    assert.equal(ctx.chatMetadata.tiandao_memory.archivePool.length, 0);
+});
+
+test('a reply with narrative plus image markup still reaches the summary request', async t => {
+    const h = harness(), calls = mockSummary(t, h), ctx = h.current();
+    ctx.chat[1].mes = '她把灯笼放到窗边。<img src="/generated.png">';
+    assert.equal(await h.api.processSingleAiTurn(1), true);
+    assert.equal(calls(), 1);
+    assert.equal(ctx.chatMetadata.tiandao_memory.archivePool.length, 1);
+});
+
+test('independent state sync advances past a blank or image-only reply without an API request', async t => {
+    const { h, ctx, memory } = liveModeHarness('independent', { autoSummarizePerTurn: false });
+    const fetch = t.mock.method(globalThis, 'fetch', () => { throw Error('空回不得调用模型'); });
+    ctx.chat.push({ is_user: true, mes: '问题1' }, { is_user: false, mes: '图片已生成：<img src="/generated.png">' });
+    h.api.invalidateRoundIndexCache(ctx.chat);
+    await h.api.enqueueLiveStateUpdates(ctx.chat, 1);
+    assert.equal(engine.getStateLedgerCursor(memory).round, 1);
+    assert.equal(memory.stateSync.lastError, null);
+    assert.equal(fetch.mock.callCount(), 0);
+});
+
+test('main-response state sync skips a blank reply when it has no state block', async t => {
+    const { h, ctx, memory } = liveModeHarness('main_response', { autoSummarizePerTurn: false });
+    const fetch = t.mock.method(globalThis, 'fetch', () => { throw Error('空回不得调用模型'); });
+    ctx.chat.push({ is_user: true, mes: '问题1' }, { is_user: false, mes: '![generated](/generated.png)' });
+    h.api.invalidateRoundIndexCache(ctx.chat);
+    await h.api.enqueueLiveStateUpdates(ctx.chat, 1);
+    assert.equal(engine.getStateLedgerCursor(memory).round, 1);
+    assert.equal(memory.stateSync.lastError, null);
+    assert.equal(fetch.mock.callCount(), 0);
+});
+
 function mergeJsonResponse(text = '景和三年春，守卫接下铜钥匙。') {
     return new Response(JSON.stringify({ choices: [{ message: { content: text } }] }), {
         headers: { 'Content-Type': 'application/json' },
@@ -1860,7 +1899,7 @@ test('ledger compares real saved rounds, skips missing baselines and escapes cha
     assert.match(html, /<s>清晨<\/s> → <strong>正午/);
     assert.match(html, /<s>城门<\/s> → 城外&lt;渡口&gt;/);
     assert.match(html, /移除[\s\S]*随身道具[\s\S]*新增[\s\S]*放置物品/);
-    assert.match(html, /data-ledger-jump="旅人"/);
+    assert.doesNotMatch(html, /data-ledger-jump="旅人"/);
     assert.deepEqual(memory, before);
     memory.stateSync = null;
     memory.lastProcessedRound = 5;
@@ -3095,8 +3134,7 @@ test('director overview stays global through selection, comparison and chat swit
     const guardOverview = h.api.buildLedgerHtml(memory).split('<section class="sw-ledger-characters"')[0];
     assert.match(guardOverview, /本轮变化 · 3/);
     assert.match(guardOverview, /旅人私事[\s\S]*准备替换衣物[\s\S]*主责：阿斯塔[\s\S]*清晨议事/);
-    assert.equal((guardOverview.match(/data-reorganize-round-state/g) || []).length, 1);
-    h.api.selectLedgerCharacter(root, '', true, false);
+    assert.equal((guardOverview.match(/data-reorganize-round-state/g) || []).length, 0);
     ctx.name1 = '旁白';
     ctx.chat.forEach(message => { delete message.name; });
     assert.equal(h.api.buildLedgerHtml(memory).split('<section class="sw-ledger-characters"')[0], guardOverview);

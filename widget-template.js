@@ -130,53 +130,15 @@ export function buildWidgetMarkup() {
                 </div>
 
                 <div id="tiandao_tab_archive_content" class="tiandao-tab-page" role="tabpanel" aria-labelledby="tiandao_tab_archive_btn" hidden>
-                    <div class="tiandao-cleanup">
-                        <button type="button" id="tiandao_cleanup_open" class="tiandao-btn tiandao-btn-sm" aria-controls="tiandao_cleanup_panel">重新梳理 · 保留剧情</button>
-                        <section id="tiandao_cleanup_panel" aria-labelledby="tiandao_cleanup_open" hidden>
-                            <div class="tiandao-cleanup-range" role="group" aria-label="梳理轮次">
-                                <div class="tiandao-cleanup-fields">
-                                    <span>轮次</span>
-                                    <input id="tiandao_cleanup_from" class="tiandao-input" type="number" min="1" inputmode="numeric" aria-label="梳理起始轮次" />
-                                    <span>至</span>
-                                    <input id="tiandao_cleanup_to" class="tiandao-input" type="number" min="1" inputmode="numeric" aria-label="梳理结束轮次" />
-                                </div>
-                                <div class="tiandao-cleanup-pages">
-                                    <button type="button" id="tiandao_cleanup_prev" class="tiandao-btn tiandao-btn-sm">上一段</button>
-                                    <button type="button" id="tiandao_cleanup_next" class="tiandao-btn tiandao-btn-sm">下一段</button>
-                                    <button type="button" id="tiandao_cleanup_all" class="tiandao-btn tiandao-btn-sm">全部</button>
-                                </div>
-                            </div>
-                            <p class="tiandao-cleanup-hint">默认最近 10 条归档，可改起止轮次。① 选段后自动做本地扫描，不调用 API（只查明显重复）；② 点击「按原文核对」对照原文生成补缺与纠错预览；③ 勾选建议后点「应用所选」才会真正写入存档。长期事实请到「档案 → 事实」处理。</p>
-                            <div class="tiandao-cleanup-scopes" role="group" aria-label="检查范围">
-                                <label><input type="checkbox" data-cleanup-scope="items" checked />物品</label>
-                                <label><input type="checkbox" data-cleanup-scope="relations" checked />关系</label>
-                                <label><input type="checkbox" data-cleanup-scope="characters" />人物</label>
-                                <label><input type="checkbox" data-cleanup-scope="growth" />成长</label>
-                                <label><input type="checkbox" data-cleanup-scope="todos" />待办</label>
-                                <label><input type="checkbox" data-cleanup-scope="places" />地点</label>
-                                <label><input type="checkbox" data-cleanup-scope="world" />支线</label>
-                            </div>
-                            <p id="tiandao_cleanup_summary" role="status" aria-label="已检查范围、截至轮次及批次数"></p>
-                            <div class="tiandao-cleanup-review">
-                                <p id="tiandao_cleanup_disclosure" class="tiandao-cleanup-hint">仅在手动启动核对后，才会将所选记录及对应的已归档原文发送至总结 API。核对生成的建议默认不自动勾选，请核实后勾选再应用。</p>
-                                <button type="button" id="tiandao_cleanup_review" class="tiandao-btn tiandao-btn-sm" aria-describedby="tiandao_cleanup_disclosure">按原文核对</button>
-                            </div>
-                            <div id="tiandao_cleanup_results"></div>
-                            <div class="tiandao-cleanup-actions">
-                                <button type="button" id="tiandao_cleanup_apply" class="tiandao-btn tiandao-btn-primary tiandao-btn-sm">应用所选</button>
-                                <button type="button" id="tiandao_cleanup_close" class="tiandao-btn tiandao-btn-sm">放弃预览</button>
-                            </div>
-                        </section>
-                    </div>
                     <nav class="tiandao-bookmarks" role="tablist" aria-label="档案分卷书签">
-                        <button type="button" role="tab" id="tiandao_book_places" aria-controls="tiandao_places_panel" class="tiandao-bookmark active" aria-selected="true" tabindex="0">地点</button>
-                        <button type="button" role="tab" id="tiandao_book_characters" aria-controls="tiandao_characters_panel" class="tiandao-bookmark" aria-selected="false" tabindex="-1">人物</button>
+                        <button type="button" role="tab" id="tiandao_book_characters" aria-controls="tiandao_characters_panel" class="tiandao-bookmark active" aria-selected="true" tabindex="0">人物</button>
+                        <button type="button" role="tab" id="tiandao_book_places" aria-controls="tiandao_places_panel" class="tiandao-bookmark" aria-selected="false" tabindex="-1">地点</button>
                         <button type="button" role="tab" id="tiandao_book_factions" aria-controls="tiandao_factions_panel" class="tiandao-bookmark" aria-selected="false" tabindex="-1">势力</button>
                         <button type="button" role="tab" id="tiandao_book_world" aria-controls="tiandao_world_panel" class="tiandao-bookmark" aria-selected="false" tabindex="-1">支线</button>
                         <button type="button" role="tab" id="tiandao_book_narrative" aria-controls="tiandao_narrative_panel" class="tiandao-bookmark" aria-selected="false" tabindex="-1">脉络</button>
                         <button type="button" role="tab" id="tiandao_book_facts" aria-controls="tiandao_facts_panel" class="tiandao-bookmark" aria-selected="false" tabindex="-1">事实</button>
                     </nav>
-                    <section class="tiandao-story-operations" id="tiandao_places_panel" role="tabpanel" aria-labelledby="tiandao_book_places">
+                    <section class="tiandao-story-operations" id="tiandao_places_panel" role="tabpanel" aria-labelledby="tiandao_book_places" hidden>
                         <h3 class="tiandao-book-heading"><span class="tiandao-sec-mark" aria-hidden="true"></span><span class="tiandao-sec-title">地点留痕</span></h3>
                         <input id="tiandao_places_search" type="search" class="tiandao-input tiandao-full-width" aria-label="搜索地点、人物、时间或事件" placeholder="搜索地点、区域或人物" />
                         <select id="tiandao_places_select" class="tiandao-select tiandao-full-width" aria-label="选择地点"></select>
@@ -188,15 +150,9 @@ export function buildWidgetMarkup() {
                             <button type="button" id="tiandao_places_next" class="tiandao-btn tiandao-btn-sm">下一页</button>
                         </div>
                     </section>
-                    <section class="tiandao-story-operations" id="tiandao_characters_panel" role="tabpanel" aria-labelledby="tiandao_book_characters" hidden>
+                    <section class="tiandao-story-operations" id="tiandao_characters_panel" role="tabpanel" aria-labelledby="tiandao_book_characters">
                         <h3 class="tiandao-book-heading"><span class="tiandao-sec-mark" aria-hidden="true"></span><span class="tiandao-sec-title">人物档案</span></h3>
-                        <label class="tiandao-field-caption" for="tiandao_character_view">人物视图</label>
-                        <select id="tiandao_character_view" class="tiandao-select tiandao-full-width" aria-label="人物视图">
-                            <option value="ledger" selected>人物账本</option>
-                            <option value="experience">个人经历与知情范围</option>
-                            <option value="timeline">个人时间线</option>
-                            <option value="graph">关系图</option>
-                        </select>
+                        <p class="tiandao-field-caption tiandao-character-archive-hint">每个人物的一份档案会同时展示账本、经历与知情范围、个人时间线、关系图、物品追踪和待办。</p>
                         <input id="tiandao_characters_search" type="search" class="tiandao-input tiandao-full-width" aria-label="搜索人物姓名或别名" aria-controls="tiandao_characters_list" placeholder="搜索人物姓名或别名" />
                         <details id="tiandao_mvu_reader" class="tiandao-char-variables" hidden>
                             <summary>MVU 楼层数值</summary>
@@ -269,6 +225,44 @@ export function buildWidgetMarkup() {
                 <!-- Tab 3: 诊断与运行状态 -->
                 <div id="tiandao_tab_debug_content" class="tiandao-tab-page" role="tabpanel" aria-labelledby="tiandao_tab_debug_btn" hidden>
                     <p id="tiandao_widget_summary_info" class="tiandao-diagnostic-meta"></p>
+                    <div class="tiandao-cleanup">
+                        <button type="button" id="tiandao_cleanup_open" class="tiandao-btn tiandao-btn-sm" aria-controls="tiandao_cleanup_panel">重新梳理 · 保留剧情</button>
+                        <section id="tiandao_cleanup_panel" aria-labelledby="tiandao_cleanup_open" hidden>
+                            <div class="tiandao-cleanup-range" role="group" aria-label="梳理轮次">
+                                <div class="tiandao-cleanup-fields">
+                                    <span>轮次</span>
+                                    <input id="tiandao_cleanup_from" class="tiandao-input" type="number" min="1" inputmode="numeric" aria-label="梳理起始轮次" />
+                                    <span>至</span>
+                                    <input id="tiandao_cleanup_to" class="tiandao-input" type="number" min="1" inputmode="numeric" aria-label="梳理结束轮次" />
+                                </div>
+                                <div class="tiandao-cleanup-pages">
+                                    <button type="button" id="tiandao_cleanup_prev" class="tiandao-btn tiandao-btn-sm">上一段</button>
+                                    <button type="button" id="tiandao_cleanup_next" class="tiandao-btn tiandao-btn-sm">下一段</button>
+                                    <button type="button" id="tiandao_cleanup_all" class="tiandao-btn tiandao-btn-sm">全部</button>
+                                </div>
+                            </div>
+                            <p class="tiandao-cleanup-hint">默认最近 10 条归档，可改起止轮次。① 选段后自动做本地扫描，不调用 API（只查明显重复）；② 点击「按原文核对」对照原文生成补缺与纠错预览；③ 勾选建议后点「应用所选」才会真正写入存档。长期事实请到「档案 → 事实」处理。</p>
+                            <div class="tiandao-cleanup-scopes" role="group" aria-label="检查范围">
+                                <label><input type="checkbox" data-cleanup-scope="items" checked />物品</label>
+                                <label><input type="checkbox" data-cleanup-scope="relations" checked />关系</label>
+                                <label><input type="checkbox" data-cleanup-scope="characters" />人物</label>
+                                <label><input type="checkbox" data-cleanup-scope="growth" />成长</label>
+                                <label><input type="checkbox" data-cleanup-scope="todos" />待办</label>
+                                <label><input type="checkbox" data-cleanup-scope="places" />地点</label>
+                                <label><input type="checkbox" data-cleanup-scope="world" />支线</label>
+                            </div>
+                            <p id="tiandao_cleanup_summary" role="status" aria-label="已检查范围、截至轮次及批次数"></p>
+                            <div class="tiandao-cleanup-review">
+                                <p id="tiandao_cleanup_disclosure" class="tiandao-cleanup-hint">仅在手动启动核对后，才会将所选记录及对应的已归档原文发送至总结 API。核对生成的建议默认不自动勾选，请核实后勾选再应用。</p>
+                                <button type="button" id="tiandao_cleanup_review" class="tiandao-btn tiandao-btn-sm" aria-describedby="tiandao_cleanup_disclosure">按原文核对</button>
+                            </div>
+                            <div id="tiandao_cleanup_results"></div>
+                            <div class="tiandao-cleanup-actions">
+                                <button type="button" id="tiandao_cleanup_apply" class="tiandao-btn tiandao-btn-primary tiandao-btn-sm">应用所选</button>
+                                <button type="button" id="tiandao_cleanup_close" class="tiandao-btn tiandao-btn-sm">放弃预览</button>
+                            </div>
+                        </section>
+                    </div>
                     <details class="tiandao-diagnostic-panel">
                         <summary><span class="tiandao-sec-mark" aria-hidden="true"></span><span class="tiandao-sec-title">账本同步</span></summary>
                         <div id="tiandao_debug_ledger_freshness"></div>

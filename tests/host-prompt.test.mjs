@@ -3,9 +3,24 @@ import assert from 'node:assert/strict';
 import vm from 'node:vm';
 import { readFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
-import { loadHostPromptProcessor, createPromptTextReader, preparePromptHistory } from '../host-prompt.js';
+import { loadHostPromptProcessor, createPromptTextReader, preparePromptHistory, isSubstantiveStoryText } from '../host-prompt.js';
 
 const roles = { USER_INPUT: 1, AI_OUTPUT: 2 };
+test('image-only reply markup is not treated as narrative while mixed prose remains usable', () => {
+    assert.equal(isSubstantiveStoryText(''), false);
+    assert.equal(isSubstantiveStoryText('<img src="/generated.png">'), false);
+    assert.equal(isSubstantiveStoryText('![generated](/generated.png)'), false);
+    assert.equal(isSubstantiveStoryText('图片已生成：<img src="/generated.png">'), false);
+    assert.equal(isSubstantiveStoryText('她把灯笼放到窗边。<img src="/generated.png">'), true);
+    assert.equal(isSubstantiveStoryText('图像链接：https://example.invalid/a.png'), false);
+    assert.equal(isSubstantiveStoryText('<generated-image src="/generated.png" />'), false);
+    assert.equal(isSubstantiveStoryText('![generated][image-1]\n\n[image-1]: /generated.png'), false);
+    assert.equal(isSubstantiveStoryText('{"type":"image_generation","url":"/generated.png"}'), false);
+    assert.equal(isSubstantiveStoryText('{"type":"image_generation","url":"/generated.png"}\n她把灯笼放到窗边。'), true);
+    assert.equal(isSubstantiveStoryText('图片已生成：https://cdn.example.invalid/render.png'), false);
+    assert.equal(isSubstantiveStoryText('https://example.invalid/story-note'), true);
+});
+
 test('preview applies native prompt regex per role/depth to copies only', async () => {
     const calls = [];
     const process = await loadHostPromptProcessor({ regex_placement: roles,

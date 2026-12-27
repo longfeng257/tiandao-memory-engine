@@ -62,7 +62,7 @@ import { WORLD_MODES, resolveWorldMode, normalizeWorldNotes, currentWorldThreads
 import { cachedBuildPlaceAtlas, cachedBuildRelationshipIndex, cachedWorldStoryRecords } from './archive-index-cache.js';
 import { retrieveLongTermFacts, embedLongTermFactVectors, pruneFactVectors, getFactVectorStats } from "./fact-vectors.js";
 import { readMainResponseState, stripStateUpdateMessage } from "./state-protocol.js";
-import { loadHostPromptProcessor, createPromptTextReader, preparePromptHistory } from "./host-prompt.js";
+import { loadHostPromptProcessor, createPromptTextReader, preparePromptHistory, isSubstantiveStoryText } from "./host-prompt.js";
 import { bindCoreHistory, buildChatHistoryReplacement, buildHistoryCoverage, contextualRetrievalQuery } from "./history-builder.js";
 import { createSummaryTaskGate } from "./task-gate.js";
 import { createDebouncedTask } from './debounced-task.js';
@@ -74,10 +74,11 @@ import { reconcileNativeVisibility, rollbackNativeVisibility, visibilitySnapshot
 import { hostRoleplayNames } from './roleplay-context.js';
 import { clearDryRunPrompts, publishDryRunPrompts } from "./prompt-bridge.js";
 import { buildWidgetMarkup } from "./widget-template.js";
-import { normalizeNarrativeNotes } from './narrative-memory.js';
+import { normalizeNarrativeNotes, narrativeGroups } from './narrative-memory.js';
 import { buildLiveArchiveSource, getArchiveReadView, invalidateNarrativeArchiveRange, liveArchiveId } from './live-archive.js';
 import { buildEvidenceView, publicEvidenceText } from './evidence-view.js';
 import { renderNarrativeView } from './narrative-view.js';
+import { archiveInsights, noteRow } from './archive-insights.js';
 import { bindMvuReader } from './mvu-reader.js';
 import { archiveRecordKey, locateArchiveRecord, changeArchiveRecord, archiveEditFields, growthRecord,
     playerArchiveView, roundArchiveChanges } from './archive-records.js';
@@ -1634,25 +1635,24 @@ async function buildL0GroupSummaryInput(chat, turns, settings, ctx) {
 
     const userName = ctx.name1 || "User";
     const charName = validTurns.at(-1)?.msg?.name || ctx.name2 || "Character";
-    const blocks = [], evidenceTexts = [], archiveRounds = [], sceneSources = [];
+    const blocks = [], evidenceTexts = [], archiveRounds = [], sceneSources = [], includedTurns = [];
     for (const turn of validTurns) {
         const roundWindow = turn.window
             || getRoundMessageWindow(chat, turn.idx, settings.includeNativeHidden);
         if (!roundWindow) continue;
-        const lines = [], sources = [];
-        archiveRounds.push({ round: turn.round, sources });
+        const lines = [], sources = [], roundEvidenceTexts = [], roundSceneSources = [];
         const read = index => {
             const raw = readPromptText(index);
             sources.push(raw);
             const item = chat[index];
-            if (isPublicSceneMessage(item)) sceneSources.push({ round: turn.round, text: publicEvidenceText(raw, settings), user: item.is_user });
+            if (isPublicSceneMessage(item)) roundSceneSources.push({ round: turn.round, text: publicEvidenceText(raw, settings), user: item.is_user });
             return cleanMessageText(raw, settings.targetContentTags, settings.customStripTags);
         };
         if (roundWindow.openingMessageIndex >= 0) {
             const openingMsg = chat[roundWindow.openingMessageIndex];
             const openingText = read(roundWindow.openingMessageIndex);
             if (openingText) {
-                evidenceTexts.push(openingText);
+                roundEvidenceTexts.push(openingText);
                 lines.push(`【开场白·${openingMsg.name || charName}】：\n${openingText}`);
             }
         }
@@ -1660,14 +1660,20 @@ async function buildL0GroupSummaryInput(chat, turns, settings, ctx) {
             if (!chat[index]?.is_user) continue;
             const userText = read(index);
             if (userText) {
-                evidenceTexts.push(userText);
+                roundEvidenceTexts.push(userText);
                 lines.push(`【${chat[index].name || userName}】：\n${userText}`);
             }
         }
         const aiText = read(turn.idx);
         const aiName = chat[turn.idx].name || charName;
+        // A blank reply or a reply consisting only of image-generation markup
+        // should advance the cursor without spending a summary request.
+        if (!isSubstantiveStoryText(aiText)) continue;
+        archiveRounds.push({ round: turn.round, sources });
+        includedTurns.push(turn);
+        evidenceTexts.push(...roundEvidenceTexts, aiText);
+        sceneSources.push(...roundSceneSources);
         if (aiText) {
-            evidenceTexts.push(aiText);
             lines.push(`【${aiName}】：\n${aiText}`);
         }
         if (lines.length > 0) {
@@ -1675,8 +1681,8 @@ async function buildL0GroupSummaryInput(chat, turns, settings, ctx) {
         }
     }
     if (blocks.length === 0) return null;
-    const first = validTurns[0];
-    const last = validTurns.at(-1);
+    const first = includedTurns[0];
+    const last = includedTurns.at(-1);
     const firstWindow = first.window || getRoundMessageWindow(chat, first.idx, settings.includeNativeHidden);
     const dialogueText = blocks.join("\n\n");
     return {
@@ -1693,6 +1699,34 @@ async function buildL0GroupSummaryInput(chat, turns, settings, ctx) {
         dialogueText,
         hostContext: buildSummaryHostContext(ctx, settings, currentMemoryReference(ctx), dialogueText, charName),
     };
+}
+
+function hasProcessableTurnContent(turn, settings, mode) {
+    const message = turn?.msg;
+    if (!message || message.is_user) return false;
+    const storyText = cleanMessageText(
+        stripStateUpdateMessage(message).mes,
+        settings.targetContentTags,
+        settings.customStripTags,
+    );
+    if (isSubstantiveStoryText(storyText)) return true;
+    // A main-response reply may intentionally contain only the machine state
+    // block. It still has work to apply when that block is valid.
+    if (mode === 'main_response') {
+        try { readMainResponseState(message.mes); return true; } catch (_) { /* no usable state block */ }
+    }
+    return false;
+}
+
+function advanceLiveStateWithoutChanges(memory, turn, sourceFingerprint = '') {
+    if (!turn || !Number.isInteger(turn.idx) || !Number.isInteger(turn.round)) return false;
+    const cursor = getStateLedgerCursor(memory);
+    if (turn.idx <= cursor.endMessageId || turn.round <= cursor.round) return false;
+    return recordStateLedger(memory, {
+        endMessageId: turn.idx,
+        roundNumber: turn.round,
+        sourceFingerprint,
+    }, memory.stateLedger);
 }
 
 async function buildTurnSummaryInput(chat, msgIdx, settings, ctx, precomputedTurn = null) {
@@ -2450,6 +2484,7 @@ function enqueueLiveStateUpdates(chat, upToIndex, options = {}) {
         if (getPendingSummarySave(ctx) && !await retryPendingSummarySave()) return;
         if (!valid()) return;
         const memory = getChatMemory();
+        const settings = getSettings();
         const sync = ensureLiveStateStorage(memory);
         const latest = sync.entries.at(-1) || sync.base;
         const fingerprint = buildChatMessageFingerprint([chat[upToIndex]])[0];
@@ -2460,13 +2495,25 @@ function enqueueLiveStateUpdates(chat, upToIndex, options = {}) {
         let cursor = getStateLedgerCursor(memory);
         let pending = collectPendingAiTurns(chat, cursor.endMessageId, upToIndex, getSettings().includeNativeHidden);
         if (!pending.length) return;
+        const processablePending = pending.filter(turn => hasProcessableTurnContent(turn, settings, mode));
+        if (!processablePending.length) {
+            const skipped = pending.at(-1);
+            if (advanceLiveStateWithoutChanges(memory, skipped, buildChatMessageFingerprint([chat[skipped.idx]])[0])) {
+                await saveChatMemory();
+                if (valid()) updateStatusBar("✅ 第 " + skipped.round + " 轮无正文变化，已跳过状态整理");
+            }
+            return;
+        }
+        // A trailing blank/image-only reply must not make a valid earlier state
+        // update fail because the main-response block is absent from that reply.
+        let trailingSkipped = pending.filter(turn => turn.idx > processablePending.at(-1).idx);
+        pending = processablePending;
         const task = await acquireSummaryTask({ label: mode === "independent" ? "逐轮同步状态" : "读取正文状态", total: 1, canCancel: true }, valid);
         if (!task) return;
         const signal = task.controller.signal;
         let before = null, sourceSignature = '', target = pending.at(-1), saving = false, stateChatToken = null, archiveSource = null;
         try {
             // When both are due after a reply, one normal summary request returns story and state.
-            const settings = getSettings();
             if (mode === "independent" && options.allowSummary !== false && settings.autoSummarizePerTurn
                 && settings.l0MergeMode !== "manual" && settings.summarizeTiming === "after_reply") {
                 const groups = groupAiTurnsForL0(collectPendingAiTurns(chat, memory.lastProcessedMessageId, upToIndex, settings.includeNativeHidden), resolveL0RoundsPerSummary(settings), true);
@@ -2480,6 +2527,17 @@ function enqueueLiveStateUpdates(chat, upToIndex, options = {}) {
             cursor = getStateLedgerCursor(memory);
             pending = collectPendingAiTurns(chat, cursor.endMessageId, upToIndex, settings.includeNativeHidden);
             if (!pending.length) return;
+            const afterSummaryProcessable = pending.filter(turn => hasProcessableTurnContent(turn, settings, mode));
+            if (!afterSummaryProcessable.length) {
+                const skipped = pending.at(-1);
+                if (advanceLiveStateWithoutChanges(memory, skipped, buildChatMessageFingerprint([chat[skipped.idx]])[0])) {
+                    await saveChatMemory();
+                    if (valid()) updateStatusBar("✅ 第 " + skipped.round + " 轮无正文变化，已跳过状态整理");
+                }
+                return;
+            }
+            trailingSkipped = pending.filter(turn => turn.idx > afterSummaryProcessable.at(-1).idx);
+            pending = afterSummaryProcessable;
             target = pending.at(-1);
             sourceSignature = recoveryChatSignature(chat.slice(0, target.idx + 1));
             stateChatToken = markSummaryChat(chatKey);
@@ -2532,6 +2590,11 @@ function enqueueLiveStateUpdates(chat, upToIndex, options = {}) {
             before = { ...clonePlainData(savedStateFields(memory)), baseCursor };
             if (!recordStateLedger(memory, { endMessageId: target.idx, roundNumber: target.round,
                 sourceFingerprint: buildChatMessageFingerprint([chat[target.idx]])[0], archiveSource }, next)) return;
+            const trailing = trailingSkipped.at(-1);
+            if (trailing && trailing.idx > target.idx) {
+                advanceLiveStateWithoutChanges(memory, trailing, buildChatMessageFingerprint([chat[trailing.idx]])[0]);
+                target = trailing;
+            }
             saving = true;
             await saveChatMemory();
             saving = false;
@@ -2785,6 +2848,9 @@ async function processSingleAiTurn(targetMessageId, isManual = false, options = 
         // 空回复无需调用 API，但必须推进游标，避免后台队列永远卡在同一楼。
         memoryData.lastProcessedMessageId = lastTurn.idx;
         memoryData.lastProcessedRound = lastTurn.round;
+        if (memoryData.stateSync) {
+            advanceLiveStateWithoutChanges(memoryData, lastTurn, buildChatMessageFingerprint([chat[lastTurn.idx]])[0]);
+        }
         if (isCurrentChat(chatKey)) await saveChatMemory();
         return true;
     }
@@ -4138,10 +4204,8 @@ function initFloatingWidget() {
                 }
                 if (jump) {
                     const input = document.getElementById('tiandao_characters_search');
-                    const view = document.getElementById('tiandao_character_view');
-                    if (input?.value || (view && view.value !== 'ledger')) {
+                    if (input?.value) {
                         if (input) input.value = '';
-                        if (view) view.value = 'ledger';
                         renderCharacterArchive();
                     }
                 }
@@ -4993,38 +5057,21 @@ function renderCharacterArchive(planningMemory = null, memoryData = null, { rese
     const list = document.getElementById('tiandao_characters_list');
     if (!search || !list) return;
     const ctx = getSTContext(), scope = getStateSaveKey(ctx);
-    const selector = document.getElementById('tiandao_character_view');
     if (scope !== characterArchiveScope) {
         characterArchiveScope = scope;
         search.value = '';
-        if (selector) selector.value = 'ledger';
         lastCharacterArchiveHtml = '';
     }
     memoryData ||= getChatMemory();
     const archive = planningMemory || getPlanningMemory(ctx, memoryData);
-    const view = selector?.value || 'ledger';
     refreshMvuReader?.();
-    const placeholder = view === 'ledger' ? '搜索人物姓名或别名' : '搜索当前视图中的人物或事项';
+    const placeholder = '搜索人物姓名或别名';
     search.placeholder = placeholder;
     search.setAttribute('aria-label', placeholder);
-    let html;
-    if (view !== 'ledger') {
-        const page = document.getElementById('td-character-narrative-category')?.value;
-        html = renderNarrativeView({ ...archive,
-            archivePool: playerArchiveView(archive, ledgerUserNames(ctx), { includeLegacyNarrative: true }),
-        }, {
-            category: !resetPage && page?.startsWith(view + ':') ? page : view,
-            person: person ?? document.getElementById('td-character-narrative-person')?.value ?? '',
-            query: search.value,
-            actions: archiveRecordActions,
-            enabled: getSettings().narrativeMemory === true,
-            allowedCategories: [view],
-            idPrefix: 'td-character-narrative',
-        });
-    } else {
-        const relations = cachedBuildRelationshipIndex(getArchiveReadView(archive), memoryData.stateLedger?.characters || {}, {}, archive.archivePool);
-        html = buildLedgerHtml(memoryData, undefined, { view: 'characters', relations, characterQuery: search.value });
-    }
+    const relations = cachedBuildRelationshipIndex(getArchiveReadView(archive), memoryData.stateLedger?.characters || {}, {}, archive.archivePool);
+    const html = buildLedgerHtml(memoryData, undefined, {
+        view: 'characters', includeFreshness: false, relations, characterQuery: search.value, planning: archive,
+    });
     if (html !== lastCharacterArchiveHtml || list !== lastCharacterArchiveList) {
         const restore = captureLedgerDisclosureState(list, scope);
         list.innerHTML = html;
@@ -5036,7 +5083,6 @@ function renderCharacterArchive(planningMemory = null, memoryData = null, { rese
 
 function buildCharacterRelationships(index, name, characters, enabled, variableEntries) {
     const rows = index ? projectRelationships(index, name, { includeRecords: true }) : [];
-    if (!rows.length && !enabled && !variableEntries.length) return '';
     const lane = (label, items) => !items.length ? '' : '<div class="sw-relation-lane"><b>' + label + '</b>'
         + items.map(({ states, status, audience, topic }) => {
             const latest = states.at(-1);
@@ -5062,7 +5108,7 @@ function buildCharacterRelationships(index, name, characters, enabled, variableE
                 ? '<button type="button" class="tiandao-btn tiandao-btn-sm" data-ledger-jump="' + escapeHTML(target.id) + '" title="查看对方视角">→ ' + escapeHTML(target.name) + '</button>'
                 : '<strong>→ ' + escapeHTML(target.name) + '</strong>')
             + lane('公开关系', open) + lane('私下关系', limited) + '</div>').join('')
-            : variableHtml ? '' : '<small class="tiandao-field-caption">暂无明确的关系变化</small>') + variableHtml + '</section>';
+            : variableHtml ? '' : `<small class="tiandao-field-caption">${enabled ? '暂无明确的关系变化' : '关系档案未开启'}</small>`) + variableHtml + '</section>';
 }
 
 let worldViewScope = '', worldPage = 0;
@@ -5162,30 +5208,10 @@ function bindWorldArchiveUI() {
         const ctx = getSTContext(), chat = ctx.chat;
         const id = chat?.findLastIndex(message => isAiReplyMessage(message, getSettings().includeNativeHidden)) ?? -1;
         return { scope: getStateSaveKey(ctx), chat, id, message: chat?.[id], swipe: chat?.[id]?.swipe_id,
-            visible: document.getElementById('tiandao_character_view')?.value === 'ledger' };
+            visible: true };
     });
     document.getElementById('tiandao_characters_search')?.addEventListener('input', () => {
         scheduleArchiveSearch('characters', () => renderCharacterArchive(null, null, { resetPage: true }));
-    });
-    document.getElementById('tiandao_character_view')?.addEventListener('change', () => {
-        const selected = document.getElementById('td-character-narrative-person')?.value
-            ?? document.getElementById('tiandao_characters_list')?.querySelector('[data-ledger-person][aria-pressed="true"]')?.dataset.ledgerPerson;
-        document.getElementById('tiandao_characters_search').value = '';
-        if (selected) ledgerSelection = selected;
-        renderCharacterArchive(null, null, { resetPage: true, person: selected });
-    });
-    const characterNarrativeList = document.getElementById('tiandao_characters_list');
-    characterNarrativeList?.addEventListener('change', event => {
-        const id = event.target.id;
-        if (id !== 'td-character-narrative-category' && id !== 'td-character-narrative-person') return;
-        renderCharacterArchive(null, null, { resetPage: id === 'td-character-narrative-person' });
-        document.getElementById(id)?.focus();
-    });
-    characterNarrativeList?.addEventListener('click', event => {
-        const node = event.target.closest?.('button[data-narrative-person]');
-        if (!node) return;
-        renderCharacterArchive(null, null, { resetPage: true, person: node.dataset.narrativePerson });
-        document.getElementById('td-character-narrative-person')?.focus();
     });
     document.getElementById('tiandao_factions_search')?.addEventListener('input', () => {
         scheduleArchiveSearch('factions', () => renderFactionArchive(null, true));
@@ -5749,7 +5775,7 @@ function getLedgerFreshness(memoryData) {
     const archiveProgress = getArchiveSyncProgress(memoryData, getSettings(), stateCursor.round);
     if (mode !== "with_summary") detail = detail.replace("账本将在 L0 总结成功并保存后更新", "账本将在回复完成后的状态同步成功并保存后更新")
         .replace("后续变化将在下一次 L0 总结成功并保存后更新", "后续变化将在下一次回复完成并同步成功后更新");
-    if (memoryData.stateSync?.lastError) detail += " 同步失败：" + memoryData.stateSync.lastError.message;
+    if (memoryData.stateSync?.lastError) detail += " 状态同步失败：" + memoryData.stateSync.lastError.message;
     return { snapshotRound, latestRound, pendingRounds, stale: stale || Boolean(memoryData.stateSync?.lastError), title, detail, mode, archiveProgress };
 }
 
@@ -5810,7 +5836,8 @@ function buildLedgerFreshnessHtml(freshness, memoryBusy = false, showReorganize 
     return `<div class="tiandao-ledger-freshness${freshness.stale ? " is-stale" : ""}" role="status">
         <strong>${escapeHTML(freshness.title)}</strong>
         <span>${escapeHTML(freshness.detail)}</span>
-        ${freshness.archiveProgress ? `<span>档案同步：${escapeHTML(freshness.archiveProgress)}</span>` : ''}
+        ${freshness.archiveProgress ? `<span>档案核验：${escapeHTML(freshness.archiveProgress)}</span>
+            ${/校验失败/.test(freshness.archiveProgress) ? '<small class="tiandao-field-caption">档案核验失败表示该轮分类证据未通过校验，不等同于状态账本同步失败。可在诊断页重新梳理或按原文核对。</small>' : ''}` : ''}
         <div class="sw-ledger-actions">
             ${canRetry ? `<button type="button" data-retry-state class="tiandao-btn tiandao-btn-sm" ${memoryBusy ? "disabled" : ""}>${freshness.mode === "main_response" ? "重新读取正文状态（不调用 API）" : "同步状态（调用 API）"}</button>` : ""}
             ${canReorganize ? `<button type="button" data-reorganize-round-state class="tiandao-btn tiandao-btn-sm" ${memoryBusy ? "disabled" : ""} title="${freshness.mode === "main_response" ? "重新解析本轮回复中的状态区块，不改动剧情总结" : "基于上一轮状态快照重新提取本轮状态账本，不改动剧情总结"}">重新整理本轮状态</button>` : ""}
@@ -5976,6 +6003,50 @@ function buildLedgerCharacterTodos(todos, chars, characterName, memoryBusy) {
     return `<details class="tiandao-char-todos" open><summary>人物待办 · ${open} 未完成</summary>${buildLedgerTodoList(own, chars, memoryBusy)}</details>`;
 }
 
+function characterInsightText(row) {
+    const values = Array.isArray(row) ? row : [row];
+    return values.filter(value => value !== undefined && value !== null && String(value).trim())
+        .map(value => escapeHTML(value)).join(' · ');
+}
+
+function buildCharacterExperienceHtml(planning, name, chars) {
+    const archive = getArchiveReadView(planning, Infinity, { includeLegacyNarrative: true });
+    const groups = (typeof narrativeGroups === 'function' ? narrativeGroups(archive, Infinity, chars, { includeRecords: true }) : [])
+        .filter(group => group.kind === 'experience'
+            && (group.ownerEntityId === name || group.name === name
+                || group.records.some(record => record.note.ownerEntityId === name)));
+    const records = groups.flatMap(group => group.records.map(record => ({ group, record })))
+        .sort((a, b) => b.record.endMessageId - a.record.endMessageId);
+    const rows = records.map(({ group, record }) => {
+        const note = record.note;
+        const meta = [note.perspective, note.visibility === 'private' ? '私密' : '公开', note.knownAt && `获知于${note.knownAt}`]
+            .filter(Boolean).join(' · ');
+        return `<article class="tiandao-char-experience-entry">
+            <div class="tiandao-field-caption">${escapeHTML(meta || '个人记录')} · ${escapeHTML(record.roundRange || '')}</div>
+            <strong>${escapeHTML(group.topic || group.name || '个人经历')}</strong>
+            <div>${characterInsightText(noteRow(record).slice(1))}</div>
+        </article>`;
+    }).join('');
+    return `<section class="tiandao-char-profile-section tiandao-char-experience" aria-label="个人经历与知情范围">
+        <div class="tiandao-char-section-heading"><strong>个人经历与知情范围</strong><span class="tiandao-field-caption">${records.length} 条</span></div>
+        ${rows || '<div class="tiandao-empty-hint">暂无单独记录的个人经历或知情范围</div>'}
+    </section>`;
+}
+
+function buildCharacterTimelineHtml(planning, name) {
+    const projection = typeof archiveInsights === 'function' ? archiveInsights(planning, 'timeline', { person: name }) : { cards: [] };
+    const cards = (projection?.cards || []).slice().sort((a, b) => (b.n || 0) - (a.n || 0));
+    const rows = cards.map(card => `<article class="tiandao-char-timeline-entry">
+        <div class="tiandao-field-caption">${escapeHTML([card.badge, card.n ? `第${card.n}轮` : ''].filter(Boolean).join(' · '))}</div>
+        <strong>${escapeHTML(card.title || '个人记录')}</strong>
+        ${(card.main || []).map(characterInsightText).filter(Boolean).map(text => `<div>${text}</div>`).join('')}
+    </article>`).join('');
+    return `<section class="tiandao-char-profile-section tiandao-char-timeline" aria-label="个人时间线">
+        <div class="tiandao-char-section-heading"><strong>个人时间线</strong><span class="tiandao-field-caption">${cards.length} 条</span></div>
+        ${rows || '<div class="tiandao-empty-hint">暂无可展示的个人时间线</div>'}
+    </section>`;
+}
+
 function ledgerTodoChanges(items, base, round, chars) {
     const changes = new Map();
     if (!round) return changes;
@@ -6079,8 +6150,7 @@ function ledgerChanges(memory, entries, items) {
 
 function buildLedgerChangesHtml(delta, chars) {
     const cards = [...delta.changes].map(([id, rows]) => `<section class="sw-ledger-panel">
-        <div class="sw-ledger-heading"><strong>${escapeHTML(characterDisplayName(id, chars[id]))} · 状态变化</strong>
-            <button type="button" class="tiandao-btn tiandao-btn-sm" data-ledger-jump="${escapeHTML(id)}">查看账本 →</button></div>
+        <div class="sw-ledger-heading"><strong>${escapeHTML(characterDisplayName(id, chars[id]))} · 状态变化</strong></div>
         ${rows.join('')}</section>`);
     for (const id of delta.removed) cards.push(`<section class="sw-ledger-panel">移除人物 · ${escapeHTML(id)}</section>`);
     if (!delta.changes.size && !delta.removed.length) cards.unshift(`<div class="sw-ledger-panel">${!delta.from
@@ -6092,7 +6162,7 @@ function buildCharacterVariablesHtml(entries) {
     if (!entries.length) return '';
     const rows = entries.map(({ label, value }) => `<div class="tiandao-char-variable-row">
         <b>${escapeHTML(label)}</b><code>${escapeHTML(value)}</code></div>`).join('');
-    return `<details class="tiandao-char-variables"><summary>状态变量 · ${entries.length} 项</summary>
+    return `<details class="tiandao-char-variables" open><summary>状态变量 · ${entries.length} 项</summary>
         <div class="tiandao-char-variable-list">${rows}</div></details>`;
 }
 
@@ -6252,15 +6322,16 @@ function buildLedgerHtml(memoryData, freshness = getLedgerFreshness(memoryData),
                 </div>`;
             })()
             : "";
-        const itemTrackingHtml = inventoryItems.length || placedItems.length
-            ? `<div class="tiandao-char-prop"><b>物品追踪</b></div>${itemHtml}${placedHtml}`
-            : "";
         const removedHtml = removedItems.length > 0
             ? `<details class="tiandao-char-removed-section">
                 <summary>已脱下/摘下记录 · ${removedItems.length}</summary>
                 <div class="tiandao-item-list">${renderItemChips(removedItems, "removed", true)}</div>
             </details>`
             : "";
+        const itemTrackingHtml = `<section class="tiandao-char-profile-section tiandao-char-items" aria-label="物品追踪">
+            <div class="tiandao-char-section-heading"><strong>物品追踪</strong><span class="tiandao-field-caption">${inventoryItems.length + placedItems.length} 件</span></div>
+            ${itemHtml || placedHtml ? `${itemHtml}${placedHtml}` : '<div class="tiandao-empty-hint">暂无随身或放置物品记录</div>'}
+        </section>`;
         const displayName = characterDisplayName(name, info);
         const displayAliases = [...new Set([...(Array.isArray(info.aliases) ? info.aliases : []), ...(displayName !== name ? [name] : [])])].filter(alias => alias !== displayName);
         const aliasHtml = displayAliases.length > 0
@@ -6268,6 +6339,8 @@ function buildLedgerHtml(memoryData, freshness = getLedgerFreshness(memoryData),
             : "";
         const appearance = normalizeCharacterAppearance(info);
         const growthHtml = buildLedgerGrowthTimeline(info, chars, name);
+        const experienceHtml = buildCharacterExperienceHtml(planning, name, chars);
+        const timelineHtml = buildCharacterTimelineHtml(planning, name);
         const characterTodosHtml = buildLedgerCharacterTodos(normalizedTodos, chars, name, memoryBusy);
         const away = info.present === false;
         const worldProgress = worldThreads.filter(record => record.note.stage !== 'resolved' && record.note.actorType !== 'faction' && record.note.actor === name);
@@ -6319,6 +6392,8 @@ function buildLedgerHtml(memoryData, freshness = getLedgerFreshness(memoryData),
                     ${removedHtml}
                     ${itemTrackingHtml}
                     ${viewHtml}
+                    ${experienceHtml}
+                    ${timelineHtml}
                     ${worldProgressHtml}
                     ${characterTodosHtml}
                     ${buildCharacterRelationships(options.relations, name, chars, settings.relationshipMemory, relationValues)}
@@ -6337,12 +6412,8 @@ function buildLedgerHtml(memoryData, freshness = getLedgerFreshness(memoryData),
         <div class="sw-ledger-heading sw-ledger-banner">
             <span class="sw-ledger-tag">${escapeHTML(range + changes)}</span>
             <span title="快照故事时间"><i class="fa-regular fa-clock" aria-hidden="true"></i> ${delta.oldTime ? `<s>${escapeHTML(delta.oldTime)}</s> → ` : ''}<strong>${escapeHTML(delta.time)}</strong></span>
-            <span class="sw-ledger-banner-actions">
-                ${freshness.latestRound > 0 ? `<button type="button" class="tiandao-btn tiandao-btn-sm" data-reorganize-round-state ${memoryBusy ? 'disabled' : ''} title="${freshness.mode === 'main_response' ? '重新解析本轮回复中的状态区块，不改动剧情总结' : '基于上一轮状态快照重新提取本轮状态账本，不改动剧情总结'}">重新整理本轮状态</button>` : ''}
-                ${entries.length ? '<button type="button" class="tiandao-btn tiandao-btn-sm" data-ledger-jump="">完整人物账本 →</button>' : ''}
-            </span>
         </div>
-        ${options.includeFreshness !== false || freshness.stale ? buildLedgerFreshnessHtml(freshness, memoryBusy, false) : ''}
+        ${options.includeFreshness !== false ? buildLedgerFreshnessHtml(freshness, memoryBusy, false) : ''}
         <div class="sw-ledger-grid">
             <div class="sw-ledger-stack">${buildArchiveChangesHtml(archiveChanges)}${buildLedgerChangesHtml(delta, chars)}</div>
             <div class="sw-ledger-stack">${buildLedgerReviews(records, ledgerFactCandidates(ctx, memoryData), memoryBusy)}${todoPanel}</div>
@@ -6352,8 +6423,7 @@ function buildLedgerHtml(memoryData, freshness = getLedgerFreshness(memoryData),
     <section class="sw-ledger-characters" aria-label="人物账本">${matchingEntries.length ? `
         <aside class="sw-ledger-directory" aria-label="人物名录">${directory}</aside>
         <div class="sw-ledger-stack">
-            <div class="sw-ledger-heading"><strong>人物账本 · ${matchingEntries.length}</strong>
-                ${entries.length > 1 ? `<button type="button" class="tiandao-btn tiandao-btn-sm" data-ledger-compare aria-pressed="${ledgerCompare}">${ledgerCompare ? '单人详情' : '多人对照'}</button>` : ''}</div>
+            <div class="sw-ledger-heading"><strong>人物账本 · ${matchingEntries.length}</strong></div>
             <div class="sw-ledger-stack">${charCards.join('')}</div>
         </div>` : '<div class="tiandao-empty-hint">' + (query ? '没有匹配的人物' : '暂无重要人物记录') + '</div>'}</section>`;
     return options.view === 'overview' ? overview : options.view === 'characters' ? characters : overview + characters;

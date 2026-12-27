@@ -21,7 +21,7 @@ import * as liveArchive from '../live-archive.js';
 import * as evidence from '../evidence-view.js';
 import { createSummaryTaskGate } from '../task-gate.js';
 import { createDebouncedTask } from '../debounced-task.js';
-import { createPromptTextReader } from '../host-prompt.js';
+import { createPromptTextReader, isSubstantiveStoryText } from '../host-prompt.js';
 
 const source = readFileSync(new URL('../index.js', import.meta.url), 'utf8')
     .replace(/^import[\s\S]*?;\r?\n/gm, '').split('(async function initTiandaoMemoryExtension()')[0];
@@ -44,7 +44,7 @@ function harness(count = 2) {
     const nodes = new Map();
     const scope = vm.createContext({ ...engine, ...facts, ...places, ...relationships, ...world, ...vectors, ...history, ...recovery, ...persistence, ...roleplayContext, ...archiveIndexCache, ...archiveRecords, ...liveArchive, ...evidence, paginateArchive,
         renderNarrativeView, normalizeNarrativeNotes,
-        createSummaryTaskGate, createDebouncedTask, createPromptTextReader, AbortController, structuredClone, setTimeout, clearTimeout, console,
+        createSummaryTaskGate, createDebouncedTask, createPromptTextReader, isSubstantiveStoryText, AbortController, structuredClone, setTimeout, clearTimeout, console,
         document: { getElementById: id => nodes.get(id) }, window: {}, SillyTavern: { getContext: () => current },
         confirm: text => { confirmations.push(text); return true; },
         clearDryRunPrompts() {}, preparePromptHistory: chat => chat.map(message => ({ ...message })),
@@ -230,6 +230,24 @@ test('人物数值保留零与布尔值，总览只列变化的子键且转义�
     assert.match(overview, /状态变量 · relationships › 林舟 › 信任[\s\S]*<s>10<\/s> → 0/);
     assert.match(overview, /&lt;img src=x&gt;/);
     assert.doesNotMatch(overview, /<img src=x>|同盟|体力/);
+});
+
+test('人物档案在同一张人物卡中同时保留经历、时间线、关系和待办分区', () => {
+    const h = harness(2), memory = h.current().chatMetadata.tiandao_memory;
+    const ledger = structuredClone(memory.stateLedger);
+    ledger.characters = { 旅人: { variables: { 风险: '中等' }, inventory: [], placedItems: [] } };
+    engine.recordStateLedger(memory, { endMessageId: 1, roundNumber: 1 }, ledger);
+    const card = h.api.buildLedgerHtml(memory, undefined, { view: 'characters' });
+    for (const heading of ['个人经历与知情范围', '个人时间线', '人物关系', '人物待办', '物品追踪']) {
+        assert.match(card, new RegExp(heading));
+    }
+    assert.doesNotMatch(card, /tiandao_character_view|人物视图/);
+});
+
+test('人物档案不带账本同步或重新整理入口', () => {
+    const h = harness(2), memory = h.current().chatMetadata.tiandao_memory;
+    const card = h.api.buildLedgerHtml(memory, undefined, { view: 'characters', includeFreshness: false });
+    assert.doesNotMatch(card, /账本快照|同步状态|重新整理本轮|data-reorganize-round-state/);
 });
 
 test('the opt-in place panel, preview and generation see only saved notes from the active chat', async t => {

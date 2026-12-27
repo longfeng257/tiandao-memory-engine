@@ -55,25 +55,29 @@ test("settings point to the active archive tabs", () => {
     for (const name of ['地点', '人物', '势力', '事实', '脉络']) assert.ok(markup.includes(`档案 → ${name}`));
     assert.doesNotMatch(markup, /档案 → 关系/);
     assert.match(markup, /id="tiandao_book_factions" aria-controls="tiandao_factions_panel"/);
-    assert.match(markup, /id="tiandao_character_view"[^>]*>[\s\S]*?个人经历与知情范围[\s\S]*?个人时间线[\s\S]*?关系图/);
+    assert.doesNotMatch(markup, /id="tiandao_character_view"/);
+    assert.match(markup, /每个人物的一份档案会同时展示账本、经历与知情范围、个人时间线、关系图/);
     for (const name of ['scene_memory', 'scoped_ledger', 'narrative_memory']) {
         assert.ok(markup.includes(`id="tiandao_${name}" type="checkbox"`));
     }
     assert.match(markup, /id="tiandao_book_narrative" aria-controls="tiandao_narrative_panel"/);
     assert.match(markup, /id="tiandao_narrative_search" type="search"/);
     assert.doesNotMatch(markup, /旧历史在剧情页提取|剧情页可从关系双方反查|原文依据可在剧情页查看/);
+    const archiveNav = markup.slice(markup.indexOf('<nav class="tiandao-bookmarks"'), markup.indexOf('</nav>', markup.indexOf('<nav class="tiandao-bookmarks"')));
+    assert.ok(archiveNav.indexOf('id="tiandao_book_characters"') < archiveNav.indexOf('id="tiandao_book_places"'));
 });
 
-test("archive cleanup sits above the archive books, separate from story rebuild", () => {
+test("archive cleanup lives in diagnostics, separate from archive browsing", () => {
     const markup = buildWidgetMarkup();
     const archiveStart = markup.indexOf('id="tiandao_tab_archive_content"');
     const story = markup.slice(markup.indexOf('id="tiandao_tab_story_content"'), archiveStart);
     assert.match(story, /轮次整理[\s\S]*?id="tiandao_story_rebuild_all_btn"/);
-    assert.doesNotMatch(story, /tiandao_cleanup_/);
-    const tools = markup.slice(archiveStart, markup.indexOf('<nav class="tiandao-bookmarks"', archiveStart));
+    assert.doesNotMatch(markup.slice(archiveStart, markup.indexOf('id="tiandao_tab_debug_content"')), /tiandao_cleanup_/);
+    const debugStart = markup.indexOf('id="tiandao_tab_debug_content"');
+    const tools = markup.slice(debugStart, markup.indexOf('id="tiandao_tab_settings_content"', debugStart));
     assert.match(tools, /<button type="button" id="tiandao_cleanup_open"[^>]*aria-controls="tiandao_cleanup_panel"[^>]*>重新梳理 · 保留剧情<\/button>/);
     const panel = tools.match(/<section id="tiandao_cleanup_panel"[^>]* hidden>([\s\S]*?)<\/section>/)?.[1];
-    assert.ok(panel, "cleanup preview starts hidden above the archive bookmarks");
+    assert.ok(panel, "cleanup preview starts hidden in diagnostics");
     const scopes = [...panel.matchAll(/<input type="checkbox" data-cleanup-scope="([a-z]+)"([^>]*)>/g)];
     assert.deepEqual(scopes.map(match => match[1]).sort(), ["characters", "growth", "items", "places", "relations", "todos", "world"]);
     assert.deepEqual(scopes.filter(match => /\bchecked\b/.test(match[2])).map(match => match[1]).sort(), ["items", "relations"]);
