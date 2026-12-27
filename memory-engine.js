@@ -1,5 +1,8 @@
 import { normalizeFarHistory, trimFarHistoryFromRound, invalidateFarHistoryRange, mapFarHistoryAfterDeletion, chooseFarHistorySegmentBaseline, buildFarHistoryCommit } from './far-history.js';
 import { parseStoryTime, storyTimeMentions } from './story-clock.js';
+import { normalizeStatusStory, rebaseStatusStory, syncCharacterStatus } from './character-status-sync.js';
+import { CHARACTER_EVENT_RULE, normalizeCharacterEvents } from './character-events.js';
+export { characterStatusHistory } from './character-status-sync.js';
 import { buildEvidenceView, containsPublicEvidence, publicEvidenceText } from './evidence-view.js';
 import { normalizeSceneState, journeyLabel } from './scene-journeys.js';
 import { settleScene } from './scene-memory.js';
@@ -392,7 +395,7 @@ function buildStateDelta(previous, next, root = true) {
                 patch[key] = { t: "v", v: deepClone(next[key]) };
                 continue;
             }
-            if (root && key === 'sceneState') {
+            if (root && (key === 'sceneState' || key === 'statusStory')) {
                 if (JSON.stringify(previous[key]) !== JSON.stringify(next[key])) patch[key] = { t: 'v', v: deepClone(next[key]) };
                 continue;
             }
@@ -791,11 +794,33 @@ export function applyStateChanges(previous, payload, roundNumber = 0, sourceText
         { ...patch, todosAdd: resolveTodoPeople(patch.todosAdd, identityChars) }, roundNumber);
     const ledger = normalizeStateLedger({ ...previous, time: clock.time,
         characters: chars, todosAndPromises: reviewDeadlines(previous, todos, clock) });
-    return settleScene(previous, reviewBodyChanges(previous, ledger, patch.characters, sourceText), sourceText, roundNumber, sceneOptions);
+    return finishLedger(previous, ledger, patch.characters, sourceText, roundNumber, { ...sceneOptions, statusBaseRound: payload.baseRound });
+}
+
+function finishLedger(previous, ledger, changes, sourceText, round, options) {
+    const reviewed = reviewBodyChanges(previous, ledger, changes, sourceText);
+    const updated = withReplyStatus(reviewed, previous, round, options) || reviewed;
+    return settleScene(previous, updated, sourceText, round, options);
+}
+
+function withReplyStatus(ledger, previous, round, options) {
+    const oldTime = ledger.time;
+    if (!syncCharacterStatus(ledger, previous, round, options)) return null;
+    if (oldTime !== ledger.time) ledger.todosAndPromises = expireTodosByStoryTime(ledger.todosAndPromises, ledger.time);
+    return normalizeStateLedger(ledger);
+}
+
+// Keep the local status source separate from the prompt, which may only contain <content>.
+function statusSources(turn) {
+    if (!turn.archiveRounds?.length) return { statusText: turn.statusText, statusAvatar: turn.statusAvatar };
+    return { statusRounds: turn.archiveRounds.filter(row => !turn.startRound || row.round >= turn.startRound)
+        .map(row => ({ round: row.round, endMessageId: row.endMessageId,
+            statusAvatar: row.statusAvatar, statusText: row.statusText ?? row.sources?.at(-1) })) };
 }
 
 // 成长历史只用于账本回看，独立提取和合并归档都只发送当前项。
 function promptLedgerField(key, value) {
+    if (key === 'statusStory' && this.characters && this.todosAndPromises) return undefined;
     if (key === 'wear' && typeof value === 'string') return formatWearText(value);
     if (key === 'removedItemsLock' && Array.isArray(value)) return value.map(formatRemovedItem);
     return key === 'history' && typeof this.dimension === 'string' && typeof this.key === 'string' ? undefined : value;
@@ -829,6 +854,7 @@ export async function extractStateChanges(settings, ledger, turn, options = {}) 
             payload = parseStateUpdateJson(output);
             if (payload.baseRound !== baseRound) throw Error('状态基准轮次不匹配');
             next = applyStateChanges(ledger, payload, turn.roundNumber, growthSource(turn), {
+                ...statusSources(turn),
                 primaryName: turn.userName, sceneMemory: settings.sceneMemory, sceneSources: turn.sceneSources,
                 priorArchive: options.priorArchive, startMessageId: turn.startMessageId,
                 placeMemory: settings.placeMemory, narrativeMemory: settings.narrativeMemory,
@@ -1065,6 +1091,7 @@ const MEMORY_ENTRY_FIELDS = new Set([
     "endMessageId",
     "text",
     "keywords",
+    "characterEvents",
     "placeNotes",
     "archiveProcessed",
     "archiveIssues",
@@ -1149,7 +1176,7 @@ function sanitizeMemoryEntry(item, expectedLevel = null) {
         if (processed.length) item[key] = processed;
         else delete item[key];
     }
-    for (const [field, normalize] of [['narrativeNotes', normalizeNarrativeNotes], ['relationNotes', normalizeRelationNotes], ['worldNotes', normalizeWorldNotes], ['worldDecisions', normalizeWorldDecisions]]) {
+    for (const [field, normalize] of [['characterEvents', normalizeCharacterEvents], ['narrativeNotes', normalizeNarrativeNotes], ['relationNotes', normalizeRelationNotes], ['worldNotes', normalizeWorldNotes], ['worldDecisions', normalizeWorldDecisions]]) {
         if (item[field] === undefined) continue;
         const notes = item.level === 0 ? normalize(item[field]) : [];
         if (notes.length) item[field] = notes;
@@ -2473,9 +2500,14 @@ export function reconcileMemoryAfterMessageDeletion(
         // Read the original transition before restoring growth into the surviving record.
         const previousSourceGrowth = new Map(sourceGrowth);
         rebaseGrowthStorage(oldGrowthStorage.get(item), mapSourceRound, null, [], sourceGrowth);
-        if (retainedSet.has(item)) rebaseGrowthStorage(item.postStateSnapshot || item.postStateDelta,
-            mapSourceRound, precedingGrowth, [], previousSourceGrowth);
+        if (retainedSet.has(item)) {
+            const storage = item.postStateSnapshot || item.postStateDelta;
+            rebaseGrowthStorage(storage, mapSourceRound, precedingGrowth, [], previousSourceGrowth);
+            rebaseStatusStory(storage, mapSourceRound, cutoff, removedCount);
+        }
     }
+    rebaseStatusStory(memoryData.stateLedger, mapSourceRound, cutoff, removedCount);
+    rebaseStatusStory(previousState, mapSourceRound, cutoff, removedCount);
     rebaseGrowthStorage(memoryData.stateLedger, mapSourceRound, new Map(precedingGrowth), [], new Map(sourceGrowth));
     rebaseGrowthStorage(previousState, mapSourceRound, new Map(precedingGrowth), [], new Map(sourceGrowth));
     memoryData.archivePool = retained;
@@ -3434,9 +3466,11 @@ function normalizeStateLedger(value, { preserveLegacyAppearance = false } = {}) 
         }
     }
     const sceneState = normalizeSceneState(source.sceneState, characters);
+    const statusStory = normalizeStatusStory(source.statusStory);
     return {
         time: asString(source.time, "未知时间"),
         ...(sceneState ? { sceneState } : {}),
+        ...(statusStory ? { statusStory } : {}),
         characters,
         todosAndPromises: normalizeTodoList(resolveTodoPeople(source.todosAndPromises, characters)),
     };
@@ -3675,11 +3709,11 @@ export function mergeStateLedger(oldLedger, parsedLedger, roundNumber = 0, sourc
     ), clock);
 
     if (!nextChars) {
-        return settleScene(previous, reviewBodyChanges(previous, {
+        return finishLedger(previous, {
             time: clock.time,
             characters: normalizeStateLedger(previous).characters,
             todosAndPromises: mergedTodos,
-        }, nextChars, sourceText), sourceText, roundNumber, sceneOptions);
+        }, nextChars, sourceText, roundNumber, sceneOptions);
     }
 
     const mergedChars = {};
@@ -3743,7 +3777,7 @@ export function mergeStateLedger(oldLedger, parsedLedger, roundNumber = 0, sourc
         restoreConflictingItems(previousChars, ledger.characters, conflicts);
         onItemConflict?.([...conflicts.keys()]);
     }
-    return settleScene(previous, reviewBodyChanges(previous, ledger, nextChars, sourceText), sourceText, roundNumber, sceneOptions);
+    return finishLedger(previous, ledger, nextChars, sourceText, roundNumber, sceneOptions);
 }
 
 function retainExtractedFactIds(changes, previousStore) {
@@ -4023,6 +4057,7 @@ ${dialogueText}
 
     if (incrementalState) userPrompt += "\n【状态基准】第 " + stateBaseRound + " 轮结束；状态只提取该基准之后的新变化，剧情总结仍覆盖第 " + roundRange + " 轮全部事实。";
     if (settings.scopedLedger && !summaryOnly) systemPrompt += EXTRACTION_SCOPE_RULE;
+    systemPrompt += '\n' + CHARACTER_EVENT_RULE;
     if (settings.longTermMemory === true) systemPrompt += '\n' + buildFactExtractionInstruction();
     const archivePlan = planArchiveExtraction(settings, working.stateSync?.archives, startRound, currentRound,
         turnInfo.archiveRounds, dialogueText);
@@ -4205,13 +4240,18 @@ ${dialogueText}
     const stateSource = getStateLedgerAtMessage(working, endMessageId);
     let itemConflicts;
     const sceneOptions = { primaryName: userName, sceneMemory: settings.sceneMemory,
+        ...statusSources(turnInfo), statusBaseRound: stateBaseRound,
         priorArchive, startMessageId, placeMemory: settings.placeMemory, narrativeMemory: settings.narrativeMemory,
         sceneSources: turnInfo.sceneSources?.filter(row => !incrementalState || !row.round || row.round > stateBaseRound) };
+    // A usable legacy summary can omit the optional ledger. Keep its explicit local bar,
+    // without touching a newer independent snapshot or relaxing the main-response protocol.
+    const localOnly = !summaryOnly && !parsedStateUpdate && !parsed.stateLedger
+        ? withReplyStatus(deepClone(stateInputLedger), stateInputLedger, currentRound, sceneOptions) : null;
     const summaryState = parsedStateUpdate ? applyStateChanges(stateInputLedger, parsedStateUpdate, currentRound, growthSource(turnInfo), sceneOptions)
         : (!summaryOnly && parsed.stateLedger ? mergeStateLedger(stateInputLedger, parsed.stateLedger, currentRound,
-            growthSource(turnInfo), conflicts => { itemConflicts = conflicts; }, sceneOptions) : stateSource.ledger);
-    const hasStateUpdate = !summaryOnly && Boolean(parsedStateUpdate || parsed.stateLedger);
-    const narrativeSource = hasStateUpdate && narrativeEvidence ? buildLiveArchiveSource(parsedStateUpdate || parsed.stateLedger,
+            growthSource(turnInfo), conflicts => { itemConflicts = conflicts; }, sceneOptions) : localOnly || stateSource.ledger);
+    const hasStateUpdate = !summaryOnly && Boolean(parsedStateUpdate || parsed.stateLedger || localOnly);
+    const narrativeSource = hasStateUpdate && !localOnly && narrativeEvidence ? buildLiveArchiveSource(parsedStateUpdate || parsed.stateLedger,
         narrativeSettings, { sourceText: narrativeEvidence.text, publicText: narrativeEvidence.publicText,
             startMessageId: Math.max(startMessageId, stateCursor.endMessageId + 1), endMessageId,
             roundRange: narrativeStartRound === currentRound ? String(currentRound) : narrativeStartRound + '-' + currentRound,
@@ -4237,6 +4277,17 @@ ${dialogueText}
         placeTime: roundCount === 1 ? summaryState.time : '', allowWorldSimulation, factions: [...registeredFactions, ...(narrativeSource?.narrativeNotes || [])
             .filter(note => note.kind === 'faction' && note.visibility === 'public').map(note => note.name)],
     });
+    // Bind only to the actual messages in this L0, never to the prompt, context or previous summary.
+    const previousL0 = parsed.characterEvents === undefined && (turnInfo.previousL0
+        ?? memoryData.archivePool?.find(entry => entry.level === 0 && entry.endMessageId === endMessageId));
+    const retained = previousL0?.startMessageId === startMessageId && previousL0?.endMessageId === endMessageId
+        ? previousL0.characterEvents : undefined;
+    const characterEvents = normalizeCharacterEvents(retained ?? parsed.characterEvents, {
+        fromModel: true, characters: summaryState.characters, settings, startRound, revalidate: Boolean(retained),
+        rounds: turnInfo.archiveRounds?.length
+            ? turnInfo.archiveRounds.filter(row => row.round >= startRound && row.round <= currentRound)
+            : [{ round: roundCount === 1 ? startRound : undefined, sources: turnInfo.evidenceTexts?.length ? turnInfo.evidenceTexts : [dialogueText] }],
+    });
     const l0Entry = {
         id: `L0_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
         level: 0,
@@ -4245,6 +4296,7 @@ ${dialogueText}
         endMessageId: endMessageId,
         text: summaryText,
         keywords: keywords,
+        ...(characterEvents.length ? { characterEvents } : {}),
         ...(processed.length ? { archiveProcessed: processed } : {}),
         ...archiveNotes,
         timestamp: Date.now(),
@@ -5215,7 +5267,8 @@ export async function backfillExistingChatHistory(
             const batchMsgs = [], archiveRounds = [], sceneSources = [];
             for (const turn of group) {
                 const sources = [];
-                archiveRounds.push({ round: turn.round, sources });
+                archiveRounds.push({ round: turn.round, endMessageId: turn.idx, statusText: turn.msg.mes,
+                    statusAvatar: chatMessages[turn.window.userMessageIndex]?.name, sources });
                 const read = index => {
                     const raw = readPromptText(index);
                     sources.push(raw);

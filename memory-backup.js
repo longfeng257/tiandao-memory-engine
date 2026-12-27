@@ -1,7 +1,8 @@
 import { normalizeFarHistory } from './far-history.js';
-import { normalizeMemoryData } from "./memory-engine.js";
+import { normalizeMemoryData, parseRoundRange } from "./memory-engine.js";
 import { normalizeLongTermFacts, normalizeFactVectors } from "./long-term-memory.js";
 import { normalizeCharacterMemory } from "./character-memory.js";
+import { normalizeCharacterEvents } from './character-events.js';
 import { normalizeSceneState } from './scene-journeys.js';
 import { normalizeVariableAtPath, MAX_VARIABLE_KEYS } from './state-variables.js';
 import { normalizePlaceNotes } from './place-memory.js';
@@ -151,11 +152,15 @@ function validateEntry(entry, level, path) {
             && isInt(entry.endMessageId, entry.startMessageId), path + '.placeNotes 来源');
         normalizePlaceNotes(entry.placeNotes, { strict: true });
     }
-    for (const [field, normalize] of [['narrativeNotes', normalizeNarrativeNotes], ['relationNotes', normalizeRelationNotes], ['worldNotes', normalizeWorldNotes], ['worldDecisions', normalizeWorldDecisions]]) {
+    for (const [field, normalize] of [['characterEvents', normalizeCharacterEvents], ['narrativeNotes', normalizeNarrativeNotes], ['relationNotes', normalizeRelationNotes], ['worldNotes', normalizeWorldNotes], ['worldDecisions', normalizeWorldDecisions]]) {
         if (!owns(entry, field)) continue;
         requireValid((level ?? entry.level ?? 0) === 0 && isInt(entry.startMessageId)
             && isInt(entry.endMessageId, entry.startMessageId), path + '.' + field + ' 来源');
-        normalize(entry[field], { strict: true });
+        const notes = normalize(entry[field], { strict: true });
+        if (field === 'characterEvents') {
+            const { start, end } = parseRoundRange(entry.roundRange);
+            requireValid(notes.every(note => (note.offset ?? 0) <= end - start), path + '.characterEvents.offset');
+        }
     }
     optional(entry, "timestamp", isInt, path);
     if (owns(entry, "startMessageId") || owns(entry, "endMessageId")) {

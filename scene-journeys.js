@@ -71,10 +71,10 @@ export function normalizeSceneState(value, characters, strict = false) {
     return routes.size || result.viewpoint !== undefined ? result : invalid();
 }
 
-export function journeyLabel(route, characters) {
+export function journeyLabel(route, characters, { includeRound = true } = {}) {
     if (!route) return '';
     const group = route.companions.map(key => characters[key]?.canonicalName || key);
     const status = route.status === 'travel' ? '在途，前往' + route.destination + '，尚未确认抵达'
         : route.status === 'at' ? '在' + route.destination : '已离开，去向未明';
-    return status + (group.length ? ' · 同行 ' + group.join('、') : '') + (route.round ? ' · 第 ' + route.round + ' 轮' : '');
+    return status + (group.length ? ' · 同行 ' + group.join('、') : '') + (includeRound && route.round ? ' · 第 ' + route.round + ' 轮' : '');
 }

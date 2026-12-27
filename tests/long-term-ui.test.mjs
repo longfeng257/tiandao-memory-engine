@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import vm from 'node:vm';
 import { readFileSync } from 'node:fs';
 import * as engine from '../memory-engine.js';
+import * as characterArchiveView from '../character-archive.js';
 import * as facts from '../long-term-memory.js';
 import * as places from '../place-memory.js';
 import * as relationships from '../relationship-memory.js';
@@ -43,7 +44,7 @@ function harness(count = 2) {
         autoHideOldMessages: false, vectorRawMemory: false, useEmbeddingApi: false, embeddingModel: 'mock' };
     const nodes = new Map();
     const scope = vm.createContext({ ...engine, ...facts, ...places, ...relationships, ...world, ...vectors, ...history, ...recovery, ...persistence, ...roleplayContext, ...archiveIndexCache, ...archiveRecords, ...liveArchive, ...evidence, paginateArchive,
-        renderNarrativeView, normalizeNarrativeNotes,
+        renderNarrativeView, normalizeNarrativeNotes, ...characterArchiveView,
         createSummaryTaskGate, createDebouncedTask, createPromptTextReader, isSubstantiveStoryText, AbortController, structuredClone, setTimeout, clearTimeout, console,
         document: { getElementById: id => nodes.get(id) }, window: {}, SillyTavern: { getContext: () => current },
         confirm: text => { confirmations.push(text); return true; },
@@ -84,7 +85,7 @@ function harness(count = 2) {
             runFactVectorSync, scheduleFactVectorSync, extractHistoryFacts, retryPendingSummarySave, getPendingSummarySave,
             resummarizeRoundInPlace, requestSummaryTaskStop, renderLongTermFacts, bindLongTermFactsUI,
             changeLongTermFact, registerMemoryEvents, memoryOperationBusy, bindSettingsUI, renderPlaceArchive, saveArchiveRecord, bindArchiveRecordUI,
-            renderNarrativeArchive, renderFactionArchive, renderCharacterArchive, renderWorldStory, changeWorldDecision, processSingleAiTurn, buildLedgerHtml,
+            renderNarrativeArchive, renderFactionArchive, renderCharacterArchive, renderWorldStory, changeWorldDecision, processSingleAiTurn, buildLedgerHtml, buildL0GroupSummaryInput,
             pendingSaveCount: () => pendingSummarySaves.size + pendingStateSaves.size,
             confirm() { const ctx = getSTContext(); confirmedMemories.set(ctx.chatMetadata, clonePlainData(ctx.chatMetadata.tiandao_memory)); },
             invalidate() { invalidateActiveSummaryWork(); },
@@ -121,7 +122,7 @@ function factListDOM(h) {
     };
 }
 
-test('人物目录和详情标明在途目的地、同行者与轮次，抵达后立即替换', () => {
+test('人物目录和详情标明在途目的地与同行者，隐藏轮次，抵达后立即替换', () => {
     const h = harness(3), memory = h.current().chatMetadata.tiandao_memory;
     let ledger = { time: '第1天', characters: {
         旅人: { present: true, location: '客栈' }, 舟子: { present: true, location: '客栈' },
@@ -132,16 +133,17 @@ test('人物目录和详情标明在途目的地、同行者与轮次，抵达�
             { primaryName: '旅人' });
         memory.stateLedger = ledger;
         const before = structuredClone(ledger);
-        const html = h.api.buildLedgerHtml(memory);
+        const html = h.api.buildLedgerHtml(memory, undefined, { view: 'characters' });
         assert.deepEqual(ledger, before);
+        assert.doesNotMatch(html, /第\s*\d+\s*轮/);
         return html;
     };
     const road = update(1, '旅人和舟子一起赶往渡口。');
-    assert.match(road, /<small>在途，前往渡口，尚未确认抵达 · 同行 舟子 · 第 1 轮/);
+    assert.match(road, /data-place="在途，前往渡口，尚未确认抵达 · 同行 舟子"/);
     assert.match(road, /当前行程.*在途.*同行 舟子/);
     const arrival = update(2, '旅人和舟子一起抵达渡口。');
     assert.doesNotMatch(arrival, /尚未确认抵达/);
-    assert.match(arrival, /当前行程.*在渡口 · 同行 舟子 · 第 2 轮/);
+    assert.match(arrival, /当前行程.*在渡口 · 同行 舟子/);
 });
 
 test('伏笔间隔可设为仅首次或按剧情日重复，输入截断到范围内并在本地保存', () => {
@@ -223,13 +225,41 @@ test('人物数值保留零与布尔值，总览只列变化的子键且转义�
     engine.recordStateLedger(memory, { endMessageId: 1, roundNumber: 1 }, ledger(10));
     engine.recordStateLedger(memory, { endMessageId: 3, roundNumber: 2 }, ledger(0));
     const card = h.api.buildLedgerHtml(memory, undefined, { view: 'characters' });
-    assert.match(card, /状态变量 · 2 项/);
-    assert.match(card, /关系数值[\s\S]*data-ledger-jump="林舟"[\s\S]*信任：<code>0<\/code>[\s\S]*同盟：<code>false<\/code>/);
+    assert.match(card, /状态数值[\s\S]*体力<\/span><code>0<\/code>/);
+    assert.match(card, /data-ledger-jump="林舟"[\s\S]*信任<\/span><code>0<\/code>[\s\S]*同盟<\/span><code>false<\/code>/);
     assert.doesNotMatch(card, /<img src=x>|<b>0<\/b>/);
     const overview = h.api.buildLedgerHtml(memory, undefined, { view: 'overview' });
     assert.match(overview, /状态变量 · relationships › 林舟 › 信任[\s\S]*<s>10<\/s> → 0/);
     assert.match(overview, /&lt;img src=x&gt;/);
     assert.doesNotMatch(overview, /<img src=x>|同盟|体力/);
+});
+
+test('原始回复的单焦点和反向关系进入各自人物卡，正文过滤和角色改名不影响方向', async () => {
+    const h = harness(1), ctx = h.current(), memory = ctx.chatMetadata.tiandao_memory;
+    h.settings.targetContentTags = 'content';
+    ctx.name1 = '另一化身';
+    ctx.chat[0].name = '旅人';
+    ctx.chat[0].mes = '『林舟→旅人：好感度 99』';
+    ctx.chat[1].mes = '</thinking><chapter>第七回 · 雨落书窗</chapter>\n『2026年10月14日｜15:20｜听雨书局｜小雨』'
+        + '『林舟：❤️好感度 72｜💓心动值 待核｜关系阶段：单向暗恋』'
+        + '『旅人→林舟：❤️好感度 60｜💓心动值 0｜关系阶段：朋友』<content>两人推开书局的门。</content>';
+    const turn = await h.api.buildL0GroupSummaryInput(ctx.chat, [{ idx: 1, msg: ctx.chat[1], round: 1 }], h.settings, ctx);
+    assert.match(turn.dialogueText, /两人推开书局的门/);
+    assert.doesNotMatch(turn.dialogueText, /单向暗恋/);
+    const row = turn.archiveRounds[0];
+    assert.equal(row.statusText, ctx.chat[1].mes);
+    assert.equal(row.statusAvatar, '旅人');
+    memory.stateLedger = engine.applyStateChanges({ characters: { 守卫: { canonicalName: '林舟' }, 旅人: {} } },
+        { version: 1, baseRound: 0, changes: {} }, 1, '两人推开书局的门。', { primaryName: turn.userName, statusRounds: [row] });
+    const profile = characterQuery => h.api.buildLedgerHtml(memory, undefined, { view: 'characters', characterQuery });
+    const lin = profile('林舟'), player = profile('旅人');
+    assert.match(lin, /data-ledger-card="守卫"/);
+    assert.match(lin, /<em>单向暗恋<\/em>[\s\S]*<code>72<\/code>[\s\S]*<code>待核<\/code>/);
+    assert.doesNotMatch(lin, /朋友|<code>60<\/code>|<code>99<\/code>|另一化身/);
+    assert.match(player, /<em>朋友<\/em>[\s\S]*<code>60<\/code>[\s\S]*<code>0<\/code>/);
+    assert.doesNotMatch(player, /单向暗恋|<code>72<\/code>|待核/);
+    assert.deepEqual([...lin.matchAll(/data-cast-tab="(\w+)"/g)].map(m => m[1]), ['now', 'wear', 'relations', 'tasks', 'timeline']);
+    assert.match(lin, /data-cast-tab="now" aria-pressed="true"/);
 });
 
 test('人物档案在同一张人物卡中同时保留经历、时间线、关系和待办分区', () => {
@@ -238,7 +268,7 @@ test('人物档案在同一张人物卡中同时保留经历、时间线、关�
     ledger.characters = { 旅人: { variables: { 风险: '中等' }, inventory: [], placedItems: [] } };
     engine.recordStateLedger(memory, { endMessageId: 1, roundNumber: 1 }, ledger);
     const card = h.api.buildLedgerHtml(memory, undefined, { view: 'characters' });
-    for (const heading of ['个人经历与知情范围', '个人时间线', '人物关系', '人物待办', '物品追踪']) {
+    for (const heading of ['个人经历与知情范围', '个人时间线', '人物关系', '人物待办', '衣物与随身记录']) {
         assert.match(card, new RegExp(heading));
     }
     assert.doesNotMatch(card, /tiandao_character_view|人物视图/);

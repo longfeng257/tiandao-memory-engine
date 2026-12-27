@@ -136,38 +136,40 @@ function focus(memory, scene, index, atlas, groups, world) {
 
 // Project only one character through each chain. Missing frames break inheritance.
 // A live frame supersedes the archive at the same round, then the current ledger wins.
-function portraitHistory(memory, id) {
+export function portraitHistory(memory, id) {
     const frames = new Map(), cursor = getStateLedgerCursor(memory);
-    const save = (n, end, info) => {
-        if (n > 0 && (!cursor.round || n <= cursor.round) && (cursor.endMessageId < 0 || end <= cursor.endMessageId)) frames.set(n, info);
+    const save = (n, end, info, time) => {
+        if (n > 0 && (!cursor.round || n <= cursor.round) && (cursor.endMessageId < 0 || end <= cursor.endMessageId)) frames.set(n, { info, time });
     };
     function replay(entries, base) {
-        let info = base?.ledger?.characters?.[id], valid = Boolean(base);
-        if (base) save(base.round, base.endMessageId, info);
+        let info = base?.ledger?.characters?.[id], time = base?.ledger?.time, valid = Boolean(base);
+        if (base) save(base.round, base.endMessageId, info, time);
         for (const entry of entries) {
             const delta = entry.postStateDelta;
-            if (entry.postStateSnapshot) {
+            const snapshot = entry.postStateSnapshot || (delta?.t === 'v' && delta.v);
+            if (snapshot) {
                 valid = true;
-                info = entry.postStateSnapshot.characters?.[id];
-            } else if (!delta) valid = false;
+                info = snapshot.characters?.[id];
+                time = snapshot.time;
+            } else if (!delta || delta.t === 'd') valid = false;
             else if (valid) {
-                if (delta.t === 'v') info = delta.v?.characters?.[id];
-                else if (delta.t === 'o') {
+                if (delta.t === 'o') {
+                    if (delta.v?.time) time = applyStateDelta(time, delta.v.time);
                     const patch = delta.v?.characters;
                     if (patch?.t === 'v') info = patch.v?.[id];
                     else if (patch?.t === 'd') info = undefined;
                     else if (patch?.t === 'o' && Object.hasOwn(patch.v, id)) info = applyStateDelta(info, patch.v[id]);
                 }
             }
-            if (valid) save(entry.stateRound ?? entry.round ?? parseRoundRange(entry.roundRange).end, entry.stateMessageId ?? entry.endMessageId, info);
+            if (valid) save(entry.stateRound ?? entry.round ?? parseRoundRange(entry.roundRange).end, entry.stateMessageId ?? entry.endMessageId, info, time);
         }
     }
-    replay(memory.archivePool.filter(e => e?.level === 0 && (cursor.endMessageId < 0 || e.endMessageId <= cursor.endMessageId))
+    replay(memory.archivePool.filter(e => e?.level === 0 && !e.stateArchiveSource && (cursor.endMessageId < 0 || e.endMessageId <= cursor.endMessageId))
         .sort((a, b) => a.endMessageId - b.endMessageId));
     if (memory.stateSync?.base) replay(memory.stateSync.entries || [], memory.stateSync.base);
     const current = memory.stateLedger?.characters?.[id];
-    if (current) frames.set(cursor.round || 0, current);
-    return [...frames].sort(([a], [b]) => (a || Infinity) - (b || Infinity));
+    if (current) frames.set(cursor.round || 0, { info: current, time: memory.stateLedger.time });
+    return new Map([...frames].sort(([a], [b]) => (a || Infinity) - (b || Infinity)));
 }
 
 export function growthRows(info, chars, person) {
@@ -229,7 +231,7 @@ function timeline(memory, person, index, atlas, groups, world) {
     }
     if (active) {
         let previous;
-        for (const [n, info] of portraitHistory(memory, active)) {
+        for (const [n, { info }] of portraitHistory(memory, active)) {
             if (!info) { previous = undefined; continue; }
             for (const [key, badge] of [['addressing', '称呼演变'], ['location', '行踪']]) {
                 const value = info[key];

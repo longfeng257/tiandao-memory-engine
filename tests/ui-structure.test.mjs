@@ -56,7 +56,8 @@ test("settings point to the active archive tabs", () => {
     assert.doesNotMatch(markup, /档案 → 关系/);
     assert.match(markup, /id="tiandao_book_factions" aria-controls="tiandao_factions_panel"/);
     assert.doesNotMatch(markup, /id="tiandao_character_view"/);
-    assert.match(markup, /每个人物的一份档案会同时展示账本、经历与知情范围、个人时间线、关系图/);
+    assert.match(markup, /id="tiandao_character_picker" aria-label="人物名录"/);
+    assert.match(markup, /id="tiandao_characters_search"[^>]*aria-controls="tiandao_character_matches"/);
     for (const name of ['scene_memory', 'scoped_ledger', 'narrative_memory']) {
         assert.ok(markup.includes(`id="tiandao_${name}" type="checkbox"`));
     }
@@ -201,7 +202,7 @@ test("after_reply path fills older gaps before archiving the new reply", () => {
 });
 
 test("character cards expose away state and alias styles", () => {
-    assert.match(indexSource, /tiandao-char-away/);
+    assert.match(readFileSync(new URL('../character-archive.js', import.meta.url), 'utf8'), /tiandao-char-away/);
     assert.match(indexSource, /tiandao-char-alias/);
     assert.match(indexSource, /tiandao-char-avatar/);
     assert.match(styleSource, /\.tiandao-char-card\.tiandao-char-away/);
@@ -258,12 +259,15 @@ test("appearance resolves old settings separately from gallery picks and falls b
         documentElement: { dataset: {}, style: { setProperty() {} } },
         getElementById: id => id === "tiandao_pill_orb" ? orb : null,
     };
-    const apply = new Function("document", "getSettings", "numOr", `${source}\nreturn applyWidgetAppearance;`)(document, () => settings, () => 100);
+    let characterTheme;
+    const apply = new Function("document", "getSettings", "numOr", "characterArchive", `${source}\nreturn applyWidgetAppearance;`)(
+        document, () => settings, () => 100, { theme: id => { characterTheme = id; } });
     const icons = new Set();
     for (const id of ["rose", "moonveil", "emerald", "threadbook", "starglass", "washipaper", "pudding", "grimoire"]) {
         settings.widgetTheme = id;
         apply();
         assert.equal(document.documentElement.dataset.swTheme, id);
+        assert.equal(characterTheme, id);
         assert.match(orb.innerHTML, /^<svg /);
         icons.add(orb.innerHTML);
     }
@@ -272,6 +276,7 @@ test("appearance resolves old settings separately from gallery picks and falls b
         settings.widgetTheme = raw;
         apply();
         assert.equal(document.documentElement.dataset.swTheme, expected);
+        assert.equal(characterTheme, expected);
         assert.equal(settings.widgetTheme, raw);
     }
     assert.doesNotMatch(indexSource, /tiandao_theme_legacy|宋瓷|value="celadon"/);
@@ -605,8 +610,9 @@ test('retrieval sources, shared embedding connection and index maintenance have 
 test("character cards and their inventory lists are collapsed disclosures", () => {
     assert.match(indexSource, /const expandedCharacterCards = new Set\(\)/);
     assert.match(indexSource, /const expandedInventoryCards = new Set\(\)/);
-    assert.match(indexSource, /data-char-toggle="\$\{escapeHTML\(name\)\}"/);
-    assert.match(indexSource, /class="tiandao-char-body" \$\{characterExpanded \? "" : "hidden"\}/);
+    const card = readFileSync(new URL('../character-archive.js', import.meta.url), 'utf8');
+    assert.match(card, /data-char-toggle=/);
+    assert.match(card, /class="tiandao-char-body" .*expanded/);
     assert.match(indexSource, /data-item-toggle="\$\{escapeHTML\(name\)\}"/);
     assert.match(indexSource, /class="tiandao-item-list" \$\{inventoryExpanded \? "" : "hidden"\}/);
     assert.match(indexSource, /data-item-toggle="placed:\$\{escapeHTML\(name\)\}"/);

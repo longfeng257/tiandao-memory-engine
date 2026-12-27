@@ -151,9 +151,17 @@ export function buildWidgetMarkup() {
                         </div>
                     </section>
                     <section class="tiandao-story-operations" id="tiandao_characters_panel" role="tabpanel" aria-labelledby="tiandao_book_characters">
-                        <h3 class="tiandao-book-heading"><span class="tiandao-sec-mark" aria-hidden="true"></span><span class="tiandao-sec-title">人物档案</span></h3>
-                        <p class="tiandao-field-caption tiandao-character-archive-hint">每个人物的一份档案会同时展示账本、经历与知情范围、个人时间线、关系图、物品追踪和待办。</p>
-                        <input id="tiandao_characters_search" type="search" class="tiandao-input tiandao-full-width" aria-label="搜索人物姓名或别名" aria-controls="tiandao_characters_list" placeholder="搜索人物姓名或别名" />
+                        <dialog id="tiandao_character_picker" aria-label="人物名录">
+                            <div class="sw-cast-row"><strong>人物名录</strong><button type="button" class="tiandao-btn" data-close-picker aria-label="关闭名录">关闭</button></div>
+                            <input id="tiandao_characters_search" type="search" class="tiandao-input tiandao-full-width" aria-label="搜索人物姓名或别名" aria-controls="tiandao_character_matches" placeholder="搜索人物姓名或别名" />
+                            <div class="sw-cast-filters" role="group" aria-label="筛选人物">
+                                <button type="button" data-cast-filter="all" aria-pressed="true">全部</button>
+                                <button type="button" data-cast-filter="here" aria-pressed="false">在场</button>
+                                <button type="button" data-cast-filter="away" aria-pressed="false">暂离场</button>
+                                <button type="button" data-cast-filter="changed" aria-pressed="false">有变动</button>
+                            </div>
+                            <div id="tiandao_character_matches"></div>
+                        </dialog>
                         <details id="tiandao_mvu_reader" class="tiandao-char-variables" hidden>
                             <summary>MVU 楼层数值</summary>
                             <p class="tiandao-field-caption">只读最近一条回复的数值和开关。保留卡片原路径，不写入账本或模型提示。</p>
