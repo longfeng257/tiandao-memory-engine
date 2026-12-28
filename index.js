@@ -74,6 +74,7 @@ import { reconcileNativeVisibility, rollbackNativeVisibility, visibilitySnapshot
 import { hostRoleplayNames } from './roleplay-context.js';
 import { clearDryRunPrompts, publishDryRunPrompts } from "./prompt-bridge.js";
 import { buildWidgetMarkup } from "./widget-template.js";
+import { bindLedgerOverview, buildLedgerOverview } from './ledger-overview.js';
 import { bindCharacterArchive, characterCard, characterDirectory, characterIcon, characterRelations } from './character-archive.js';
 import { normalizeNarrativeNotes, narrativeGroups } from './narrative-memory.js';
 import { buildLiveArchiveSource, getArchiveReadView, invalidateNarrativeArchiveRange, liveArchiveId } from './live-archive.js';
@@ -1373,6 +1374,7 @@ function applyWidgetAppearance() {
         : "inherit";
     const fontScale = Math.min(130, Math.max(85, numOr(settings.widgetFontScale, 100)));
     document.documentElement.dataset.swTheme = theme;
+    ledgerOverview?.setTheme(theme);
     characterArchive?.theme(theme);
     document.documentElement.dataset.swFont = fontFamily;
     document.documentElement.style.setProperty("--sw-font-scale", String(fontScale / 100));
@@ -3714,7 +3716,7 @@ window.tiandaoResummarizeStoryEntry = (lvl, idx) => {
 
 // ==================== 🌌 “溯微” 实时记忆悬浮窗 (Floating Widget) ====================
 let isWidgetExpanded = false;
-let characterArchive;
+let ledgerOverview, characterArchive;
 let activeModelMenu = null;
 let invalidateSummaryModelLookup = () => {};
 const MOBILE_WIDGET_MEDIA = "(max-width: 600px)";
@@ -4203,10 +4205,15 @@ function initFloatingWidget() {
     card.addEventListener("keydown", event => {
         if (event.key !== "Escape" || event.defaultPrevented || event.isComposing || event.repeat) return;
         event.preventDefault();
+        if (ledgerOverview?.collapse()) {
+            event.stopPropagation();
+            return;
+        }
         void closeWidget(event);
     });
 
     const ledgerBody = document.getElementById("tiandao_widget_body_inner");
+    ledgerOverview = bindLedgerOverview(ledgerBody, bindWidgetTabs);
     const debugContent = document.getElementById("tiandao_tab_debug_content");
     const characterBody = document.getElementById("tiandao_characters_list");
     characterArchive = bindCharacterArchive(characterBody);
@@ -4759,7 +4766,7 @@ function renderFloatingWidgetUI({ forceLedger = false } = {}) {
         if (forceLedger || ledgerRenderKey !== lastLedgerRenderKey || worldRenderKey !== lastWorldRenderKey) {
             const restore = captureLedgerDisclosureState(bodyInner, scope);
             bodyInner.innerHTML = buildLedgerHtml(memoryData, ledgerFreshness, { includeFreshness: false, view: "overview", archiveView, archiveChanges, planning: planningMemory });
-            restore();
+            restore(() => ledgerOverview?.mount(scope));
             if (debugFreshness) debugFreshness.innerHTML = buildLedgerFreshnessHtml(ledgerFreshness, memoryBusy);
             lastLedgerRenderKey = ledgerRenderKey;
             lastWorldRenderKey = worldRenderKey;
@@ -5057,6 +5064,7 @@ function saveCurrentWidgetScroll() {
     const body = document.getElementById('tiandao_widget_body');
     const key = activeWidgetScrollKey();
     if (!body || document.getElementById('tiandao_widget_card')?.hidden || body.dataset.widgetScrollKey !== key) return;
+    ledgerOverview?.remember();
     widgetTabScrollMemory.set(key, body.scrollTop || 0);
 }
 
@@ -5906,6 +5914,7 @@ function captureLedgerDisclosureState(root, scope) {
     const folds = new Map();
     if (sameChat) for (const node of root.querySelectorAll('details')) folds.set(key(node), node.open);
     const active = sameChat && root.contains(document.activeElement) ? document.activeElement : null;
+    const activePane = active?.closest('[data-pane]')?.dataset.pane;
     const controlKey = node => JSON.stringify([key(node.matches('summary') ? node.parentElement : node), node.dataset]);
     const activeKey = active && controlKey(active);
     return (layout) => {
@@ -5921,7 +5930,9 @@ function captureLedgerDisclosureState(root, scope) {
         const fold = focus?.closest('.tiandao-todo-past');
         if (fold && !focus.matches('summary')) fold.open = true;
         layout?.();
-        focus?.focus({ preventScroll: true });
+        // Reviewed items can disappear. Keep the keyboard inside the same pane.
+        const fallback = activePane && root.querySelector(`[data-pane="${activePane}"] .sw-pane-body`);
+        (focus || fallback)?.focus({ preventScroll: true });
         if (body && bodyScroll !== null) body.scrollTop = bodyScroll;
     };
 }
@@ -5971,19 +5982,12 @@ function buildLedgerTodoList(items, chars, memoryBusy, delta = null) {
     for (const todo of delta.removedTodos) current.push(`<div class="tiandao-todo-row"><span class="tiandao-todo-status">已移除</span> ${escapeHTML(todo.text)}</div>`);
     const period = delta.from && delta.from + 1 < delta.round ? `R${delta.from} → R${delta.round}` : '本轮';
     const empty = !delta.round ? '待办尚未同步' : !delta.from ? '暂无可确认的本轮待办变化' : period + '待办无变化';
-    return `<div class="tiandao-todo-box">
-        <div class="tiandao-todo-title" title="勾选后自动保存，已完成条目会在下一轮总结后移除">
-            <span class="tiandao-sec-mark" aria-hidden="true"></span>
-            <span class="tiandao-sec-title">全员待办与约定</span>
-            <span class="tiandao-todo-count" aria-live="polite">${open} 未完成</span>
-        </div>
-        <div class="tiandao-todo-list">
+    return { count: open, html: `<div class="tiandao-todo-list">
             ${current.length ? `<strong class="tiandao-todo-period">${period}变化 · ${current.length}</strong>${current.join('')}`
                 : `<div class="tiandao-empty-hint">${empty}</div>`}
             ${fold('ongoing', '其他未完成', ongoing)}
             ${fold('past', '其他已结束', ended)}
-        </div>
-    </div>`;
+        </div>` };
 }
 
 function buildLedgerGrowthTimeline(info, chars, name) {
@@ -6081,9 +6085,7 @@ function ledgerChanges(memory, entries, items) {
         const rows = [];
         const change = (label, before, after) => {
             if (before === after || (!before && !after)) return;
-            const op = !before ? '新增' : !after ? '移除' : '变更';
-            rows.push(`<div class="sw-ledger-change"><span class="sw-ledger-tag">${op}</span><b>${escapeHTML(label)}</b>
-                <span>${before && after ? `<s>${escapeHTML(before)}</s> → ` : ''}${escapeHTML(after || before)}</span></div>`);
+            rows.push({ label, before, after });
         };
         if (!prior) {
             change('人物', '', info.location || '首次记录');
@@ -6136,40 +6138,63 @@ function ledgerChanges(memory, entries, items) {
 }
 
 function buildLedgerChangesHtml(delta, chars) {
-    const cards = [...delta.changes].map(([id, rows]) => `<section class="sw-ledger-panel">
-        <div class="sw-ledger-heading"><strong>${escapeHTML(characterDisplayName(id, chars[id]))} · 状态变化</strong></div>
-        ${rows.join('')}</section>`);
-    for (const id of delta.removed) cards.push(`<section class="sw-ledger-panel">移除人物 · ${escapeHTML(id)}</section>`);
-    if (!delta.changes.size && !delta.removed.length) cards.unshift(`<div class="sw-ledger-panel">${!delta.from
+    let count = delta.removed.length;
+    const columns = `<div class="sw-change-labels"><span>状态</span>
+        <span>${delta.from ? `R${delta.from} · ${delta.from + 1 === delta.round ? '上一轮' : '上次记录'}` : '首次记录'}</span>
+        <span></span><span>R${delta.round} · 本轮</span></div>`;
+    const change = ({ label, before, after }) => `<div class="sw-ledger-change${label.startsWith('状态变量 · ') ? ' sw-variable-change' : ''}">
+        <b>${escapeHTML(label)}</b>
+        <span>${before ? `<s>${escapeHTML(before)}</s>` : '<em>新增</em>'}</span>
+        <span class="sw-change-arrow">${before && after ? '→' : ''}</span>
+        <span>${after ? escapeHTML(after) : '<em class="is-removed">移除</em>'}</span>
+    </div>`;
+    const cards = [...delta.changes].map(([id, rows]) => {
+        count += rows.length;
+        const name = characterDisplayName(id, chars[id]);
+        return `<article class="sw-changed-person">
+            <div class="sw-person-name"><span aria-hidden="true">${escapeHTML(Array.from(name)[0])}</span>
+                <strong>${escapeHTML(name)}</strong><small>${rows.length} 项</small></div>
+            ${columns}${rows.map(change).join('')}</article>`;
+    });
+    for (const id of delta.removed) cards.push(`<article class="sw-changed-person">移除人物 · ${escapeHTML(id)}</article>`);
+    if (!count) cards.push(`<div class="tiandao-empty-hint">${!delta.from
         ? '暂无可对比的上次快照。可在人物账本查看已记录的状态。' : '人物状态无变化。'}</div>`);
-    return cards.join('');
+    return { count, html: cards.join('') };
 }
 
 function buildArchiveChangesHtml(rows) {
-    if (!rows.length) return '';
-    return `<section class="sw-ledger-panel sw-archive-delta"><strong>本轮档案变化 · ${rows.length}</strong>
-        ${rows.map(({ category, title, text, detail }) => `<div class="sw-ledger-change">
-            <span class="sw-ledger-tag">${escapeHTML(category)}</span><b>${escapeHTML(title)}</b>
-            <span>${escapeHTML(text)}${detail ? `<small class="tiandao-field-caption">${escapeHTML(detail)}</small>` : ''}</span>
-        </div>`).join('')}</section>`;
+    const html = rows.map(({ category, title, text, detail }) => `<div class="sw-archive-delta">
+        <span class="sw-ledger-tag" data-kind="${escapeHTML(category)}">${escapeHTML(category)}</span><b>${escapeHTML(title)}</b>
+        <span>${escapeHTML(text)}${detail ? `<small>${escapeHTML(detail)}</small>` : ''}</span>
+    </div>`).join('');
+    return { count: rows.length, html: html || '<div class="tiandao-empty-hint">本轮暂无档案变化</div>' };
 }
 
 function buildLedgerReviews(records, candidates, busy) {
     const pending = records.filter(({ note }) => note.kind === 'proposed' && note.decision === 'pending').reverse();
     const count = pending.length + candidates.length;
-    if (!count) return '';
+    if (!count) return { count, html: '<div class="tiandao-empty-hint">暂无待审阅的支线或事实</div>' };
     const row = (id, heading, text, world, blocked = false) => `<article class="sw-ledger-review">
         <b>${escapeHTML(heading)}</b><div>${escapeHTML(text)}</div>
         <div class="sw-ledger-actions">${blocked ? '记录 ID 重复，暂不能审批'
             : (world ? [['accepted', '采用'], ['rejected', '否决']] : [['accept', '确认保存'], ['reject', '忽略']])
-            .map(([action, label]) => `<button type="button" class="tiandao-btn tiandao-btn-sm" data-ledger-review="${action}" data-record-id="${escapeHTML(id)}" ${busy || (world && isHostGenerating()) ? 'disabled' : ''}>${label}</button>`).join('')}</div></article>`;
+            .map(([action, label], i) => `<button type="button" class="tiandao-btn tiandao-btn-sm${i ? '' : ' tiandao-btn-primary'}" data-ledger-review="${action}" data-record-id="${escapeHTML(id)}" ${busy || (world && isHostGenerating()) ? 'disabled' : ''}>${label}</button>`).join('')}</div></article>`;
     const rows = [
         ...pending.map(({ note, ambiguousId }) => row(note.id, `支线待审 · ${note.actor} · ${note.thread}`, note.activity, true, ambiguousId)),
         ...candidates.map(item => row(item.id, `候选事实${item.visibility === 'private' ? ' · 私密' : ''}`,
             item.text, false)),
     ];
-    return `<section class="sw-ledger-panel"><strong>待审阅支线与事实 · ${count}</strong>${rows.slice(0, 2).join('')}
-        ${count > 2 ? `<details data-fold="reviews"><summary>其余待审阅事项 · ${count - 2}</summary>${rows.slice(2).join('')}</details>` : ''}</section>`;
+    return { count, html: rows.slice(0, 2).join('') + (count > 2
+        ? `<details data-fold="reviews"><summary>其余待审阅事项 · ${count - 2}</summary>${rows.slice(2).join('')}</details>` : '') };
+}
+
+function ledgerViewerPlace(viewer, chars, routes) {
+    if (!viewer || chars[viewer]?.present === false) return '';
+    const route = routes.get(viewer);
+    // A camera cut or a companion's location doesn't locate the player.
+    const place = String((route ? route.destination : chars[viewer]?.location) || '').trim();
+    if (!place || place === '未知位置' || route?.status === 'away') return '';
+    return route?.status === 'travel' ? '在途 · 前往' + place : place;
 }
 
 function buildLedgerHtml(memoryData, freshness = getLedgerFreshness(memoryData), options = {}) {
@@ -6359,22 +6384,14 @@ function buildLedgerHtml(memoryData, freshness = getLedgerFreshness(memoryData),
             tasks: characterTodosHtml, taskCount: ownTasks.length, quickTasks, experience: experienceHtml, growth: growthHtml, progress: worldProgressHtml }));
     }
 
-    const todoPanel = buildLedgerTodoList(normalizedTodos, chars, memoryBusy, delta);
     const selectedIndex = matchingEntries.findIndex(([name]) => name === visibleSelection);
     if (selectedIndex > 0) charCards.unshift(...charCards.splice(selectedIndex, 1));
-    const range = delta.from ? `R${delta.from} → R${delta.round}` : delta.round ? `R${delta.round}` : '尚未同步';
-    const changes = delta.count ? ` · ${delta.count} 项变化` : delta.from ? ' · 无变动' : '';
-    const overview = `<section class="sw-ledger-overview" aria-label="总览">
-        <div class="sw-ledger-heading sw-ledger-banner">
-            <span class="sw-ledger-tag">${escapeHTML(range + changes)}</span>
-            <span title="快照故事时间"><i class="fa-regular fa-clock" aria-hidden="true"></i> ${delta.oldTime ? `<s>${escapeHTML(delta.oldTime)}</s> → ` : ''}<strong>${escapeHTML(delta.time)}</strong></span>
-        </div>
-        ${options.includeFreshness !== false ? buildLedgerFreshnessHtml(freshness, memoryBusy, false) : ''}
-        <div class="sw-ledger-grid">
-            <div class="sw-ledger-stack">${buildArchiveChangesHtml(archiveChanges)}${buildLedgerChangesHtml(delta, chars)}</div>
-            <div class="sw-ledger-stack">${buildLedgerReviews(records, ledgerFactCandidates(ctx, memoryData), memoryBusy)}${todoPanel}</div>
-        </div>
-    </section>`;
+    const overview = options.view === 'characters' ? '' : buildLedgerOverview(delta, ledgerViewerPlace(viewer, chars, routes), {
+        archive: buildArchiveChangesHtml(archiveChanges),
+        cast: buildLedgerChangesHtml(delta, chars),
+        review: buildLedgerReviews(records, ledgerFactCandidates(ctx, memoryData), memoryBusy),
+        todo: buildLedgerTodoList(normalizedTodos, chars, memoryBusy, delta),
+    }, options.includeFreshness !== false ? buildLedgerFreshnessHtml(freshness, memoryBusy, false) : '', escapeHTML);
     const characters = `
     <section class="sw-ledger-characters" aria-label="人物账本">${matchingEntries.length ? `
         ${directory}

@@ -260,8 +260,8 @@ test("appearance resolves old settings separately from gallery picks and falls b
         getElementById: id => id === "tiandao_pill_orb" ? orb : null,
     };
     let characterTheme;
-    const apply = new Function("document", "getSettings", "numOr", "characterArchive", `${source}\nreturn applyWidgetAppearance;`)(
-        document, () => settings, () => 100, { theme: id => { characterTheme = id; } });
+    const apply = new Function("document", "getSettings", "numOr", "ledgerOverview", "characterArchive", `${source}\nreturn applyWidgetAppearance;`)(
+        document, () => settings, () => 100, undefined, { theme: id => { characterTheme = id; } });
     const icons = new Set();
     for (const id of ["rose", "moonveil", "emerald", "threadbook", "starglass", "washipaper", "pudding", "grimoire"]) {
         settings.widgetTheme = id;

@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import vm from 'node:vm';
 import { readFileSync } from 'node:fs';
 import * as engine from '../memory-engine.js';
+import { buildLedgerOverview } from '../ledger-overview.js';
 import * as characterArchiveView from '../character-archive.js';
 import * as facts from '../long-term-memory.js';
 import * as places from '../place-memory.js';
@@ -44,7 +45,7 @@ function harness(count = 2) {
         autoHideOldMessages: false, vectorRawMemory: false, useEmbeddingApi: false, embeddingModel: 'mock' };
     const nodes = new Map();
     const scope = vm.createContext({ ...engine, ...facts, ...places, ...relationships, ...world, ...vectors, ...history, ...recovery, ...persistence, ...roleplayContext, ...archiveIndexCache, ...archiveRecords, ...liveArchive, ...evidence, paginateArchive,
-        renderNarrativeView, normalizeNarrativeNotes, ...characterArchiveView,
+        renderNarrativeView, normalizeNarrativeNotes, buildLedgerOverview, ...characterArchiveView,
         createSummaryTaskGate, createDebouncedTask, createPromptTextReader, isSubstantiveStoryText, AbortController, structuredClone, setTimeout, clearTimeout, console,
         document: { getElementById: id => nodes.get(id) }, window: {}, SillyTavern: { getContext: () => current },
         confirm: text => { confirmations.push(text); return true; },
@@ -229,7 +230,7 @@ test('人物数值保留零与布尔值，总览只列变化的子键且转义�
     assert.match(card, /data-ledger-jump="林舟"[\s\S]*信任<\/span><code>0<\/code>[\s\S]*同盟<\/span><code>false<\/code>/);
     assert.doesNotMatch(card, /<img src=x>|<b>0<\/b>/);
     const overview = h.api.buildLedgerHtml(memory, undefined, { view: 'overview' });
-    assert.match(overview, /状态变量 · relationships › 林舟 › 信任[\s\S]*<s>10<\/s> → 0/);
+    assert.match(overview, /状态变量 · relationships › 林舟 › 信任[\s\S]*<s>10<\/s><\/span>\s*<span class="sw-change-arrow">→<\/span>\s*<span>0<\/span>/);
     assert.match(overview, /&lt;img src=x&gt;/);
     assert.doesNotMatch(overview, /<img src=x>|同盟|体力/);
 });
@@ -580,7 +581,8 @@ test('总览同轮显示完整档案、事实、人物成长与称呼，旧轮�
     facts.applyFactChanges(memory, [{ op: 'add', text: '确认继承人' }],
         { kind: 'history', roundRange: '2', startMessageId: 2, endMessageId: 3, signature: 's2' });
     const overview = h.api.buildLedgerHtml(memory, undefined, { view: 'overview' });
-    for (const text of ['本轮档案变化 · 16', '称她为阿绫', '敢走夜路', '成为好友', '重新发现手稿', '沈舟修好了渡船', '确认继承人']) {
+    assert.match(overview, /id="sw-heading-archive"[^>]*>.*档案变化<\/h3>\s*<span class="sw-pane-count">16<\/span>/);
+    for (const text of ['称她为阿绫', '敢走夜路', '成为好友', '重新发现手稿', '沈舟修好了渡船', '确认继承人']) {
         assert.ok(overview.includes(text), text);
     }
     assert.equal(overview.match(/尊雕像/g).length, 12);

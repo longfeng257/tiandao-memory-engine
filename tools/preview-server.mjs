@@ -13,7 +13,7 @@ for (const module of ["todo-memory", "archive-cleanup", "ledger-cleanup", "memor
     "archive-insights", "growth-continuity", "place-identity", "host-context", "archive-events", "archive-index-cache", "archive-records",
     "archive-retrieval-index", "debounced-task", "evidence-view", "extraction-context", "far-history", "live-archive",
     "memory-plan", "roleplay-context", "source-provenance", "story-clock", "state-variables", "mvu-reader",
-    "scene-journeys", "world-delivery", "clue-reminders", "story-consequences"]) {
+    "scene-journeys", "world-delivery", "clue-reminders", "story-consequences", "ledger-overview", "ledger-art"]) {
     allowed.add(module + ".js");
 }
 allowed.add("ui-redesign-preview.html");

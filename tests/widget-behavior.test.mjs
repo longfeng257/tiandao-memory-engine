@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import vm from "node:vm";
 import { readFile } from "node:fs/promises";
 import * as engine from "../memory-engine.js";
+import { buildLedgerOverview } from '../ledger-overview.js';
 import * as characterArchiveView from '../character-archive.js';
 import * as cleanup from '../memory-cleanup.js';
 import * as recovery from "../recovery-store.js";
@@ -88,7 +89,7 @@ function harness({ renderTimeline = false, nativeSync = false, events = false } 
     };
     installStorage(current);
     const scope = vm.createContext({
-        ...characterArchiveView,
+        buildLedgerOverview, ...characterArchiveView,
         ...cleanup, ...engine, ...recovery, ...history, ...hostPrompt, ...stateProtocol, ...hostPersistence, ...visibility, ...bridge, ...memoryBackup, ...longTermMemory, ...factVectors, ...roleplayContext, ...archiveIndexCache, ...archiveRecords, ...liveArchive, ...world, ...evidence, createSummaryTaskGate, createDebouncedTask,
         window: {}, SillyTavern: { getContext: () => current },
         document: { getElementById: id => nodes.get(id) || null },
@@ -1920,8 +1921,8 @@ test('ledger compares real saved rounds, skips missing baselines and escapes cha
     const html = overview();
     assert.match(html, /R1 → R2 · 4 项变化/);
     assert.match(html, /<s>清晨<\/s> → <strong>正午/);
-    assert.match(html, /<s>城门<\/s> → 城外&lt;渡口&gt;/);
-    assert.match(html, /移除[\s\S]*随身道具[\s\S]*新增[\s\S]*放置物品/);
+    assert.match(html, /<s>城门<\/s><\/span>\s*<span class="sw-change-arrow">→<\/span>\s*<span>城外&lt;渡口&gt;/);
+    assert.match(html, /随身道具[\s\S]*<s>铜钥匙<\/s>[\s\S]*移除[\s\S]*放置物品[\s\S]*新增[\s\S]*铜钥匙：石桌/);
     assert.doesNotMatch(html, /data-ledger-jump="旅人"/);
     assert.deepEqual(memory, before);
     memory.stateSync = null;
@@ -1929,7 +1930,8 @@ test('ledger compares real saved rounds, skips missing baselines and escapes cha
     memory.lastProcessedMessageId = 9;
     memory.archivePool = [{ level: 0, roundRange: '1-3', endMessageId: 5, postStateSnapshot: second }];
     assert.match(overview(), /R3 → R5 · 无变动/);
-    assert.doesNotMatch(overview(), /铜钥匙|城外/);
+    assert.match(overview(), /title="城外&lt;渡口&gt;"/);
+    assert.doesNotMatch(overview().split('<div class="sw-ledger-grid">')[1], /铜钥匙|城外/);
 });
 
 test('overview covers the full cast while character cards retain their own promises', () => {
@@ -1957,7 +1959,9 @@ test('overview covers the full cast while character cards retain their own promi
     assert.match(guard, /私下赴约/);
     assert.doesNotMatch(characters, /不可见目击/);
     ctx.chat[0].name = '守卫';
-    assert.equal(render()[0], overview);
+    const ambiguous = render()[0];
+    assert.doesNotMatch(ambiguous, /title="城门"/);
+    assert.equal(ambiguous.split('<div class="sw-ledger-grid">')[1], overview.split('<div class="sw-ledger-grid">')[1]);
 });
 
 test('overview counts each changed task once and ignores pruned completions and reordered people', () => {
@@ -3160,7 +3164,10 @@ test('director overview stays global through selection, comparison and chat swit
     assert.equal((guardOverview.match(/data-reorganize-round-state/g) || []).length, 0);
     ctx.name1 = '旁白';
     ctx.chat.forEach(message => { delete message.name; });
-    assert.equal(h.api.buildLedgerHtml(memory).split('<section class="sw-ledger-characters"')[0], guardOverview);
+    const narrator = h.api.buildLedgerHtml(memory).split('<section class="sw-ledger-characters"')[0];
+    assert.match(guardOverview, /title="城门"/);
+    assert.doesNotMatch(narrator, /title="城门"|title="卧房"/);
+    assert.equal(narrator.split('<div class="sw-ledger-grid">')[1], guardOverview.split('<div class="sw-ledger-grid">')[1]);
     const other = makeContext('other');
     other.name1 = '导演';
     other.chat.forEach(message => { delete message.name; });
