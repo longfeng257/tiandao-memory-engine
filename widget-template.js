@@ -162,8 +162,14 @@ export function buildWidgetMarkup() {
                             </div>
                             <div id="tiandao_character_matches"></div>
                         </dialog>
+                        <div id="tiandao_characters_list"></div>
                         <details id="tiandao_mvu_reader" class="tiandao-char-variables" hidden>
-                            <summary>MVU 楼层数值</summary>
+                            <summary>
+                                <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M4 19V11M10 19V5M16 19V9M22 19V3"/></svg>
+                                MVU 楼层数值
+                                <small>最近一条回复 · 只读</small>
+                                <svg aria-hidden="true" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></svg>
+                            </summary>
                             <p class="tiandao-field-caption">只读最近一条回复的数值和开关。保留卡片原路径，不写入账本或模型提示。</p>
                             <div class="sw-narrative-tools">
                                 <input type="search" class="tiandao-input" aria-label="筛选 MVU 数值" placeholder="按人物或变量名筛选" />
@@ -172,7 +178,6 @@ export function buildWidgetMarkup() {
                             <div role="status" class="tiandao-field-caption"></div>
                             <div class="tiandao-char-variable-list"></div>
                         </details>
-                        <div id="tiandao_characters_list"></div>
                     </section>
                     <section class="tiandao-story-operations" id="tiandao_factions_panel" role="tabpanel" aria-labelledby="tiandao_book_factions" hidden>
                         <h3 class="tiandao-book-heading"><span class="tiandao-sec-mark" aria-hidden="true"></span><span class="tiandao-sec-title">势力档案</span></h3>

@@ -1,5 +1,6 @@
 import { characterDisplayName } from './character-memory.js';
 import { renderCharacterArt, renderCharacterHalo } from './character-art.js';
+import { renderEncounterArt } from './character-empty.js';
 import { characterTimeline } from './character-timeline.js';
 
 // All actions address stable keys, even after a name is revealed.
@@ -7,6 +8,8 @@ const html = value => String(value ?? '').replaceAll('&', '&amp;').replaceAll('<
     .replaceAll('>', '&gt;').replaceAll('"', '&quot;').replaceAll("'", '&#39;');
 const button = (attrs, text) => `<button type="button" ${attrs}>${text}</button>`;
 const paths = {
+    book: 'M12 6Q7 3 2 5V19Q7 17 12 20Q17 17 22 19V5Q17 3 12 6V20',
+    close: 'M6 6l12 12M6 18 18 6',
     'magnifying-glass': 'M17.5 10.5a7 7 0 1 1-14 0 7 7 0 1 1 14 0ZM16 16l5 5',
     'chevron-left': 'm15 5-7 7 7 7',
     'chevron-right': 'm9 5 7 7-7 7',
@@ -149,7 +152,52 @@ function renderEvents(card, events) {
         + `<strong>${html(recent.title)}</strong><small>${html([recent.time, recent.place].filter(Boolean).join('　'))}</small>` : '';
 }
 
-function bindCharacterArchive(root) {
+export function renderCharacterEmpty() {
+    const flourish = `<svg viewBox="0 0 110 22" aria-hidden="true" fill="currentColor">
+        <path d="M1 11H93M58 11Q69 11 78 6M63 11Q74 11 82 16" fill="none" stroke="currentColor"/>
+        <circle cx="5" cy="11" r="1.6"/>
+        <path d="M73 8Q78 1 88 4Q82 8 73 8M80 15Q87 21 94 19Q87 14 80 15M102 3Q103 10 108 11Q103 12 102 19Q101 12 96 11Q101 10 102 3"/>
+    </svg>`;
+    return `<div class="sw-character-empty" data-character-empty>
+        <div data-encounter-art aria-hidden="true"></div>
+        <h3>${flourish}<span>尚未收录人物</span>${flourish}</h3>
+        <p><span>随着剧情推进，这里会陆续记录</span><span>人物的近况、关系与经历。</span></p>
+        <button type="button" class="sw-character-empty-help" data-character-empty-help aria-haspopup="dialog" aria-controls="sw-character-help">
+            ${icon('book')}人物如何收录${icon('chevron-right')}
+        </button>
+        <dialog id="sw-character-help" class="sw-character-empty-dialog" data-character-empty-dialog aria-labelledby="sw-character-empty-title">
+            <header>
+                <span data-encounter-emblem aria-hidden="true"></span>
+                <h4 id="sw-character-empty-title">人物如何收录</h4>
+                <button type="button" data-character-empty-close aria-label="关闭说明" autofocus>${icon('close')}</button>
+            </header>
+            <p>继续和角色对话即可。溯微更新状态时，会把识别到的重要人物收进名录。</p>
+            <h5>已经聊了几轮，为什么还是空的？</h5>
+            <p>在「设置 → 运行 → 层级与状态」里查看<strong>状态更新方式</strong>。</p>
+            <p>「随 L0 总结更新」会在剧情合并后更新人物。手动模式下，请在「剧情」里选择连续轮次合并。</p>
+            <p>使用「独立 API 逐轮更新」或「主模型随正文返回状态」时，可到「总览」查看同步情况。</p>
+        </dialog>
+    </div>`;
+}
+
+function bindEncounterHelp(dialog) {
+    const trigger = dialog.parentElement.querySelector('[data-character-empty-help]');
+    trigger.addEventListener('click', () => {
+        dialog.showModal();
+        dialog.scrollTop = 0;
+    });
+    dialog.querySelector('[data-character-empty-close]').addEventListener('click', () => dialog.close());
+    dialog.addEventListener('keydown', e => {
+        if (e.key === 'Escape') e.stopPropagation();
+    });
+    dialog.addEventListener('click', e => {
+        if (e.target !== dialog) return;
+        const rect = dialog.getBoundingClientRect();
+        if (e.clientX < rect.left || e.clientX > rect.right || e.clientY < rect.top || e.clientY > rect.bottom) dialog.close();
+    });
+}
+
+function bindCharacterArchive(root, themeIcons) {
     if (!root) return;
     const panel = root.closest('#tiandao_characters_panel');
     const picker = panel.querySelector('#tiandao_character_picker');
@@ -176,6 +224,12 @@ function bindCharacterArchive(root) {
         if (selected) list.scrollLeft = selected.offsetLeft - (list.clientWidth - selected.offsetWidth) / 2;
     }
     function theme(theme = document.documentElement.dataset.swTheme || 'rose') {
+        const encounter = root.querySelector('[data-encounter-art]');
+        if (encounter && encounter.dataset.encounterArt !== theme) {
+            encounter.dataset.encounterArt = theme;
+            encounter.innerHTML = renderEncounterArt(theme);
+            root.querySelector('[data-encounter-emblem]').innerHTML = themeIcons?.[theme] || icon('book');
+        }
         for (const card of visible()) {
             const art = card.querySelector('[data-portrait-art]');
             if (art.dataset.portraitArt === theme) continue;
@@ -209,6 +263,11 @@ function bindCharacterArchive(root) {
         memory = data;
         planning = archive;
         events.clear();
+        const help = root.querySelector('[data-character-empty-dialog]');
+        if (help) {
+            if (picker.open) picker.close();
+            bindEncounterHelp(help);
+        }
         select();
         if (picker.open) lookup();
     }

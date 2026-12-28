@@ -75,7 +75,7 @@ import { hostRoleplayNames } from './roleplay-context.js';
 import { clearDryRunPrompts, publishDryRunPrompts } from "./prompt-bridge.js";
 import { buildWidgetMarkup } from "./widget-template.js";
 import { bindLedgerOverview, buildLedgerOverview } from './ledger-overview.js';
-import { bindCharacterArchive, characterCard, characterDirectory, characterIcon, characterRelations } from './character-archive.js';
+import { bindCharacterArchive, characterCard, characterDirectory, characterIcon, characterRelations, renderCharacterEmpty } from './character-archive.js';
 import { normalizeNarrativeNotes, narrativeGroups } from './narrative-memory.js';
 import { buildLiveArchiveSource, getArchiveReadView, invalidateNarrativeArchiveRange, liveArchiveId } from './live-archive.js';
 import { buildEvidenceView, publicEvidenceText } from './evidence-view.js';
@@ -4216,7 +4216,7 @@ function initFloatingWidget() {
     ledgerOverview = bindLedgerOverview(ledgerBody, bindWidgetTabs);
     const debugContent = document.getElementById("tiandao_tab_debug_content");
     const characterBody = document.getElementById("tiandao_characters_list");
-    characterArchive = bindCharacterArchive(characterBody);
+    characterArchive = bindCharacterArchive(characterBody, WIDGET_THEME_ICONS);
     for (const root of [ledgerBody, characterBody].filter(Boolean)) {
         root.addEventListener("click", (event) => {
             const person = event.target.closest('[data-ledger-person]');
@@ -6401,11 +6401,14 @@ function buildLedgerHtml(memoryData, freshness = getLedgerFreshness(memoryData),
         review: buildLedgerReviews(records, ledgerFactCandidates(ctx, memoryData), memoryBusy),
         todo: buildLedgerTodoList(normalizedTodos, chars, memoryBusy, delta),
     }, options.includeFreshness !== false ? buildLedgerFreshnessHtml(freshness, memoryBusy, false) : '', escapeHTML);
+    if (options.view === 'overview') return overview;
     const characters = `
     <section class="sw-ledger-characters" aria-label="人物账本">${matchingEntries.length ? `
         ${directory}
-        <div class="sw-cast-cards">${charCards.join('')}</div>` : '<div class="tiandao-empty-hint">' + (query ? '没有匹配的人物' : '暂无重要人物记录') + '</div>'}</section>`;
-    return options.view === 'overview' ? overview : options.view === 'characters' ? characters : overview + characters;
+        <div class="sw-cast-cards">${charCards.join('')}</div>` : (query
+            ? '<div class="tiandao-empty-hint">没有匹配的人物</div>'
+            : renderCharacterEmpty())}</section>`;
+    return overview + characters;
 }
 
 async function deleteLedgerItem(characterName, itemKind, itemIndex, button = null) {
