@@ -1589,27 +1589,6 @@ test('independent state updates combine the fifth reply with a five-round L0 int
     assert.equal(h.api.getLedgerFreshness(memory).stale, false);
 });
 
-test('主回复合并同步保留每条正文的化身、时地和单向关系，不额外请求模型', async t => {
-    const { h, ctx, memory } = liveModeHarness('main_response', { targetContentTags: 'content' });
-    const network = t.mock.method(globalThis, 'fetch', () => assert.fail('unexpected request'));
-    for (const [i, avatar] of ['旅人', '许诺'].entries()) {
-        appendLiveRound(h, ctx, i + 1, { version: 1, baseRound: 0, changes: {} });
-        ctx.chat.at(-2).name = avatar;
-        const reply = ctx.chat.at(-1);
-        reply.mes = '<chapter>第' + (i + 1) + '幕 · 雨落书窗</chapter>\n『2026年10月14日｜15:2' + i + '｜听雨书局｜小雨』'
-            + '『林舟：❤️好感度 ' + (i ? 41 : 72) + '｜💓心动值 0｜关系阶段：朋友』<content>有人走进了书局。</content>' + reply.mes;
-    }
-    await h.api.enqueueLiveStateUpdates(ctx.chat, 3);
-    assert.equal(engine.getStateLedgerCursor(memory).round, 2, h.messages.at(-1));
-    const edges = memory.stateLedger.characters.林舟.variables.relationships;
-    assert.equal(edges.旅人.好感度, 72);
-    assert.equal(edges.许诺.好感度, 41);
-    assert.equal(edges.许诺.心动值, 0);
-    assert.deepEqual(engine.characterStatusHistory(memory, '林舟').map(x => [x.endMessageId, x.scene.time, x.avatar]),
-        [[3, '15:21', '许诺'], [1, '15:20', '旅人']]);
-    assert.equal(network.mock.callCount(), 0);
-});
-
 test('main-response state uses no independent requests and L0 remains a separate five-round archive', async t => {
     const { h, ctx, memory } = liveModeHarness('main_response');
     const requests = [];

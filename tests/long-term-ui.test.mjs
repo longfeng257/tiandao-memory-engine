@@ -86,7 +86,7 @@ function harness(count = 2) {
             runFactVectorSync, scheduleFactVectorSync, extractHistoryFacts, retryPendingSummarySave, getPendingSummarySave,
             resummarizeRoundInPlace, requestSummaryTaskStop, renderLongTermFacts, bindLongTermFactsUI,
             changeLongTermFact, registerMemoryEvents, memoryOperationBusy, bindSettingsUI, renderPlaceArchive, saveArchiveRecord, bindArchiveRecordUI,
-            renderNarrativeArchive, renderFactionArchive, renderCharacterArchive, renderWorldStory, changeWorldDecision, processSingleAiTurn, buildLedgerHtml, buildL0GroupSummaryInput,
+            renderNarrativeArchive, renderFactionArchive, renderCharacterArchive, renderWorldStory, changeWorldDecision, processSingleAiTurn, buildLedgerHtml,
             pendingSaveCount: () => pendingSummarySaves.size + pendingStateSaves.size,
             confirm() { const ctx = getSTContext(); confirmedMemories.set(ctx.chatMetadata, clonePlainData(ctx.chatMetadata.tiandao_memory)); },
             invalidate() { invalidateActiveSummaryWork(); },
@@ -233,34 +233,6 @@ test('人物数值保留零与布尔值，总览只列变化的子键且转义�
     assert.match(overview, /状态变量 · relationships › 林舟 › 信任[\s\S]*<s>10<\/s><\/span>\s*<span class="sw-change-arrow">→<\/span>\s*<span>0<\/span>/);
     assert.match(overview, /&lt;img src=x&gt;/);
     assert.doesNotMatch(overview, /<img src=x>|同盟|体力/);
-});
-
-test('原始回复的单焦点和反向关系进入各自人物卡，正文过滤和角色改名不影响方向', async () => {
-    const h = harness(1), ctx = h.current(), memory = ctx.chatMetadata.tiandao_memory;
-    h.settings.targetContentTags = 'content';
-    ctx.name1 = '另一化身';
-    ctx.chat[0].name = '旅人';
-    ctx.chat[0].mes = '『林舟→旅人：好感度 99』';
-    ctx.chat[1].mes = '</thinking><chapter>第七回 · 雨落书窗</chapter>\n『2026年10月14日｜15:20｜听雨书局｜小雨』'
-        + '『林舟：❤️好感度 72｜💓心动值 待核｜关系阶段：单向暗恋』'
-        + '『旅人→林舟：❤️好感度 60｜💓心动值 0｜关系阶段：朋友』<content>两人推开书局的门。</content>';
-    const turn = await h.api.buildL0GroupSummaryInput(ctx.chat, [{ idx: 1, msg: ctx.chat[1], round: 1 }], h.settings, ctx);
-    assert.match(turn.dialogueText, /两人推开书局的门/);
-    assert.doesNotMatch(turn.dialogueText, /单向暗恋/);
-    const row = turn.archiveRounds[0];
-    assert.equal(row.statusText, ctx.chat[1].mes);
-    assert.equal(row.statusAvatar, '旅人');
-    memory.stateLedger = engine.applyStateChanges({ characters: { 守卫: { canonicalName: '林舟' }, 旅人: {} } },
-        { version: 1, baseRound: 0, changes: {} }, 1, '两人推开书局的门。', { primaryName: turn.userName, statusRounds: [row] });
-    const profile = characterQuery => h.api.buildLedgerHtml(memory, undefined, { view: 'characters', characterQuery });
-    const lin = profile('林舟'), player = profile('旅人');
-    assert.match(lin, /data-ledger-card="守卫"/);
-    assert.match(lin, /<em>单向暗恋<\/em>[\s\S]*<code>72<\/code>[\s\S]*<code>待核<\/code>/);
-    assert.doesNotMatch(lin, /朋友|<code>60<\/code>|<code>99<\/code>|另一化身/);
-    assert.match(player, /<em>朋友<\/em>[\s\S]*<code>60<\/code>[\s\S]*<code>0<\/code>/);
-    assert.doesNotMatch(player, /单向暗恋|<code>72<\/code>|待核/);
-    assert.deepEqual([...lin.matchAll(/data-cast-tab="(\w+)"/g)].map(m => m[1]), ['now', 'wear', 'relations', 'tasks', 'timeline']);
-    assert.match(lin, /data-cast-tab="now" aria-pressed="true"/);
 });
 
 test('人物档案在同一张人物卡中同时保留经历、时间线、关系和待办分区', () => {

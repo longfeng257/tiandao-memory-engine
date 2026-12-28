@@ -8,12 +8,10 @@ allowed.add("relationship-memory.js");
 allowed.add("world-story.js");
 allowed.add("widget-template.js");
 allowed.add("archive-view-ui.js");
-for (const name of ['character-art', 'character-archive', 'character-timeline', 'character-status', 'character-status-sync', 'character-events']) allowed.add(name + '.js');
 for (const module of ["todo-memory", "archive-cleanup", "ledger-cleanup", "memory-cleanup", "scene-memory", "narrative-memory", "narrative-view",
     "archive-insights", "growth-continuity", "place-identity", "host-context", "archive-events", "archive-index-cache", "archive-records",
     "archive-retrieval-index", "debounced-task", "evidence-view", "extraction-context", "far-history", "live-archive",
-    "memory-plan", "roleplay-context", "source-provenance", "story-clock", "state-variables", "mvu-reader",
-    "scene-journeys", "world-delivery", "clue-reminders", "story-consequences", "ledger-overview", "ledger-art"]) {
+    "memory-plan", "roleplay-context", "source-provenance", "story-clock", "state-variables", "mvu-reader"]) {
     allowed.add(module + ".js");
 }
 allowed.add("ui-redesign-preview.html");
