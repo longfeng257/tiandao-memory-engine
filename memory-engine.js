@@ -2820,8 +2820,12 @@ export function formatRemovedItem(value) {
     return clothingLabel(value, true);
 }
 
+export function formatWearItems(value) {
+    return splitCurrentClauses(value, true).map(clause => clothingLabel(clause, false));
+}
+
 export function formatWearText(value) {
-    return splitCurrentClauses(value, true).map(clause => clothingLabel(clause, false)).join('、');
+    return formatWearItems(value).join('、');
 }
 
 export function ledgerItemIdentity(value) {

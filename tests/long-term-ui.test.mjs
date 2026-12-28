@@ -241,10 +241,10 @@ test('人物档案在同一张人物卡中同时保留经历、时间线、关�
     ledger.characters = { 旅人: { variables: { 风险: '中等' }, inventory: [], placedItems: [] } };
     engine.recordStateLedger(memory, { endMessageId: 1, roundNumber: 1 }, ledger);
     const card = h.api.buildLedgerHtml(memory, undefined, { view: 'characters' });
-    for (const heading of ['个人经历与知情范围', '个人时间线', '人物关系', '人物待办', '衣物与随身记录']) {
+    for (const heading of ['个人经历与知情范围', '个人时间线', '人物关系', '人物待办', '当前穿着', '随身记录']) {
         assert.match(card, new RegExp(heading));
     }
-    assert.doesNotMatch(card, /tiandao_character_view|人物视图/);
+    assert.doesNotMatch(card, /tiandao_character_view|人物视图|衣物与随身记录/);
 });
 
 test('人物档案不带账本同步或重新整理入口', () => {

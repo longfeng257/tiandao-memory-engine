@@ -19,6 +19,11 @@ const paths = {
     'user': 'M16 8a4 4 0 1 0-8 0 4 4 0 1 0 8 0ZM3.5 21a8.5 7 0 0 1 17 0',
     'link': 'M10 13a5 5 0 0 1 0-7l3-3a5 5 0 0 1 7 7l-2 2m-4-2a5 5 0 0 1 0 7l-3 3a5 5 0 0 1-7-7l2-2',
     'shirt': 'M8 3 2 6l1 5 3-1v11h12V10l3 1 1-5-6-3q-4 7-8 0Z',
+    'bag': 'M4 7h16l1 14H3L4 7Zm4 3V6a4 4 0 0 1 8 0v4',
+    'box': 'M3 4h18v5H3zM5 9v11h14V9m-9 4h4',
+    'package': 'm3 7 9-5 9 5v10l-9 5-9-5V7Zm0 0 9 5 9-5m-9 5v10M7.5 4.5l9 5',
+    'edit': 'M4 16 16.5 3.5a2.83 2.83 0 0 1 4 4L8 20l-5 1 1-5Zm10-10 4 4M13 21h8',
+    'delete': 'M3 6h18M9 6V3h6v3M5 6l1 13a2 2 0 0 0 2 2h8a2 2 0 0 0 2-2l1-13m-9 4v7m4-7v7',
     'clock': 'M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0M12 6v6l4 2',
 };
 const icon = name => `<svg class="sw-cast-icon" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="${paths[name]}"/></svg>`;
@@ -85,7 +90,7 @@ function characterRelations(name, chars, records, values, enabled, lane) {
 }
 
 function characterCard({ key, selected, away, expanded, bodyId, identity, place, action, fields, variables,
-    wear, clothing, relations, tasks, taskCount, quickTasks, experience, growth, progress }) {
+    wearHtml, clothing, relations, tasks, taskCount, quickTasks, experience, growth, progress }) {
     const tabs = [['now', '近况', 'user'], ['wear', '衣物', 'shirt'], ['relations', '关系', 'link', relations.count],
         ['tasks', '待办', 'list-check', taskCount], ['timeline', '时间线', 'clock']];
     const nav = tabs.map(([id, label, symbol, count]) => button(`data-cast-tab="${id}" aria-pressed="${id === 'now'}" aria-controls="${bodyId}-${id}"`,
@@ -108,7 +113,7 @@ function characterCard({ key, selected, away, expanded, bodyId, identity, place,
             <div class="sw-cast-scroll" tabindex="0" role="region" aria-label="人物详情">
                 ${pane('now', title('feather-pointed', '当前状态') + fields + (variables.length ? `<section class="sw-cast-stats">${title('chart-simple','状态数值')}${measures(variables)}</section>` : '')
                     + relations.lead + progress + '<div data-mvu-slot></div>' + experience + growth)}
-                ${pane('wear',title('shirt','当前穿着') + `<p class="sw-cast-wear">${html(wear)}</p>` + clothing)}
+                ${pane('wear', title('shirt', '当前穿着') + wearHtml + clothing)}
                 ${pane('relations',relations.content)}${pane('tasks',tasks)}${pane('timeline',timeline)}
             </div>
         </div>
@@ -224,7 +229,8 @@ function bindCharacterArchive(root) {
         if (mvu && mvu.parentElement !== slot) slot.append(mvu);
         for (const card of cards) {
             const s = state(card);
-            if (!card.dataset.tab) {
+            const mounting = !card.dataset.tab;
+            if (mounting) {
                 const input = card.querySelector('[data-event-search]');
                 input.value = s.query;
                 input.hidden = !s.query;
@@ -236,6 +242,7 @@ function bindCharacterArchive(root) {
             }
             updateEvents(card);
             show(card, active);
+            if (mounting) card.querySelector('.sw-cast-side').scrollTop = s.sideY || 0;
         }
         theme();
         align();
@@ -338,7 +345,11 @@ function bindCharacterArchive(root) {
     });
     if (typeof ResizeObserver !== 'undefined') new ResizeObserver(align).observe(root);
     return { mount, refresh, select, theme, remember() {
-        for (const card of visible()) state(card).y[card.dataset.tab] = card.querySelector('.sw-cast-scroll').scrollTop;
+        for (const card of visible()) {
+            const view = state(card);
+            view.y[card.dataset.tab] = card.querySelector('.sw-cast-scroll').scrollTop;
+            view.sideY = card.querySelector('.sw-cast-side').scrollTop;
+        }
         if (mvu && root.contains(mvu)) panel.append(mvu);
     } };
 }

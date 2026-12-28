@@ -2049,13 +2049,14 @@ test("character appearance renders body, action and wear on separate rows withou
     const h = harness();
     const memory = h.current().chatMetadata.tiandao_memory;
     Object.assign(memory.stateLedger.characters.旅人, {
-        bodyStatus: "左前臂擦伤已包扎", statusAndAction: "正在核对渡口地图", wear: "靛蓝外套、灰色长裤",
+        bodyStatus: "左前臂擦伤已包扎", statusAndAction: "正在核对渡口地图", wear: "靛蓝外套（羊毛、双排扣）、灰色长裤：裤脚卷起，沾有泥点",
     });
     const before = structuredClone(memory.stateLedger);
     const html = h.api.buildLedgerHtml(memory);
     const fields = html.split('<div class="sw-ledger-fields">')[1];
-    assert.deepEqual([...fields.matchAll(/<div class="tiandao-char-prop"><b>([^<]+)<\/b> ([^<]+)<\/div>/g)].map(([, label, value]) => [label, value]), [
-        ['所在位置', '城门'], ['当前穿着', '靛蓝外套、灰色长裤'], ['身体状态', '左前臂擦伤已包扎'], ['当前行动', '正在核对渡口地图'],
+    assert.deepEqual([...fields.matchAll(/<div class="tiandao-char-prop"><b>([^<]+)<\/b> (.*?)<\/div>/g)].map(([, label, value]) =>
+        [label, label === '当前穿着' ? [...value.matchAll(/class="tiandao-item-text">([^<]+)/g)].map(m => m[1]) : value]), [
+        ['所在位置', '城门'], ['当前穿着', ['靛蓝外套：羊毛、双排扣', '灰色长裤：裤脚卷起，沾有泥点']], ['身体状态', '左前臂擦伤已包扎'], ['当前行动', '正在核对渡口地图'],
     ]);
     assert.doesNotMatch(html, /状态行动/);
     assert.deepEqual(memory.stateLedger, before);
@@ -2071,13 +2072,13 @@ test("legacy mixed body notes display once and cannot revive an explicitly clear
     const html = h.api.buildLedgerHtml(memory);
     assert.match(html, /<b>身体状态<\/b> 左前臂擦伤<\/div>/);
     assert.match(html, /<b>当前行动<\/b> 正在查看地图<\/div>/);
-    assert.match(html, /<b>当前穿着<\/b> 白衬衫<\/div>/);
+    assert.match(html, /<b>当前穿着<\/b> [\s\S]*?class="tiandao-item-text">白衬衫<\/span>/);
     assert.equal(html.split("左前臂擦伤").length - 1, 1);
     person.bodyStatus = "";
     const cleared = h.api.buildLedgerHtml(memory);
     assert.match(cleared, /<b>身体状态<\/b> 未记录<\/div>/);
     assert.match(cleared, /<b>当前行动<\/b> 正在查看地图<\/div>/);
-    assert.match(cleared, /<b>当前穿着<\/b> 白衬衫<\/div>/);
+    assert.match(cleared, /<b>当前穿着<\/b> [\s\S]*?class="tiandao-item-text">白衬衫<\/span>/);
     assert.doesNotMatch(cleared, /左前臂擦伤/);
 });
 
@@ -2116,7 +2117,7 @@ test("all three appearance rows escape HTML and quotes", () => {
     const html = h.api.buildLedgerHtml(memory);
     assert.match(html, /<b>身体状态<\/b> &lt;b title=&quot;伤情&quot;&gt;擦伤 &amp; 包扎&lt;\/b&gt;<\/div>/);
     assert.match(html, /<b>当前行动<\/b> &lt;script&gt;alert\(&quot;行动&quot;\)&lt;\/script&gt;<\/div>/);
-    assert.match(html, /<b>当前穿着<\/b> &lt;img src=x onerror=&quot;bad\(\)&quot;&gt;蓝外套 &amp; 长裤<\/div>/);
+    assert.match(html, /class="tiandao-item-text">&lt;img src=x onerror=&quot;bad\(\)&quot;&gt;蓝外套 &amp; 长裤<\/span>/);
     assert.doesNotMatch(html, /<script>|<img src=x|<b title=/);
 });
 
@@ -2132,7 +2133,8 @@ test("clothing and item tracking show carried and placed objects separately", ()
     const propsStart = html.indexOf("<b>随身道具</b>");
     const placedStart = html.indexOf("<b>放置物品</b>");
     assert.match(html, /<details class="tiandao-char-removed-section">\s*<summary>已脱下\/摘下记录 · 1<\/summary>/);
-    assert.match(html, /<b>当前穿着<\/b> 深灰色西装/);
+    assert.match(html, /data-cast-pane="wear"[\s\S]*?class="tiandao-item-text">深灰色西装<\/span>/);
+    assert.match(html.slice(removedStart, propsStart), /随身记录[\s\S]*2 件/);
     assert.ok(removedStart >= 0 && propsStart > removedStart && placedStart > propsStart);
     assert.match(html.slice(propsStart, placedStart), /铜钥匙：随身携带/);
     assert.doesNotMatch(html.slice(propsStart, placedStart), /黑色外套|黄铜提灯/);
@@ -2162,15 +2164,33 @@ test("a revealed name is displayed while card actions keep their stable storage 
 });
 
 test("manual todo completion uses the state round when narrative summaries lag behind", async () => {
- const h=harness();const memory=h.current().chatMetadata.tiandao_memory;
- memory.stateSync={version:1,base:{endMessageId:19,round:10,ledger:structuredClone(memory.stateLedger)},entries:[],lastError:null};
- memory.stateLedger.todosAndPromises=[{id:'live-promise',text:'归还铜钥匙',completed:false}];
- await h.api.updateTodoCompletion('live-promise',true);
- assert.equal(memory.stateLedger.todosAndPromises[0].completedRound,10);
- const same=engine.applyStateChanges(memory.stateLedger,{version:1,baseRound:10,changes:{}},10);
- assert.equal(same.todosAndPromises[0].completed,true);
- const next=engine.applyStateChanges(same,{version:1,baseRound:10,changes:{}},11);
- assert.deepEqual(next.todosAndPromises,[]);
+    const h = harness(), memory = h.current().chatMetadata.tiandao_memory;
+    memory.stateSync = { version: 1, base: { endMessageId: 19, round: 10, ledger: structuredClone(memory.stateLedger) }, entries: [], lastError: null };
+    memory.stateLedger.todosAndPromises = [{ id: 'live-promise', text: '归还铜钥匙', ownerId: '旅人', completed: false }];
+    const preview = () => h.api.buildLedgerHtml(memory, undefined, { view: 'characters' }).split('</aside>')[0];
+    await h.api.updateTodoCompletion('live-promise', true);
+    assert.equal(memory.stateLedger.todosAndPromises[0].completedRound, 10);
+    assert.match(preview(), /0 未完成[\s\S]*data-todo-id="live-promise" checked/);
+    await h.api.updateTodoCompletion('live-promise', false);
+    assert.match(preview(), /1 未完成[\s\S]*data-todo-id="live-promise"(?! checked)/);
+    await h.api.updateTodoCompletion('live-promise', true);
+    const same = engine.applyStateChanges(memory.stateLedger, { version: 1, baseRound: 10, changes: {} }, 10);
+    assert.equal(same.todosAndPromises[0].completed, true);
+    const next = engine.applyStateChanges(same, { version: 1, baseRound: 10, changes: {} }, 11);
+    assert.deepEqual(next.todosAndPromises, []);
+
+    memory.stateLedger.todosAndPromises.push(
+        { id: 'story', ownerId: '守卫', participantIds: ['旅人'], text: '共同巡城', completed: true, completedRound: 10, completedBy: 'model' },
+        { id: 'cancel', ownerId: '旅人', text: '取消', status: 'cancelled' },
+        { id: 'expire', ownerId: '旅人', text: '过期', status: 'expired' },
+        { id: 'aware', ownerId: '守卫', text: '仅知情', awareIds: ['旅人'] },
+        ...['a', 'b', 'c', 'd'].map(id => ({ id, text: id, ownerId: '旅人' })),
+    );
+    const ids = () => [...preview().matchAll(/data-todo-id="([^"]+)"/g)].map(m => m[1]);
+    assert.match(preview(), /4 未完成[\s\S]*data-todo-id="story" checked/);
+    assert.deepEqual(ids(), ['live-promise', 'story', 'a', 'b', 'c', 'd']);
+    memory.stateSync.base.round = 11;
+    assert.deepEqual(ids(), ['a', 'b', 'c', 'd']);
 });
 
 
