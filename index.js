@@ -5880,7 +5880,7 @@ function selectLedgerCharacter(root, name, compare, jump) {
     const toggle = root.querySelector('[data-ledger-compare]');
     if (toggle) {
         toggle.setAttribute('aria-pressed', String(ledgerCompare));
-        toggle.textContent = ledgerCompare ? '单人详情' : '多人对照';
+        toggle.querySelector('span').textContent = ledgerCompare ? '单人详情' : '多人对照';
     }
     for (const button of root.querySelectorAll('[data-ledger-person]')) {
         const active = button.dataset.ledgerPerson === ledgerSelection;
@@ -6348,7 +6348,6 @@ function buildLedgerHtml(memoryData, freshness = getLedgerFreshness(memoryData),
                 + archiveRecordActions('worldNotes', record) + '</div>';
         }).join('');
         const actionLabel = characterActionLabel(info);
-        const initial = escapeHTML(Array.from(String(displayName || "?"))[0] || "?");
         const selected = visibleSelection === name;
         const key = `${chatKey}::${name}`;
         const characterExpanded = !expandedCharacterCards.has(`collapsed:${key}`);
@@ -6363,22 +6362,18 @@ function buildLedgerHtml(memoryData, freshness = getLedgerFreshness(memoryData),
         const wearHtml = worn.length ? `<span class="tiandao-item-list sw-cast-wear">${worn.map(label =>
             `<span class="tiandao-item-chip"><span class="tiandao-item-text">${escapeHTML(label)}</span></span>`).join('')}</span>` : '未记录';
         const aliases = aliasHtml + (info.addressing ? `<span class="tiandao-char-alias">称呼：${escapeHTML(info.addressing)}</span>` : '');
-        const identity = `<span data-portrait-art></span>
-            <span class="tiandao-char-avatar" aria-hidden="true">${initial}<span data-portrait-halo></span></span>
-            <span class="sw-cast-who"><span class="sw-cast-name"><span class="tiandao-char-name">${escapeHTML(displayName)}</span>
+        const identity = `<span class="sw-cast-who"><span class="sw-cast-name"><span class="tiandao-char-name">${escapeHTML(displayName)}</span>
             ${name === viewer ? '<span class="sw-cast-badge">玩家</span>' : ''}
             <small>${away ? '暂离场' : '在场'}</small></span>
-            <span class="sw-cast-aliases">${aliases}</span>
-            <span class="sw-cast-mobile-place">${characterIcon('location-dot')}${escapeHTML(location)}</span></span>
-            <span class="tiandao-char-chevron${characterExpanded ? ' expanded' : ''}" aria-hidden="true">${characterIcon('chevron-down')}</span>`;
-        const fields = `<div class="sw-cast-mobile-aliases">${aliases}</div><div class="sw-ledger-fields">
+            <span class="sw-cast-aliases">${aliases}</span></span>`;
+        const fields = `<div class="sw-ledger-fields">
             <div class="tiandao-char-prop"><b>${routes.has(name) ? '当前行程' : '所在位置'}</b> ${escapeHTML(location)}</div>
             <div class="tiandao-char-prop"><b>当前穿着</b> ${wearHtml}</div>
             <div class="tiandao-char-prop"><b>身体状态</b> ${escapeHTML(appearance.bodyStatus || '未记录')}</div>
             <div class="tiandao-char-prop"><b>${actionLabel}</b> ${escapeHTML(action)}</div>
             ${viewHtml}</div>`;
         charCards.push(characterCard({ key: name, selected: selected || ledgerCompare, away, expanded: characterExpanded,
-            bodyId, identity, place: location, action, fields, variables, wearHtml, clothing: removedHtml + itemTrackingHtml,
+            bodyId, identity, place: location, action, actionLabel, fields, variables, wearHtml, clothing: removedHtml + itemTrackingHtml,
             relations: buildCharacterRelationships(options.relations, name, chars, settings.relationshipMemory, relationValues),
             ...characterTodos, experience: experienceHtml, growth: growthHtml, progress: worldProgressHtml }));
     }

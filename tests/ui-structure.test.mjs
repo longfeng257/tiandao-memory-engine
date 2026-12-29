@@ -201,10 +201,13 @@ test("after_reply path fills older gaps before archiving the new reply", () => {
     assert.match(indexSource, /summarizeTiming === "after_reply"[\s\S]{0,500}enqueuePendingAiTurns\(chat, msgId/);
 });
 
-test("character cards expose away state and alias styles", () => {
-    assert.match(readFileSync(new URL('../character-archive.js', import.meta.url), 'utf8'), /tiandao-char-away/);
+test("character banners retain names, aliases and away state without an avatar", () => {
+    const card = readFileSync(new URL('../character-archive.js', import.meta.url), 'utf8');
+    assert.match(card, /tiandao-char-away/);
     assert.match(indexSource, /tiandao-char-alias/);
-    assert.match(indexSource, /tiandao-char-avatar/);
+    assert.match(indexSource, /tiandao-char-name/);
+    assert.match(card, /sw-cast-identity/);
+    assert.doesNotMatch(indexSource + card, /tiandao-char-avatar|data-portrait-halo/);
     assert.match(styleSource, /\.tiandao-char-card\.tiandao-char-away/);
 });
 

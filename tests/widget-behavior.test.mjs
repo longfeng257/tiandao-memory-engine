@@ -2168,13 +2168,14 @@ test("a revealed name is displayed while card actions keep their stable storage 
 test("manual todo completion uses the state round when narrative summaries lag behind", async () => {
     const h = harness(), memory = h.current().chatMetadata.tiandao_memory;
     memory.stateSync = { version: 1, base: { endMessageId: 19, round: 10, ledger: structuredClone(memory.stateLedger) }, entries: [], lastError: null };
-    memory.stateLedger.todosAndPromises = [{ id: 'live-promise', text: '归还铜钥匙', ownerId: '旅人', completed: false }];
-    const preview = () => h.api.buildLedgerHtml(memory, undefined, { view: 'characters' }).split('</aside>')[0];
+    memory.stateLedger.todosAndPromises = [{ id: 'live-promise', text: '归还铜钥匙', ownerId: '旅人', due: '次日午前', completed: false }];
+    const preview = () => h.api.buildLedgerHtml(memory, undefined, { view: 'characters' })
+        .match(/<aside class="sw-cast-side"[^>]*>[\s\S]*?<\/aside>/)?.[0] ?? '';
     await h.api.updateTodoCompletion('live-promise', true);
     assert.equal(memory.stateLedger.todosAndPromises[0].completedRound, 10);
-    assert.match(preview(), /0 未完成[\s\S]*data-todo-id="live-promise" checked/);
+    assert.match(preview(), /0 未完成[\s\S]*data-todo-id="live-promise" checked[\s\S]*归还铜钥匙[\s\S]*次日午前/);
     await h.api.updateTodoCompletion('live-promise', false);
-    assert.match(preview(), /1 未完成[\s\S]*data-todo-id="live-promise"(?! checked)/);
+    assert.match(preview(), /1 未完成[\s\S]*data-todo-id="live-promise"(?! checked)[\s\S]*归还铜钥匙[\s\S]*次日午前/);
     await h.api.updateTodoCompletion('live-promise', true);
     const same = engine.applyStateChanges(memory.stateLedger, { version: 1, baseRound: 10, changes: {} }, 10);
     assert.equal(same.todosAndPromises[0].completed, true);

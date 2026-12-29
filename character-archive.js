@@ -1,5 +1,5 @@
 import { characterDisplayName } from './character-memory.js';
-import { renderCharacterArt, renderCharacterHalo } from './character-art.js';
+import { renderCharacterArt } from './character-art.js';
 import { renderEncounterArt } from './character-empty.js';
 import { characterTimeline } from './character-timeline.js';
 
@@ -10,6 +10,7 @@ const button = (attrs, text) => `<button type="button" ${attrs}>${text}</button>
 const paths = {
     book: 'M12 6Q7 3 2 5V19Q7 17 12 20Q17 17 22 19V5Q17 3 12 6V20',
     close: 'M6 6l12 12M6 18 18 6',
+    compare: 'M3 4h7v16H3zM14 4h7v16h-7z',
     'magnifying-glass': 'M17.5 10.5a7 7 0 1 1-14 0 7 7 0 1 1 14 0ZM16 16l5 5',
     'chevron-left': 'm15 5-7 7 7 7',
     'chevron-right': 'm9 5 7 7-7 7',
@@ -50,7 +51,7 @@ function characterDirectory(entries, selected, changes, compare, location) {
         ${button('data-cast-pan="-1" aria-label="向前翻人物" hidden', icon('chevron-left'))}
         <div class="sw-cast-rail" role="group" aria-label="当前在场 · ${here}　暂离场 · ${entries.length - here}">${rail}</div>
         ${button('data-cast-pan="1" aria-label="向后翻人物" hidden', icon('chevron-right'))}
-        ${entries.length > 1 ? button(`data-ledger-compare aria-pressed="${compare}"`, compare ? '单人详情' : '多人对照') : ''}
+        ${entries.length > 1 ? button(`data-ledger-compare aria-pressed="${compare}"`, `${icon('compare')}<span>${compare ? '单人详情' : '多人对照'}</span>`) : ''}
     </div>`;
 }
 
@@ -92,7 +93,7 @@ function characterRelations(name, chars, records, values, enabled, lane) {
         ${list || empty(enabled ? '暂无明确的关系变化' : '暂无关系数值，关系档案未开启')}</section>` };
 }
 
-function characterCard({ key, selected, away, expanded, bodyId, identity, place, action, fields, variables,
+function characterCard({ key, selected, away, expanded, bodyId, identity, place, action, actionLabel, fields, variables,
     wearHtml, clothing, relations, tasks, taskCount, quickTasks, experience, growth, progress }) {
     const tabs = [['now', '近况', 'user'], ['wear', '衣物', 'shirt'], ['relations', '关系', 'link', relations.count],
         ['tasks', '待办', 'list-check', taskCount], ['timeline', '时间线', 'clock']];
@@ -104,13 +105,16 @@ function characterCard({ key, selected, away, expanded, bodyId, identity, place,
         ${button('data-order aria-label="切换时间顺序" aria-pressed="false"', '最新在前')}${button('data-find-event aria-label="搜索时间和地点" aria-expanded="false"',icon('magnifying-glass'))}
         <input type="search" class="tiandao-input" data-event-search placeholder="搜索时间、地点或经历" aria-label="搜索时间、地点或经历" hidden>
         </div><div class="sw-cast-log" aria-label="个人时间线"></div>`;
+    const banner = `<span data-portrait-art aria-hidden="true"></span>${identity}
+        <span class="sw-cast-scene">
+            <span class="sw-cast-place">${icon('location-dot')}${html(place)}</span>
+            <span class="sw-cast-action">${actionLabel && actionLabel !== '当前行动' ? `<small>${html(actionLabel)}</small>` : ''}${html(action)}</span>
+        </span>
+        <span class="tiandao-char-chevron${expanded ? ' expanded' : ''}" aria-hidden="true">${icon('chevron-down')}</span>`;
     return `<article class="tiandao-char-card sw-cast-card${away ? ' tiandao-char-away' : ''}${expanded ? ' tiandao-char-expanded' : ''}" data-ledger-card="${html(key)}" ${selected ? '' : 'hidden'}>
-        <aside class="sw-cast-side">
-            ${button(`class="sw-cast-identity" data-char-toggle="${html(key)}" aria-expanded="${expanded}" aria-controls="${bodyId}"`, identity)}
-            <div class="sw-cast-side-extra"><div class="sw-cast-place">${icon('location-dot')}${html(place)}</div><p>${html(action)}</p>
-            ${quickTasks ? `<section>${button('data-cast-open="tasks"',`${icon('list-check')}人物待办 <small>${taskCount} 未完成</small>${icon('chevron-right')}`)}${quickTasks}</section>` : ''}
-            <section data-last-event hidden></section></div>
-        </aside>
+        <header class="sw-cast-banner">
+            ${button(`class="sw-cast-identity" data-char-toggle="${html(key)}" aria-expanded="${expanded}" aria-controls="${bodyId}"`, banner)}
+        </header>
         <div id="${bodyId}" class="tiandao-char-body" ${expanded ? '' : 'hidden'}>
             <div class="sw-cast-tabs" role="group" aria-label="人物资料">${nav}</div>
             <div class="sw-cast-scroll" tabindex="0" role="region" aria-label="人物详情">
@@ -118,6 +122,10 @@ function characterCard({ key, selected, away, expanded, bodyId, identity, place,
                     + relations.lead + progress + '<div data-mvu-slot></div>' + experience + growth)}
                 ${pane('wear', title('shirt', '当前穿着') + wearHtml + clothing)}
                 ${pane('relations',relations.content)}${pane('tasks',tasks)}${pane('timeline',timeline)}
+                <aside class="sw-cast-side" aria-label="待办与最近经历">
+                    ${quickTasks ? `<section>${button('data-cast-open="tasks"',`${icon('list-check')}人物待办 <small>${taskCount} 未完成</small>${icon('chevron-right')}`)}${quickTasks}</section>` : ''}
+                    <section data-last-event hidden></section>
+                </aside>
             </div>
         </div>
     </article>`;
@@ -148,8 +156,13 @@ function renderEvents(card, events) {
     const last = card.querySelector('[data-last-event]');
     const recent = events[0];
     last.hidden = !recent;
-    last.innerHTML = recent ? button('data-cast-open="timeline"', `${icon('clock')}最近经历${icon('chevron-right')}`)
-        + `<strong>${html(recent.title)}</strong><small>${html([recent.time, recent.place].filter(Boolean).join('　'))}</small>` : '';
+    if (!recent) {
+        last.replaceChildren();
+        return;
+    }
+    const caption = [recent.time, recent.place, recent.title !== recent.body && recent.title].filter(Boolean).join(' · ');
+    last.innerHTML = button('data-cast-open="timeline"', `${icon('clock')}最近经历${icon('chevron-right')}`)
+        + `<small>${html(caption)}</small><span>${html(recent.body || recent.title)}</span>`;
 }
 
 export function renderCharacterEmpty() {
@@ -235,7 +248,6 @@ function bindCharacterArchive(root, themeIcons) {
             if (art.dataset.portraitArt === theme) continue;
             art.dataset.portraitArt = theme;
             art.innerHTML = renderCharacterArt(theme);
-            card.querySelector('[data-portrait-halo]').innerHTML = renderCharacterHalo(theme);
         }
     }
     function updateEvents(card) {
