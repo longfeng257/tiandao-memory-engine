@@ -11,6 +11,7 @@ import {
     callIndependentLLM,
     fetchWithTimeout,
     summarizeSingleTurn,
+    resummarizePhase,
     rollbackMemoryFromMessageIndex,
     calculateRoundForMessageIndex,
     retrieveRelevantArchivedMemories,
@@ -271,12 +272,13 @@ function deletePendingSave(metadata, pending) {
 
 function retainPendingSummarySave(key, target, pending) {
     const { before, ...draft } = pending;
-    pendingSummarySaves.set(key, { ...draft, key, target, kind: ['merge', 'facts', 'cleanup', 'reorganize'].includes(pending.kind) ? pending.kind : 'summary',
+    pendingSummarySaves.set(key, { ...draft, key, target, kind: ['merge', 'entry', 'facts', 'cleanup', 'reorganize'].includes(pending.kind) ? pending.kind : 'summary',
         baseMemory: buildMemoryUpdateBaseline(before) });
     updatePendingLeaveGuard();
 }
 
 function pendingSaveDescription(pending) {
+    if (pending.kind === 'entry') return `第 ${pending.roundRange} 轮的 L${pending.level} 摘要`;
     if (pending.kind === 'cleanup') return '旧档梳理结果';
     if (pending.kind === 'reorganize') return '第 ' + pending.roundNumber + ' 轮状态';
     return pending.kind === 'facts' ? '第 ' + pending.roundRange + ' 轮长期事实'
@@ -357,7 +359,7 @@ async function retryPendingSummarySave() {
                 if (pending.recoveryDraft && JSON.stringify(captureRecoveryMetadata(metadata)) === JSON.stringify(pending.recoveryDraft)) {
                     applyRecoveryMetadata(metadata, recoveryBefore);
                 }
-                if (!stateOnly && !['merge', 'cleanup', 'reorganize'].includes(pending.kind) && canRetry) {
+                if (!stateOnly && !['merge', 'entry', 'cleanup', 'reorganize'].includes(pending.kind) && canRetry) {
                     target.lastSummaryError = { message: '摘要已生成，等待重试保存：' + String(error.message || error), roundNumber: pending.roundNumber, at: Date.now() };
                 } else if (!canRetry) deletePendingSave(metadata, pending);
                 if (originalIsActive() && canRetry) updateStatusBar('❌ 保存仍未成功，生成结果已保留；可再次重试保存', true);
@@ -368,7 +370,7 @@ async function retryPendingSummarySave() {
         });
         recoveryBusy = false;
         if (saved && originalIsActive()) {
-            if (!['cleanup', 'reorganize'].includes(pending.kind)) scheduleFactVectorSync(ctx, target);
+            if (!['entry', 'cleanup', 'reorganize'].includes(pending.kind)) scheduleFactVectorSync(ctx, target);
             if (rawSyncRange) runRawVectorSync(chat, target, rawSyncRange);
             updateStatusBar('✅ ' + pendingSaveDescription(pending) + '已保存；本次没有调用总结 API');
             await refreshPromptInjection('', { skipRetrieval: true }).catch(() => {});
@@ -1922,16 +1924,39 @@ function buildResummarizePlan(turns, groups, chat, settings, memoryData) {
     };
 }
 
+async function regenerateStoryRange(working, plan, task, valid, ctx, memoryData, epoch) {
+    const { resummarizeGroups } = plan;
+    const { signal } = task.controller;
+    const chat = ctx.chat;
+    const chatKey = getChatKey(ctx);
+    for (const [i, group] of resummarizeGroups.entries()) {
+        if (isSummaryTaskCancelled(task) || !valid() || group.some(turn => chat[turn.idx] !== turn.msg)) return false;
+        const firstRound = group[0].round;
+        const lastRound = group.at(-1).round;
+        const roundRange = firstRound === lastRound ? String(lastRound) : `${firstRound}-${lastRound}`;
+        updateSummaryTask(task, { current: i + 1, roundNumber: lastRound, detail: `正在重新总结第 ${roundRange} 轮` });
+        const ok = await resummarizeRoundInPlace(
+            getSettings(), ctx, chat, group.at(-1).idx, working, chatKey, epoch, signal,
+            group.length === 1 ? group[0] : null, group.length > 1 ? group : null, memoryData,
+        );
+        if (!ok) return false;
+        invalidateDerivedSummariesInRange(working, firstRound, lastRound);
+    }
+    if (isSummaryTaskCancelled(task) || !valid()) return false;
+    updateSummaryTask(task, { detail: "正在重建高层剧情摘要", canCancel: true });
+    if (!await rebuildMemoryHierarchy(getSettings(), working, valid, { signal })) return false;
+    normalizeMemoryData(working);
+    working.lastSummaryError = null;
+    working.lastMergeError = null;
+    return true;
+}
+
 function runStoryResummarize(turns, {
     button = null,
     requireConfirm = true,
     title = "重新总结",
     groups = null,
 } = {}) {
-    if (!Array.isArray(turns) || turns.length === 0) {
-        updateStatusBar("⚠️ 没有可重新总结的剧情轮次", true);
-        return null;
-    }
     if (isBackfilling) {
         updateStatusBar("⏸️ 历史扫描进行中，请等待扫描完成后再重新总结", true);
         return null;
@@ -1941,12 +1966,8 @@ function runStoryResummarize(turns, {
         updateStatusBar("⏳ 当前存档正在总结，请稍后再试", true);
         return null;
     }
-    const ctx = getSTContext();
-    const chat = ctx.chat || [];
-    const metadata = ctx.chatMetadata || window.chat_metadata;
-    const settings = getSettings();
     const memoryData = getChatMemory();
-    const plan = buildResummarizePlan(turns, groups, chat, settings, memoryData);
+    const plan = turns?.length && buildResummarizePlan(turns, groups, getSTContext().chat || [], getSettings(), memoryData);
     if (!plan) {
         updateStatusBar("⚠️ 没有可重新总结的剧情轮次", true);
         return null;
@@ -1956,73 +1977,62 @@ function runStoryResummarize(turns, {
         `将重新总结第 ${fromRound}-${toRound} 轮，共 ${resummarizeTurns.length} 轮，生成 ${resummarizeGroups.length} 条 L0。\n` +
         "会调用独立总结 API，并重建受影响的高层摘要。确定继续吗？"
     )) return null;
+    return runStoryResummaryTask(memoryData, plan, title, button);
+}
+
+// 单条和范围共用停止、恢复点及保存重试，只有范围操作能重建层级。
+function runStoryResummaryTask(memoryData, plan, title, button) {
+    const { entry, resummarizeTurns, fromRound, toRound } = plan;
+    const ctx = getSTContext();
+    const chatKey = getChatKey(ctx);
+    const chat = ctx.chat || [];
+    const metadata = ctx.chatMetadata || window.chat_metadata;
+    const label = entry ? title : `重新总结第 ${fromRound}-${toRound} 轮`;
+    const stageCheckpoint = prepareRecoveryCheckpoint(label, memoryData);
+    if (!stageCheckpoint) return null;
     const before = clonePlainData(memoryData);
     const recoveryBefore = captureRecoveryMetadata(metadata);
-    const stageCheckpoint = prepareRecoveryCheckpoint("重新总结第 " + fromRound + "-" + toRound + " 轮", memoryData);
-    if (!stageCheckpoint) return null;
     let checkpoint = null;
     const working = clonePlainData(before);
     const saveKey = getStateSaveKey(ctx);
     const epoch = summaryEpoch;
-    const endMessageId = Math.max(before.lastProcessedMessageId, getStateLedgerCursor(before).endMessageId, resummarizeTurns.at(-1).idx);
+    const endMessageId = Math.max(before.lastProcessedMessageId, getStateLedgerCursor(before).endMessageId,
+        resummarizeTurns?.at(-1)?.idx ?? chat.length - 1);
     const signature = recoveryChatSignature(chat.slice(0, endMessageId + 1));
-    const valid = () => isCurrentChat(chatKey) && epoch === summaryEpoch
-        && getStateSaveKey(getSTContext()) === saveKey && matchesMemoryOperation(chatKey, metadata)
-        && currentMemoryReference() === memoryData && getSTContext().chat === chat
+    const isActive = captureChatSaveIdentity(ctx, metadata);
+    const valid = () => isActive() && epoch === summaryEpoch
         && recoveryChatSignature(chat.slice(0, endMessageId + 1)) === signature;
-    storyViewRange = null;
-    storyPage = 0;
-    renderStoryTimeline();
+    if (!entry) {
+        storyViewRange = null;
+        storyPage = 0;
+        renderStoryTimeline();
+    }
     if (button) button.disabled = true;
     const summaryChatToken = markSummaryChat(chatKey);
     updateFloatingWidgetUI();
     let task = null;
     let saved = false;
     const job = enqueueBackgroundSummary(async () => {
-        task = await acquireSummaryTask({ label: title, total: resummarizeGroups.length, canCancel: true }, valid);
+        task = await acquireSummaryTask({ label: title, total: plan.resummarizeGroups?.length ?? 1, canCancel: true }, valid);
         if (!task) return;
+        task.skipFactVectorSync = Boolean(entry);
         const signal = task.controller.signal;
-        let cancelled = false;
-        let completedRounds = 0;
-        let failure = null;
-        let rebuiltSuccessfully = false;
         try {
-            for (let i = 0; i < resummarizeGroups.length; i++) {
-                if (isSummaryTaskCancelled(task)) { cancelled = true; break; }
-                if (!valid()) return;
-                const group = resummarizeGroups[i];
-                if (group.some(turn => chat[turn.idx] !== turn.msg)) return;
-                const firstRound = group[0].round;
-                const lastRound = group.at(-1).round;
-                const roundRange = firstRound === lastRound ? String(lastRound) : `${firstRound}-${lastRound}`;
-                updateSummaryTask(task, { current: i + 1, roundNumber: lastRound, detail: `正在重新总结第 ${roundRange} 轮` });
-                const ok = await resummarizeRoundInPlace(
-                    getSettings(), ctx, chat, group.at(-1).idx, working, chatKey, epoch, signal,
-                    group.length === 1 ? group[0] : null, group.length > 1 ? group : null, memoryData,
-                );
-                if (!ok) { cancelled = isSummaryTaskCancelled(task); break; }
-                completedRounds += group.length;
-                invalidateDerivedSummariesInRange(working, firstRound, lastRound);
-            }
-            if (isSummaryTaskCancelled(task)) cancelled = true;
-            if (!cancelled && completedRounds === resummarizeTurns.length && valid()) {
-                updateSummaryTask(task, { detail: "正在重建高层剧情摘要", canCancel: true });
-                rebuiltSuccessfully = await rebuildMemoryHierarchy(getSettings(), working, valid, { signal });
+            if (entry) {
+                updateSummaryTask(task, { current: 1, roundNumber: toRound, detail: `正在${title}，其他摘要保持不变` });
+                await regenerateStoryEntry(working, plan, ctx, signal, valid);
+            } else if (!await regenerateStoryRange(working, plan, task, valid, ctx, memoryData, epoch)) {
+                throw new Error("高层重建未完成");
             }
         } catch (error) {
-            if (signal.aborted || error?.name === "AbortError") cancelled = true;
-            else failure = error;
-        }
-        if (!valid()) return;
-        if (cancelled || failure || !rebuiltSuccessfully || completedRounds !== resummarizeTurns.length) {
+            if (!isActive()) return;
+            const cancelled = signal.aborted || error?.name === "AbortError";
             updateStatusBar(cancelled
                 ? "⏸️ 已停止重新总结，原记忆已保留"
-                : "❌ 重新总结未完成，原记忆已保留：" + String(failure?.message || "高层重建未完成"), !cancelled);
+                : "❌ 重新总结未完成，原记忆已保留：" + memoryOperationError(error), !cancelled);
             return;
         }
-        normalizeMemoryData(working);
-        working.lastSummaryError = null;
-        working.lastMergeError = null;
+        if (!valid() || isSummaryTaskCancelled(task)) return;
         if (buildMemoryUpdateBaseline(memoryData) !== buildMemoryUpdateBaseline(before)) {
             updateStatusBar("⚠️ 当前记忆已变化，生成结果未覆盖当前存档", true);
             return;
@@ -2033,7 +2043,7 @@ function runStoryResummarize(turns, {
         const draft = clonePlainData(working);
         overwriteMemoryData(memoryData, draft);
         try {
-            await saveChatMemory();
+            await saveChatMemory({ syncFactVectors: !entry });
             saved = true;
         } catch (error) {
             if (metadata.tiandao_memory === memoryData && buildMemoryUpdateBaseline(memoryData) === buildMemoryUpdateBaseline(draft)) {
@@ -2041,16 +2051,21 @@ function runStoryResummarize(turns, {
                 const sourceMatches = recoveryChatSignature(chat.slice(0, endMessageId + 1)) === signature;
                 if (sourceMatches || !matchesMemoryOperation(chatKey, metadata)) {
                     retainPendingSummarySave(saveKey, memoryData, { before, draft, signature, endMessageId,
+                        ...(entry ? { kind: 'entry', level: entry.level } : {}),
                         roundNumber: toRound, roundRange: fromRound === toRound ? String(toRound) : `${fromRound}-${toRound}`,
                         recoveryBefore, recoveryDraft });
-                    memoryData.lastSummaryError = { message: "摘要已生成，等待重试保存：" + String(error.message || error), roundNumber: toRound, at: Date.now() };
+                    if (!entry) memoryData.lastSummaryError = { message: "摘要已生成，等待重试保存：" + String(error.message || error), roundNumber: toRound, at: Date.now() };
                 }
             }
             checkpoint.rollback();
-            if (matchesMemoryOperation(chatKey, metadata)) updateStatusBar("❌ 范围摘要已生成但保存未确认；请重试保存，不会重新调用 API", true);
+            if (matchesMemoryOperation(chatKey, metadata)) updateStatusBar("❌ 摘要已生成但保存未确认；请重试保存，不会重新调用 API", true);
             return;
         }
         if (!valid()) return;
+        if (entry) {
+            await reportSavedMemoryChange(valid, checkpoint, `已${title}，其他摘要保持不变`, { renderTimeline: true });
+            return;
+        }
         let previewError = null;
         try { await refreshPromptInjection(); } catch (error) { previewError = error; }
         if (!valid()) return;
@@ -3685,37 +3700,68 @@ function rebuildAllStorySummaries() {
     });
 }
 
+function findStoryL0Index(entries, item) {
+    const index = entries.indexOf(item);
+    if (index >= 0) return index;
+    // Legacy saves may have separate active and archived copies without an ID.
+    return entries.findIndex(row => item.id ? row.id === item.id : !row.id
+        && row.roundRange === item.roundRange && row.startMessageId === item.startMessageId
+        && row.endMessageId === item.endMessageId);
+}
+
+async function regenerateStoryEntry(working, plan, ctx, signal, valid) {
+    const { entry, fromRound, toRound } = plan;
+    const { level, index, archiveIndex } = entry;
+    const item = index === -1 ? working.archivePool[archiveIndex] : working.levels[level][index];
+    const settings = getSettings();
+    if (level > 0) {
+        Object.assign(item, await resummarizePhase(settings, working, item, signal));
+    } else {
+        const turns = getCachedRoundIndex(ctx.chat, settings.includeNativeHidden).aiTurns.slice(fromRound - 1, toRound);
+        const turn = await buildL0GroupSummaryInput(ctx.chat, turns, settings, ctx);
+        if (!turn || turn.startRound !== fromRound || turn.endRound !== toRound
+            || (Number.isInteger(item.startMessageId) && item.startMessageId !== turn.startMessageId)
+            || (Number.isInteger(item.endMessageId) && item.endMessageId !== turn.endMessageId)) {
+            throw new Error("剧情原文与这条 L0 的轮次不匹配");
+        }
+        const result = await summarizeSingleTurn(settings, working, {
+            ...turn, regenerateTextOnly: true, memoryAlreadyNormalized: true, signal, shouldCommit: valid,
+        });
+        if (!result) throw new Error("剧情原文已变化");
+        Object.assign(item, result);
+        // JSON-backed copies may no longer share an object between the two views.
+        if (index >= 0 && archiveIndex >= 0) Object.assign(working.archivePool[archiveIndex], result);
+    }
+    reconcileMergeError(working);
+}
+
 function resummarizeStoryEntry(lvl, idx, button = null) {
-    const item = getChatMemory()?.levels?.[lvl]?.[idx];
-    if (!item) {
+    if (storyEditingKey) {
+        updateStatusBar("⚠️ 请先保存或取消正在编辑的剧情总结", true);
+        return;
+    }
+    const memory = getChatMemory();
+    const level = Number(lvl), index = Number(idx);
+    const archived = level === 0 && index === -1;
+    const item = archived ? memory.archivePool[Number(button?.dataset?.archiveIndex)] : memory.levels[level]?.[index];
+    if (!item || (button?.dataset?.storyId && button.dataset.storyId !== item.id)) {
         updateStatusBar("⚠️ 该剧情条目已不存在，请刷新后重试", true);
         return;
     }
-    const range = parseRoundRange(item.roundRange);
-    const chat = getSTContext().chat || [];
-    const settings = getSettings();
-    const turns = buildRoundMessageIndex(chat, settings.includeNativeHidden).aiTurns
-        .filter(turn => turn.round >= range.start && turn.round <= range.end)
-        .map(({ idx, round, msg, window }) => ({ idx, round, msg, window }));
-    if (turns.length === 0) {
-        updateStatusBar(`⚠️ 第 ${item.roundRange} 轮没有可重新总结的剧情原文`, true);
+    const { start, end } = parseRoundRange(item.roundRange);
+    if (!Number.isSafeInteger(start) || start < 1 || !Number.isSafeInteger(end) || end < start) {
+        updateStatusBar("⚠️ 这条摘要的轮次无效，已保留原摘要", true);
         return;
     }
-    runStoryResummarize(turns, {
-        button,
-        requireConfirm: turns.length > 1,
-        title: `重新总结第 ${item.roundRange} 轮`,
-        groups: Number(lvl) === 0 ? [turns] : null,
-    });
+    const title = `重新总结第 ${item.roundRange} 轮的 L${level} 摘要`;
+    if (end > start && !confirm(`只${title}？\n会调用独立总结 API，其他摘要保持不变。`)) return;
+    const archiveIndex = level === 0 ? findStoryL0Index(memory.archivePool, item) : -1;
+    return runStoryResummaryTask(memory, {
+        entry: { level, index, archiveIndex }, fromRound: start, toRound: end,
+    }, title, button);
 }
 
-window.tiandaoResummarizeStoryEntry = (lvl, idx) => {
-    const entry = document.querySelector(
-        `.tiandao-story-entry[data-lvl="${lvl}"][data-idx="${idx}"]`
-    );
-    const button = entry?.querySelector(".tiandao-entry-resummarize-btn") || null;
-    resummarizeStoryEntry(lvl, idx, button);
-};
+window.tiandaoResummarizeStoryEntry = resummarizeStoryEntry;
 
 // ==================== 🌌 “溯微” 实时记忆悬浮窗 (Floating Widget) ====================
 let isWidgetExpanded = false;
@@ -4395,7 +4441,7 @@ function initFloatingWidget() {
         const lvl = Number(actionBtn.dataset.lvl);
         const idx = Number(actionBtn.dataset.idx);
         if (action === "edit") window.tiandaoEditStoryEntry?.(lvl, idx);
-        else if (action === "resummarize") window.tiandaoResummarizeStoryEntry?.(lvl, idx);
+        else if (action === "resummarize") window.tiandaoResummarizeStoryEntry?.(lvl, idx, actionBtn);
         else if (action === "save") window.tiandaoSaveStoryEntry?.(lvl, idx);
         else if (action === "cancel") window.tiandaoCancelStoryEntry?.();
     });
@@ -6551,7 +6597,7 @@ function buildTimelineHtml(memoryData) {
                 <div class="tiandao-entry-text">${escapeHTML(item)}</div>
             </div>`;
         }
-        const archiveIndex = lvl === 0 ? (memoryData.archivePool || []).findIndex(entry => entry === item || (item.id && entry.id === item.id)) : -1;
+        const archiveIndex = lvl === 0 ? findStoryL0Index(memoryData.archivePool || [], item) : -1;
         const pinButton = archiveIndex >= 0
             ? '<button type="button" class="tiandao-entry-pin-btn" data-pin-memory="' + archiveIndex + '" aria-pressed="' + Boolean(item.pinned) + '" title="' + (item.pinned ? '取消固定' : '固定此记忆') + '">' + (item.pinned ? '已固定' : '固定') + '</button>'
             : '';
@@ -6571,7 +6617,7 @@ function buildTimelineHtml(memoryData) {
                     <button type="button" class="tiandao-entry-edit-btn" ${idx < 0 ? "hidden" : ""} title="编辑这条剧情总结" data-story-action="edit" data-lvl="${lvl}" data-idx="${idx}">
                         <i class="fa-solid fa-pen"></i>
                     </button>
-                    <button type="button" class="tiandao-entry-resummarize-btn" ${idx < 0 ? "hidden" : ""} title="只重新总结这条对应的轮次" data-story-action="resummarize" data-lvl="${lvl}" data-idx="${idx}">
+                    <button type="button" class="tiandao-entry-resummarize-btn" title="只重新总结这条 L${lvl} 摘要" data-story-action="resummarize" data-lvl="${lvl}" data-idx="${idx}" data-archive-index="${archiveIndex}" data-story-id="${escapeHTML(item.id || "")}">
                         <i class="fa-solid fa-arrows-rotate"></i>
                     </button>
                 </div>
@@ -6598,7 +6644,7 @@ function buildTimelineHtml(memoryData) {
     displayL0.sort((a, b) => parseRoundRange(a.roundRange).start - parseRoundRange(b.roundRange).start);
     for (const item of displayL0) {
         if (!inViewRange(item)) continue;
-        const idx = activeL0.findIndex(active => active === item || (item.id && active.id === item.id));
+        const idx = findStoryL0Index(activeL0, item);
         pushEntry(0, item, idx);
     }
 

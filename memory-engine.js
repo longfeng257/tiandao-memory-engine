@@ -3851,6 +3851,10 @@ function previousSummaryContext(archive, startRound, startMessageId, settings) {
 
 export async function summarizeSingleTurn(settings, memoryData, turnInfo) {
     const { roundNumber, startMessageId, endMessageId, userName, charName, dialogueText, hostContext = "" } = turnInfo;
+    // A single-entry refresh only needs the text and keywords. It must never replay
+    // historical state, extract additional records, or enter the merge queue.
+    const textOnly = turnInfo.regenerateTextOnly === true;
+    const extractFacts = !textOnly && settings.longTermMemory === true;
     const signal = turnInfo.signal || null;
     throwIfAborted(signal);
     const parsedEndRound = Number(turnInfo.endRound ?? roundNumber);
@@ -3880,7 +3884,7 @@ export async function summarizeSingleTurn(settings, memoryData, turnInfo) {
         throw new TypeError("summarizeSingleTurn requires shouldCommit");
     }
     if (!turnInfo.shouldCommit()) return null;
-    const previousSummary = previousSummaryContext(turnInfo.placeArchive ?? memoryData.archivePool, startRound, startMessageId, settings);
+    const previousSummary = textOnly ? "" : previousSummaryContext(turnInfo.placeArchive ?? memoryData.archivePool, startRound, startMessageId, settings);
     if (!turnInfo.memoryAlreadyNormalized) normalizeMemoryData(memoryData);
     const memoryBaseline = buildMemoryUpdateBaseline(memoryData);
     const canCommit = () => !signal?.aborted && turnInfo.shouldCommit()
@@ -3889,7 +3893,7 @@ export async function summarizeSingleTurn(settings, memoryData, turnInfo) {
     reconcileMergeError(working);
 
     const factsBeforeResummary = deepClone(working.longTermFacts);
-    if (working.lastProcessedMessageId >= startMessageId) {
+    if (!textOnly && working.lastProcessedMessageId >= startMessageId) {
         const live = working.stateSync ? { ledger: deepClone(working.stateLedger), sync: deepClone(working.stateSync) } : null;
         rollbackMemoryFromMessageIndex(working, startMessageId, { skipNormalize: true });
         // The caller may replace just this historical range and merge later L0 back in.
@@ -3900,9 +3904,9 @@ export async function summarizeSingleTurn(settings, memoryData, turnInfo) {
     }
     // Fact replacement commits separately: omitted/invalid optional facts leave the old store intact.
     const factWorking = { longTermFacts: factsBeforeResummary };
-    if (settings.longTermMemory === true) revokeReplacedFactSources(factWorking, startMessageId, endMessageId);
+    if (extractFacts) revokeReplacedFactSources(factWorking, startMessageId, endMessageId);
     const splitState = resolveStateUpdateMode(settings) !== "with_summary" || Boolean(working.stateSync);
-    const summaryOnly = turnInfo.summaryOnly === true || resolveStateUpdateMode(settings) === "main_response"
+    const summaryOnly = textOnly || turnInfo.summaryOnly === true || resolveStateUpdateMode(settings) === "main_response"
         || (splitState && getStateLedgerCursor(working).endMessageId >= endMessageId);
     const incrementalState = !summaryOnly && resolveStateUpdateMode(settings) === "independent";
     const stateBaseRound = getStateLedgerCursor(working).round;
@@ -4061,9 +4065,9 @@ ${dialogueText}
 
     if (incrementalState) userPrompt += "\n【状态基准】第 " + stateBaseRound + " 轮结束；状态只提取该基准之后的新变化，剧情总结仍覆盖第 " + roundRange + " 轮全部事实。";
     if (settings.scopedLedger && !summaryOnly) systemPrompt += EXTRACTION_SCOPE_RULE;
-    systemPrompt += '\n' + CHARACTER_EVENT_RULE;
-    if (settings.longTermMemory === true) systemPrompt += '\n' + buildFactExtractionInstruction();
-    const archivePlan = planArchiveExtraction(settings, working.stateSync?.archives, startRound, currentRound,
+    if (!textOnly) systemPrompt += '\n' + CHARACTER_EVENT_RULE;
+    if (extractFacts) systemPrompt += '\n' + buildFactExtractionInstruction();
+    const archivePlan = textOnly ? {} : planArchiveExtraction(settings, working.stateSync?.archives, startRound, currentRound,
         turnInfo.archiveRounds, dialogueText);
     delete archivePlan.narrativeNotes;
     const narrativeSettings = { narrativeMemory: !summaryOnly && !turnInfo.skipNarrativeArchive && settings.narrativeMemory === true };
@@ -4112,7 +4116,7 @@ ${dialogueText}
             startMessageId, dialogue: stripStateUpdateBlocks(dialogueText),
         });
     }
-    if (settings.longTermMemory === true) userPrompt += '\n【归档时点已知长期事实（仅作去重和更正依据，不能照抄为新证据）】\n'
+    if (extractFacts) userPrompt += '\n【归档时点已知长期事实（仅作去重和更正依据，不能照抄为新证据）】\n'
         + JSON.stringify(extractionFacts(getActiveFacts(factWorking, { generationEnd: endMessageId }).filter(fact => fact.visibility !== 'private'), promptContext).map(({ id, text, subjects, storyTime, visibility }) => ({ id, text, subjects, storyTime, visibility })));
     const messages = [
         { role: "system", content: systemPrompt },
@@ -4223,9 +4227,11 @@ ${dialogueText}
     if (!summaryText || summaryText.length > summaryMaxChars) {
         throw new Error(`摘要长度（${summaryText.length} 字）超过可保存上限（${summaryMaxChars} 字），拒绝静默截断`);
     }
-    let factStatus = settings.longTermMemory === true ? 'unchanged' : 'disabled';
+    const keywords = normalizeStringList(parsed.keywords, 8);
+    if (textOnly) return { text: summaryText, keywords };
+    let factStatus = extractFacts ? 'unchanged' : 'disabled';
     let factError = null;
-    if (settings.longTermMemory === true && parsed.factChanges !== undefined) {
+    if (extractFacts && parsed.factChanges !== undefined) {
         try {
             const factSource = buildFactSource({ ...turnInfo, roundRange });
             applyFactChanges(factWorking, retainExtractedFactIds(parsed.factChanges, factsBeforeResummary), factSource);
@@ -4239,7 +4245,6 @@ ${dialogueText}
             factStatus = 'failed'; factError = String(error?.message || error).slice(0, 300);
         }
     }
-    const keywords = normalizeStringList(parsed.keywords, 8);
     const previousStateLedger = deepClone(working.stateLedger);
     const stateSource = getStateLedgerAtMessage(working, endMessageId);
     let itemConflicts;
@@ -4458,6 +4463,38 @@ export async function rebuildMemoryHierarchy(settings, memoryData, shouldCommit 
     return true;
 }
 
+/** Regenerate one existing phase without consuming its sources or creating intermediate levels. */
+export async function resummarizePhase(settings, memoryData, target, signal = null) {
+    throwIfAborted(signal);
+    const { level, roundRange } = target;
+    if (!Number.isInteger(level) || level < 1 || level > MAX_MEMORY_LEVEL) throw new Error("无效的摘要层级");
+    const provenance = buildSourceProvenance(memoryData.archivePool, roundRange);
+    if (!provenance) throw new Error("这条摘要对应的 L0 归档不完整，已保留原摘要");
+    const { start, end } = parseRoundRange(roundRange);
+    // Normal merges consume the intermediate entries. Use the closest intact
+    // lower level, falling back directly to the original L0 archive.
+    for (let sourceLevel = level - 1; sourceLevel >= 0; sourceLevel--) {
+        const pool = sourceLevel === 0 ? memoryData.archivePool : memoryData.levels[sourceLevel] || [];
+        const sources = pool.filter(item => {
+            const range = parseRoundRange(item.roundRange);
+            return range.start >= start && range.end <= end;
+        }).sort((a, b) => parseRoundRange(a.roundRange).start - parseRoundRange(b.roundRange).start);
+        const span = getContinuousRoundRange(sources);
+        if (span?.start !== start || span.end !== end || !sources.every(hasSummaryFacts)) continue;
+        if (sourceLevel > 0 && sources.some(item => {
+            if (!item.sourceSignature && !item.sourceIds?.length) return false;
+            const expected = buildSourceProvenance(memoryData.archivePool, item.roundRange);
+            return !expected || expected.sourceSignature !== item.sourceSignature
+                || (item.sourceIds && JSON.stringify(item.sourceIds) !== JSON.stringify(expected.sourceIds));
+        })) continue;
+        const text = await mergeSummariesAtLevel(settings, level - 1, sources, roundRange, signal);
+        throwIfAborted(signal);
+        if (!text) throw new Error(`L${level} 总结返回为空`);
+        return { text, ...provenance };
+    }
+    throw new Error("这条摘要缺少连续有效的来源，已保留原摘要");
+}
+
 /**
  * 将 N 条同级轮次摘要合成为 1 条大阶段故事脉络
  */
@@ -4474,7 +4511,7 @@ async function mergeSummariesAtLevel(settings, currentLevel, items, mergedRoundR
         };
 
     const systemPrompt = `你是一个叙事剧情时间线提炼引擎。
-请将连续的 ${items.length} 轮【第 ${mergedRoundRange} 轮剧情微摘要】合并为一条连贯、高信息密度的【L${targetLevel} 故事脉络时间线】（${levelPromptSpec.lengthHint}）。
+请将第 ${mergedRoundRange} 轮的 ${items.length} 条连续剧情摘要合并为一条连贯、高信息密度的【L${targetLevel} 故事脉络时间线】（${levelPromptSpec.lengthHint}）。
 ${buildCustomSummaryInstruction(settings)}
 合并要求：
 ${SUMMARY_FACTS_ONLY_RULE}

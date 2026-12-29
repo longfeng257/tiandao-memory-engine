@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import vm from "node:vm";
 import { readFile } from "node:fs/promises";
 import * as engine from "../memory-engine.js";
+import { buildSourceProvenance } from "../source-provenance.js";
 import { buildLedgerOverview } from '../ledger-overview.js';
 import * as characterArchiveView from '../character-archive.js';
 import * as cleanup from '../memory-cleanup.js';
@@ -111,6 +112,7 @@ function harness({ renderTimeline = false, nativeSync = false, events = false } 
     scope.nativeSync = nativeSync; scope.registerEvents = events;
     vm.runInContext(source + '\nconst nativeSyncHidden = syncHiddenMessagesState; updateFloatingWidgetUI = () => { if (renderTimeline) renderStoryTimeline(); }; renderRecoveryPoints = () => {}; if (!renderTimeline) renderStoryTimeline = () => {}; if (!nativeSync) syncHiddenMessagesState = () => {}; updateStatusBar = text => messages.push(text); globalThis.api = { scanChatHistory, organizeStoryMemory, runStoryResummarize, resummarizeStoryRange, getPendingBacklog, buildResummarizePlan, resummarizeRoundInPlace, refreshLedgerFromLatestL0, enqueueLiveStateUpdates, enqueuePendingAiTurns, processSingleAiTurn, refreshPromptInjection, retryPendingSummarySave, retryHierarchyMerges, getPendingSummarySave, recoverPendingSummaries, renderStoryRecoveryState, invalidateActiveSummaryWork, syncLegacyHidden: nativeSyncHidden, saveChatMemory, registerMemoryEvents, flushVisibility: () => visibilitySaveQueue, getCachedRoundIndex, interceptor: globalThis.tiandaoMemoryInterceptor, requestSummaryTaskStop, checkpointBeforeChange, importMemoryJsonFile, restoreSelectedRecovery, buildTimelineHtml, buildLedgerHtml, getLedgerFreshness, invalidateRoundIndexCache, updateTodoCompletion, deleteLedgerItem, memoryOperationBusy, clearCurrentChatMemory, saveStoryEntry: window.tiandaoSaveStoryEntry, preview: () => lastInjectionPreview, setScope: value => {storyMemoryScope=value}, setSearch: value => {storySearchQuery=value} }; if (registerEvents) registerMemoryEvents();', scope);
     vm.runInContext('Object.assign(api, { bindCleanupPanel, cleanup: () => cleanupPreview, selectLedgerCharacter, reorganizeCurrentRoundState, saveCurrentWidgetScroll, restoreCurrentWidgetScroll, captureLedgerDisclosureState });', scope);
+    vm.runInContext('api.resummarizeStoryEntry = window.tiandaoResummarizeStoryEntry;', scope);
     return { api: scope.api, nodes, readers, messages, setConfirm: callback => { confirmFn = callback; },
         current: () => current, switchTo: value => { installStorage(value); current = value; }, document: scope.document,
         persist: value => persisted.set(contextKey(current), structuredClone(value || current.chatMetadata)),
@@ -2518,6 +2520,213 @@ function hierarchyTransactionFixture(h, count = 10) {
     for (let index = 0; index < 3; index++) assert.equal(h.api.checkpointBeforeChange('原恢复点' + index).stage(), true);
     return fixture;
 }
+
+for (const level of [1, 2, 3]) {
+    test('single-entry resummary of L' + level + ' uses only its archived summaries in one request', async t => {
+        const h = harness(), { ctx, memory } = hierarchyRetryFixture(h, 12);
+        // Merging removes the consumed intermediate levels. The original L0s remain in the archive.
+        memory.levels[0] = memory.archivePool.slice(8);
+        memory.levels[level] = [
+            { id: 'sibling', level, roundRange: '1-4', text: '保留前段。' },
+            { id: 'target', level, roundRange: '5-8', text: '待更新阶段。' },
+        ];
+        engine.normalizeMemoryData(memory);
+        const before = structuredClone(memory);
+        const requests = mockStoryOrganization(t);
+        const button = { disabled: false };
+        await h.api.resummarizeStoryEntry(level, 1, button);
+
+        assert.deepEqual(requests.map(request => request.kind), ['merge'], h.messages.join('\n'));
+        const messages = requests[0].body.messages;
+        assert.match(messages[0].content, new RegExp('L' + level));
+        const input = messages.at(-1).content;
+        assert.deepEqual(Array.from(input.matchAll(/第(\d+)轮事实/g), match => Number(match[1])), [5, 6, 7, 8]);
+        assert.doesNotMatch(input, /剧情\d|问题\d/);
+        const saved = structuredClone(ctx.chatMetadata.tiandao_memory);
+        assert.equal(saved.levels[level][1].text, '春日，守卫收到铜钥匙并答应保管。');
+        assert.equal(saved.levels[level][1].roundRange, '5-8');
+        const expected = structuredClone(before);
+        expected.levels[level][1] = saved.levels[level][1];
+        assert.deepEqual(saved, expected, 'only the selected higher-level entry may change');
+        assert.deepEqual(structuredClone(ctx.chatMetadata.suwei_memory_recovery_v1.at(-1).memory), before);
+        assert.equal(button.disabled, false);
+        assert.equal(h.api.memoryOperationBusy(), false);
+    });
+}
+
+test('single-entry resummary of L2 uses available L1 entries without consuming them', async t => {
+    const h = harness(), { memory } = hierarchyRetryFixture(h);
+    memory.levels[0] = memory.archivePool.slice(4);
+    memory.levels[1] = [
+        { level: 1, roundRange: '1-2', text: '先取铜钥匙。' },
+        { level: 1, roundRange: '3-4', text: '再存入柜中。' },
+    ];
+    memory.levels[2] = [{ level: 2, roundRange: '1-4', text: '原阶段记录。' }];
+    engine.normalizeMemoryData(memory);
+    const before = structuredClone(memory);
+    const requests = mockStoryOrganization(t);
+    await h.api.resummarizeStoryEntry(2, 0);
+
+    assert.deepEqual(requests.map(request => request.kind), ['merge']);
+    const input = requests[0].body.messages.at(-1).content;
+    assert.match(input, /先取铜钥匙[\s\S]*再存入柜中/);
+    assert.doesNotMatch(input, /第\d+轮事实/);
+    assert.deepEqual(structuredClone(memory.levels[1]), before.levels[1]);
+    assert.deepEqual(structuredClone(memory.archivePool), before.archivePool);
+    assert.equal(memory.levels[2][0].text, '春日，守卫收到铜钥匙并答应保管。');
+});
+
+test('single-entry resummary of a grouped L0 keeps its boundaries, pin and other levels', async t => {
+    const h = harness(), { ctx, memory, settings } = hierarchyTransactionFixture(h);
+    Object.assign(settings, { longTermMemory: true, narrativeMemory: true, stateUpdateMode: 'with_summary' });
+    const grouped = { ...memory.archivePool[3], roundRange: '4-5', endMessageId: 9, pinned: true };
+    memory.archivePool.splice(3, 2, grouped);
+    memory.levels[0] = memory.archivePool.slice(2);
+    engine.normalizeMemoryData(memory);
+    const before = structuredClone(memory);
+    const requests = mockStoryOrganization(t);
+    await h.api.resummarizeStoryEntry(0, 1);
+
+    assert.deepEqual(requests.map(request => request.kind), ['summary'], h.messages.join('\n'));
+    assert.doesNotMatch(requests[0].body.messages[0].content, /factChanges|characterEvents|narrativeNotes/);
+    const input = requests[0].body.messages.at(-1).content;
+    assert.match(input, /剧情4[\s\S]*剧情5/);
+    assert.doesNotMatch(input, /剧情[36]/);
+    const saved = structuredClone(ctx.chatMetadata.tiandao_memory);
+    const updated = saved.archivePool[3];
+    assert.equal(updated.text, '守卫补记收到铜钥匙。');
+    assert.equal(updated.roundRange, '4-5');
+    assert.equal(updated.pinned, true);
+    assert.equal(updated.id, grouped.id);
+    assert.deepEqual(saved.levels[0][1], updated);
+    before.archivePool[3] = updated;
+    before.levels[0][1] = updated;
+    assert.deepEqual(saved, before);
+});
+
+test('single-entry resummary of an archived L0 leaves its covering L1 and active L0s intact', async t => {
+    const h = harness(), { memory } = hierarchyTransactionFixture(h);
+    h.api.setScope('all');
+    const html = h.api.buildTimelineHtml(memory);
+    const action = html.match(/<button [^>]*data-story-action="resummarize"[^>]*data-story-id="l0-2"[^>]*>/)?.[0];
+    assert.ok(action && !action.includes('hidden'));
+    const dataset = { archiveIndex: action.match(/data-archive-index="(\d+)"/)[1], storyId: 'l0-2' };
+    const before = structuredClone(memory);
+    const requests = mockStoryOrganization(t);
+    await h.api.resummarizeStoryEntry(0, -1, { dataset });
+
+    assert.deepEqual(requests.map(request => request.kind), ['summary'], h.messages.join('\n'));
+    assert.match(requests[0].body.messages.at(-1).content, /剧情2/);
+    assert.equal(memory.archivePool[1].text, '守卫补记收到铜钥匙。');
+    assert.deepEqual(structuredClone(memory.levels), before.levels);
+    before.archivePool[1] = structuredClone(memory.archivePool[1]);
+    assert.deepEqual(structuredClone(memory.archivePool), before.archivePool);
+});
+
+test('single-entry resummary links separate legacy L0 copies without an ID by their original boundaries', async t => {
+    const h = harness(), { memory } = hierarchyTransactionFixture(h);
+    delete memory.archivePool[3].id;
+    memory.levels[0] = structuredClone(memory.archivePool.slice(2));
+    h.api.setScope('all');
+    const html = h.api.buildTimelineHtml(memory);
+    assert.match(html, /data-story-action="resummarize" data-lvl="0" data-idx="1" data-archive-index="3"/);
+    const requests = mockStoryOrganization(t);
+    await h.api.resummarizeStoryEntry(0, 1);
+    assert.equal(requests.length, 1);
+    assert.equal(memory.archivePool[3].text, '守卫补记收到铜钥匙。');
+    assert.equal(memory.levels[0][1].text, memory.archivePool[3].text);
+    assert.equal(memory.archivePool[2].text, '第3轮事实');
+});
+
+test('single-entry resummary rejects mismatched L0 message boundaries before calling the API', async t => {
+    const h = harness(), { ctx, memory } = hierarchyTransactionFixture(h);
+    memory.archivePool[2].startMessageId++;
+    const before = structuredClone(ctx.chatMetadata);
+    const requests = mockStoryOrganization(t);
+    await h.api.resummarizeStoryEntry(0, 0);
+    assert.equal(requests.length, 0);
+    assert.deepEqual(structuredClone(ctx.chatMetadata), before);
+});
+
+test('single-entry resummary skips an intermediate summary with mismatched source IDs', async t => {
+    const h = harness(), { memory } = hierarchyTransactionFixture(h);
+    const range = '1-2';
+    Object.assign(memory.levels[1][0], buildSourceProvenance(memory.archivePool, range), { sourceIds: ['old'] });
+    memory.levels[2] = [{ level: 2, roundRange: range, text: '旧阶段' }];
+    engine.normalizeMemoryData(memory);
+    const before = structuredClone(memory.levels[1]);
+    const requests = mockStoryOrganization(t);
+    await h.api.resummarizeStoryEntry(2, 0);
+    assert.deepEqual(requests.map(request => request.kind), ['merge']);
+    const input = requests[0].body.messages.at(-1).content;
+    assert.match(input, /第1轮事实[\s\S]*第2轮事实/);
+    assert.doesNotMatch(input, /原高层事实/);
+    assert.deepEqual(structuredClone(memory.levels[1]), before);
+    assert.deepEqual(Array.from(memory.levels[2][0].sourceIds), ['l0-1', 'l0-2']);
+});
+
+for (const outcome of ['cancel', 'chat switch', 'source edit']) {
+    test('single-entry resummary discards a late response after ' + outcome, async t => {
+        const h = harness(), { ctx } = hierarchyTransactionFixture(h);
+        const before = structuredClone(ctx.chatMetadata);
+        let calls = 0, saves = 0;
+        ctx.saveMetadata = async () => { saves++; };
+        t.mock.method(globalThis, 'fetch', async () => {
+            calls++;
+            if (outcome === 'cancel') h.api.requestSummaryTaskStop();
+            if (outcome === 'chat switch') h.switchTo(makeContext('next'));
+            if (outcome === 'source edit') ctx.chat[1].mes = '原文已更改';
+            return mergeJsonResponse('迟到的结果。');
+        });
+        const button = { disabled: false };
+        await h.api.resummarizeStoryEntry(1, 0, button);
+        assert.equal(calls, 1);
+        assert.equal(saves, 0);
+        assert.deepEqual(structuredClone(ctx.chatMetadata), before);
+        if (outcome === 'chat switch') assert.equal(h.current().chatMetadata.tiandao_memory.archivePool.length, 0);
+        assert.equal(button.disabled, false);
+        assert.equal(h.api.memoryOperationBusy(), false);
+    });
+}
+
+test('single-entry resummary with a gap in the archived source leaves the original untouched without a request', async t => {
+    const h = harness(), { ctx, memory } = hierarchyTransactionFixture(h);
+    memory.archivePool = memory.archivePool.filter(item => item.roundRange !== '2');
+    engine.normalizeMemoryData(memory);
+    const before = structuredClone(ctx.chatMetadata);
+    const requests = mockStoryOrganization(t);
+    let saves = 0;
+    ctx.saveMetadata = async () => { saves++; };
+    await h.api.resummarizeStoryEntry(1, 0);
+
+    assert.equal(requests.length, 0, 'a missing source must not trigger L0 regeneration from chat');
+    assert.equal(saves, 0);
+    assert.deepEqual(structuredClone(ctx.chatMetadata), before);
+    assert.equal(h.api.getPendingSummarySave(), null);
+    assert.equal(h.api.memoryOperationBusy(), false);
+});
+
+test('single-entry resummary retries an unconfirmed save without regenerating any summaries', async t => {
+    const h = harness(), { ctx, memory } = hierarchyTransactionFixture(h);
+    const before = structuredClone(ctx.chatMetadata);
+    const requests = mockStoryOrganization(t);
+    let saves = 0;
+    ctx.saveMetadata = async () => { saves++; throw Error('disk full'); };
+    await h.api.resummarizeStoryEntry(1, 0);
+
+    assert.equal(saves, 1);
+    assert.ok(h.api.getPendingSummarySave(), h.messages.join('\n'));
+    assert.deepEqual(structuredClone(memory.levels), before.tiandao_memory.levels);
+    assert.deepEqual(structuredClone(ctx.chatMetadata.suwei_memory_recovery_v1), before.suwei_memory_recovery_v1);
+    ctx.saveMetadata = async () => { saves++; };
+    assert.equal(await h.api.retryPendingSummarySave(), true);
+    assert.equal(saves, 2);
+    assert.deepEqual(requests.map(request => request.kind), ['merge']);
+    assert.equal(memory.levels[1][0].text, '春日，守卫收到铜钥匙并答应保管。');
+    assert.deepEqual(structuredClone(memory.archivePool), before.tiandao_memory.archivePool);
+    assert.equal(h.api.getPendingSummarySave(), null);
+    assert.equal(h.api.memoryOperationBusy(), false);
+});
 
 for (const operation of ['manual range', 'edited hierarchy']) {
     for (const outcome of ['model failure', 'cancel', 'chat switch', 'source edit', 'success']) {
