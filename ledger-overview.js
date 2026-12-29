@@ -3,7 +3,7 @@ import { overviewArtwork } from './ledger-art.js';
 // The ledger supplies the filtered rows. Only the layout changes between views.
 const sections = {
     cast: ['人物', '人物变化'],
-    archive: ['档案', '档案变化'],
+    archive: ['动态', '剧情动态'],
     review: ['待审', '待审阅'],
     todo: ['待办', '待办与约定'],
 };
@@ -46,7 +46,7 @@ export function buildLedgerOverview(delta, place, groups, freshness, escapeHTML)
     const panes = ['archive', 'review', 'cast', 'todo'].map(key => {
         const title = sections[key][1];
         const { count, html } = groups[key];
-        const amount = key === 'todo' ? `${count} 未完成` : count;
+        const amount = key === 'todo' ? `${count} 未完成` : key === 'cast' ? `${count} 项` : count;
         return `<section id="sw-pane-${key}" class="sw-pane" data-pane="${key}" aria-labelledby="sw-heading-${key}">
             <div class="sw-pane-heading">
                 <h3 id="sw-heading-${key}">${icon(key)}${title}</h3>

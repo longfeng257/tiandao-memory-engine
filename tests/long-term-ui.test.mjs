@@ -572,7 +572,15 @@ test('总览同轮显示完整档案、事实、人物成长与称呼，旧轮�
     facts.applyFactChanges(memory, [{ op: 'add', text: '确认继承人' }],
         { kind: 'history', roundRange: '2', startMessageId: 2, endMessageId: 3, signature: 's2' });
     const overview = h.api.buildLedgerHtml(memory, undefined, { view: 'overview' });
-    assert.match(overview, /id="sw-heading-archive"[^>]*>.*档案变化<\/h3>\s*<span class="sw-pane-count">16<\/span>/);
+    assert.match(overview, /id="sw-heading-archive"[^>]*>.*剧情动态<\/h3>\s*<span class="sw-pane-count">16<\/span>/);
+    assert.match(overview, /id="sw-read-archive"[^>]*>动态 <b>16<\/b>/);
+    assert.deepEqual([...overview.matchAll(/data-pane="(\w+)"/g)].map(m => m[1]), ['archive', 'review', 'cast', 'todo']);
+    assert.deepEqual([...overview.matchAll(/data-read="(\w+)"/g)].map(m => m[1]), ['cast', 'archive', 'review', 'todo']);
+    const cast = overview.split('id="sw-pane-cast"')[1].split('</section>')[0];
+    assert.match(cast, /人物变化<\/h3>\s*<span class="sw-pane-count">2 项<\/span>/);
+    assert.match(cast, /class="sw-person-name"><strong>沈舟<\/strong><small>2 项<\/small><\/div>/);
+    assert.equal(cast.match(/class="sw-ledger-change"/g).length, 2);
+    assert.doesNotMatch(cast, /新城|成为好友|重新发现手稿/);
     for (const text of ['称她为阿绫', '敢走夜路', '成为好友', '重新发现手稿', '沈舟修好了渡船', '确认继承人']) {
         assert.ok(overview.includes(text), text);
     }

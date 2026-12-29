@@ -4384,7 +4384,7 @@
     border: 1px solid var(--sw-line);
     box-shadow: var(--sw-card-shadow);
 }
-.sw-pane-heading, .sw-pane-heading h3, .sw-person-name { display: flex; align-items: center; gap: 9px; }
+.sw-pane-heading, .sw-pane-heading h3 { display: flex; align-items: center; gap: 9px; }
 .sw-pane-heading { border-bottom: 1px solid var(--sw-line); min-height: 45px; padding-block: 4px; }
 .sw-pane-heading h3 {
     margin: 0;
@@ -4455,31 +4455,53 @@
 .sw-archive-delta [data-kind="地点"], .sw-archive-delta [data-kind="关系"] { color: var(--sw-ok); background: var(--sw-ok-soft); }
 .sw-archive-delta [data-kind="线索"], .sw-archive-delta [data-kind="事实"] { color: var(--sw-warn-text); background: var(--sw-warn-bg); }
 .sw-archive-delta small { display: block; margin-top: 2px; font-size: .86em; color: var(--sw-muted); }
-.sw-changed-person { padding-block: 12px 8px; }
-.sw-person-name { margin-bottom: 6px; }
-.sw-person-name > span {
+/* 宽窗姓名与变化并排，较长的姓名单独占一行。 */
+.sw-changed-person { padding-block: 6px; }
+.sw-changed-person[data-short-name] {
     display: grid;
-    place-items: center;
-    width: 29px;
-    height: 29px;
-    flex: none;
-    border: 1px solid var(--sw-line);
-    border-radius: 50%;
-    color: var(--sw-ok);
-    background: var(--sw-ok-soft);
-    font: 1.12em var(--sw-heading-font);
+    grid-template-columns: clamp(4.3em, 15%, 7.25em) minmax(0, 1fr);
+    align-items: start;
+    gap: 12px;
+    padding-block: 8px;
 }
-.sw-changed-person:nth-child(even) .sw-person-name > span { color: var(--sw-accent-bright); background: var(--sw-accent-soft); }
-.sw-person-name small { font-size: .84em; color: var(--sw-muted); white-space: nowrap; }
+.sw-person-name {
+    position: sticky;
+    top: 0;
+    z-index: 1;
+    display: flex;
+    align-items: baseline;
+    gap: 9px;
+    padding-block: 2px 4px;
+    line-height: 1.5;
+    color: var(--sw-accent-bright);
+    background: var(--sw-panel-bg);
+    background: rgb(from var(--sw-panel-bg) r g b);
+}
+.sw-person-name strong { min-width: 0; font-size: 1.075em; letter-spacing: .035em; }
+.sw-person-name small { font-size: max(12px, .83em); color: var(--sw-muted); white-space: nowrap; }
+[data-short-name] .sw-person-name {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 1px;
+    padding-bottom: 1px;
+}
+[data-short-name] .sw-cast-rows {
+    min-width: 0;
+    border-left: 1px solid var(--sw-line);
+    padding-left: 13px;
+}
 .sw-change-labels, .sw-ledger-change {
     display: grid;
-    grid-template-columns: 16% minmax(0, .88fr) 1.2em minmax(0, 1.62fr);
+    grid-template-columns: 4.25em minmax(0, 1fr) 1.05em minmax(0, 1.66fr);
     align-items: baseline;
-    gap: 8px;
-    padding: 5px 0;
+    column-gap: 6px;
+    padding: 2px 0;
+    line-height: 1.49;
 }
 .sw-change-labels { display: none; }
-.sw-ledger-change b, .sw-change-arrow { font-size: .93em; font-weight: 500; color: var(--sw-muted); }
+.sw-ledger-change b { font-size: .925em; font-weight: 500; color: var(--sw-text-soft); }
+.sw-change-arrow { font-size: .93em; color: var(--sw-muted); text-align: center; }
+.sw-ledger-change > :last-child { font-weight: 500; text-wrap: pretty; }
 .sw-variable-change b { grid-column: 1 / -1; }
 .sw-variable-change b + span { grid-column: 2; }
 .sw-ledger-change em, .sw-pane-content .tiandao-todo-status {
@@ -4491,6 +4513,7 @@
     font-size: .84em;
     white-space: nowrap;
 }
+.sw-ledger-change em { padding: 1px 5px; font-size: max(11.5px, .82em); font-weight: 500; }
 .sw-ledger-change em.is-removed { color: var(--sw-accent-bright); background: var(--sw-accent-soft); }
 .sw-ledger-review {
     display: grid;
@@ -4559,14 +4582,15 @@
 .is-reader .sw-pane-heading svg { display: none; }
 .is-reader .sw-pane-body { scrollbar-gutter: auto; margin-bottom: 0; padding-right: 11px; }
 .is-reader .sw-pane-content { padding-bottom: 16px; }
-.is-reader .sw-person-name { margin-bottom: 11px; font-size: 1.06em; }
-.is-reader .sw-changed-person { padding: 14px 0 3px; border: none; }
+.is-reader .sw-changed-person { display: block; padding-block: 7px 3px; border: none; }
+.is-reader .sw-person-name { flex-direction: row; align-items: baseline; gap: 9px; padding-block: 5px 7px; }
+.is-reader .sw-cast-rows { padding: 0; border: none; }
 .is-reader :is(.sw-change-labels, .sw-ledger-change) {
     display: grid;
-    grid-template-columns: max(4em, 16%) minmax(0, .9fr) 4% minmax(0, 1.25fr);
-    gap: 6px;
-    padding: 10px 2px;
-    font-size: .94em;
+    grid-template-columns: max(4.25em, 16%) minmax(0, 1fr) 1.06em minmax(0, 1.29fr);
+    column-gap: 5px;
+    padding: 7px 2px;
+    line-height: 1.55;
     border-bottom: 1px solid var(--sw-line);
 }
 .is-reader .sw-change-labels {
@@ -4574,11 +4598,10 @@
     background: var(--sw-surface-2);
     border: 0;
     border-radius: 6px;
-    padding-block: 5px;
+    padding-block: 4px;
 }
 .is-reader .sw-change-labels span { font-size: .87em; }
 .is-reader .sw-change-labels > :first-child { padding-left: 4px; }
-.is-reader .sw-ledger-change b { color: var(--sw-text); font-weight: 600; }
 .is-reader .sw-ledger-change > :last-child { color: var(--sw-ok); font-weight: 600; }
 .is-reader .sw-ledger-review, .is-reader .tiandao-todo-row { padding-block: 13px; }
 .is-reader .tiandao-todo-check { width: 18px; height: 18px; }
@@ -4587,7 +4610,14 @@
 @container sw-pane (max-width: 475px) {
     .sw-archive-delta { grid-template-columns: 4.7em minmax(0, 1fr); gap: 4px 9px; padding-block: 9px; }
     .sw-archive-delta > :last-child { grid-column: 1 / -1; }
-    .sw-ledger-change { gap: 4px; grid-template-columns: 17% minmax(0, 1fr) 1em minmax(0, 1.25fr); }
+}
+@container sw-pane (max-width: 440px) {
+    .sw-ledger-overview:not(.is-reader) [data-short-name] { grid-template-columns: 3.45em minmax(0, 1fr); gap: 5px; }
+    .sw-ledger-overview:not(.is-reader) [data-short-name] .sw-cast-rows { padding-left: 8px; }
+    .sw-ledger-overview:not(.is-reader) .sw-ledger-change {
+        grid-template-columns: 4em minmax(0, 1fr) .95em minmax(0, 1.7fr);
+        column-gap: 4px;
+    }
 }
 @container sw-pane (max-width: 375px) {
     .sw-pane-heading, .sw-pane-heading h3 { gap: 5px; }
@@ -4606,7 +4636,7 @@
     .is-reader .sw-overview-stamp > * + * { margin-left: 4px; padding-left: 4px; border: none; }
     .is-reader .sw-overview-art { height: 57px; }
     .is-reader .sw-overview-tabs button { font-size: .87em; gap: 3px; }
-    .is-reader :is(.sw-change-labels, .sw-ledger-change) { gap: 4px; }
+    .is-reader .sw-change-labels span { font-size: 11px; }
 }
 @container sw-ledger (max-height: 560px) {
     .sw-ledger-overview:not(.is-reader) { padding-block: 8px; gap: 8px; }

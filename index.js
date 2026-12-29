@@ -6150,10 +6150,11 @@ function buildLedgerChangesHtml(delta, chars) {
     const cards = [...delta.changes].map(([id, rows]) => {
         count += rows.length;
         const name = characterDisplayName(id, chars[id]);
-        return `<article class="sw-changed-person">
-            <div class="sw-person-name"><span aria-hidden="true">${escapeHTML(Array.from(name)[0])}</span>
-                <strong>${escapeHTML(name)}</strong><small>${rows.length} 项</small></div>
-            ${columns}${rows.map(change).join('')}</article>`;
+        const shortName = Array.from(name).length <= 5;
+        return `<article class="sw-changed-person"${shortName ? ' data-short-name' : ''}>
+            <div class="sw-person-name"><strong>${escapeHTML(name)}</strong><small>${rows.length} 项</small></div>
+            <div class="sw-cast-rows">${columns}${rows.map(change).join('')}</div>
+        </article>`;
     });
     for (const id of delta.removed) cards.push(`<article class="sw-changed-person">移除人物 · ${escapeHTML(id)}</article>`);
     if (!count) cards.push(`<div class="tiandao-empty-hint">${!delta.from
@@ -6166,7 +6167,7 @@ function buildArchiveChangesHtml(rows) {
         <span class="sw-ledger-tag" data-kind="${escapeHTML(category)}">${escapeHTML(category)}</span><b>${escapeHTML(title)}</b>
         <span>${escapeHTML(text)}${detail ? `<small>${escapeHTML(detail)}</small>` : ''}</span>
     </div>`).join('');
-    return { count: rows.length, html: html || '<div class="tiandao-empty-hint">本轮暂无档案变化</div>' };
+    return { count: rows.length, html: html || '<div class="tiandao-empty-hint">本轮暂无剧情动态</div>' };
 }
 
 function buildLedgerReviews(records, candidates, busy) {
