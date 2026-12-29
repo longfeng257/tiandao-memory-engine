@@ -56,7 +56,8 @@ import {
     embedArchivedRawVectors, rawVectorMemoryActive, getRawVectorStats, getEmbeddingVectors, extractLongTermFacts,
 } from "./memory-engine.js";
 import { getActiveFacts, editFact, deleteFact, buildFactSource, acceptFactCandidate, removeFactCandidate } from "./long-term-memory.js";
-import { placeEventText, normalizePlaceNotes, placeHistory } from './place-memory.js';
+import { normalizePlaceNotes } from './place-memory.js';
+import { createPlaceArchiveView } from './place-archive-view.js';
 import { projectRelationships, normalizeRelationNotes } from './relationship-memory.js';
 import { WORLD_MODES, resolveWorldMode, normalizeWorldNotes, currentWorldThreads, worldEvolutionDetails, worldDeliveryOverview, checkDelivery, playerNamesThrough } from './world-story.js';
 import { cachedBuildPlaceAtlas, cachedBuildRelationshipIndex, cachedWorldStoryRecords } from './archive-index-cache.js';
@@ -1365,6 +1366,7 @@ const WIDGET_THEME_ALIASES = {
     waxarchive: "pudding",
 };
 
+let placeArchive;
 function applyWidgetAppearance() {
     const settings = getSettings();
     const rawTheme = WIDGET_THEME_ALIASES[settings.widgetTheme] || settings.widgetTheme;
@@ -1376,6 +1378,7 @@ function applyWidgetAppearance() {
     document.documentElement.dataset.swTheme = theme;
     ledgerOverview?.setTheme(theme);
     characterArchive?.theme(theme);
+    placeArchive?.setTheme(theme);
     document.documentElement.dataset.swFont = fontFamily;
     document.documentElement.style.setProperty("--sw-font-scale", String(fontScale / 100));
     const orb = document.getElementById("tiandao_pill_orb");
@@ -4855,85 +4858,19 @@ function placeCheckProgress(memory, settings, chat) {
     return `${label}（${wait}）`;
 }
 
-let placeViewScope = '', placePage = 0;
 function renderPlaceArchive(planningMemory = null) {
     const panel = document.getElementById('tiandao_places_panel');
     if (!panel || panel.hidden) return;
-    const search = document.getElementById('tiandao_places_search');
-    const select = document.getElementById('tiandao_places_select');
-    const list = document.getElementById('tiandao_places_list');
-    const ctx = getSTContext(), scope = getStateSaveKey(ctx);
-    if (scope !== placeViewScope) {
-        placeViewScope = scope;
-        placePage = 0;
-        search.value = '';
-        select.value = '';
-    }
-    const archiveMemory = planningMemory || getPlanningMemory(ctx, getChatMemory());
-    const archivePool = playerArchiveView(archiveMemory, ledgerUserNames(ctx));
-    const atlas = cachedBuildPlaceAtlas(archivePool);
-    const places = atlas.places;
-    const query = search.value.trim().toLowerCase();
-    const placeMatches = place => !query || [...place.path, ...place.aliases].some(term => term.toLowerCase().includes(query));
-    const eventMatches = ({ note }) => [...note.people, placeEventText(note), note.time || ''].some(value => value.toLowerCase().includes(query));
-    const matches = places.filter(place => placeMatches(place) || place.records.some(eventMatches))
-        .sort((a, b) => b.records.at(-1).endMessageId - a.records.at(-1).endMessageId);
-    const place = matches.find(item => item.id === select.value) || matches[0];
-    select.innerHTML = matches.map(item => '<option value="' + escapeHTML(item.id) + '">'
-        + escapeHTML(item.path.join(' / ')) + '</option>').join('');
-    select.hidden = !place;
-    if (place) select.value = place.id;
-    const settings = getSettings();
-    const progress = document.getElementById('tiandao_places_progress');
-    if (progress) {
-        // History may include a promise resolved elsewhere. Only count records at this place.
-        const recent = place?.records.at(-1)?.roundRange;
-        const text = placeCheckProgress(archiveMemory, settings, ctx.chat || [])
-            + (recent ? ` · 此地最近记录：第 ${String(recent).replace('-', '–')} 轮` : '');
-        if (progress.textContent !== text) progress.textContent = text;
-    }
-    const searchingEvents = place && !placeMatches(place);
-    const records = place ? placeHistory(atlas, place).filter(record => !searchingEvents || eventMatches(record)) : [];
-    const newest = records.find(record => record.place === place && !record.note.stateKey);
-    const latest = records.filter(record => record === newest || (record.place === place && (record.isCurrent || record.uncertainTime)));
-    const current = new Set(latest);
-    const history = records.filter(record => !current.has(record));
-    const page = paginateArchive(history, placePage);
-    placePage = page.page;
-    const pages = page.pages;
-    if (place) {
-        const pathSlash = place.path.join(' / ');
-        const pathDot = place.path.join('·');
-        const aliases = [...place.aliases].filter(name => name !== place.name && name !== pathSlash && name !== pathDot);
-        const renderRecord = record => {
-            const { note, isCurrent } = record;
-            let status = note.kind === 'resolved' ? '约定结束' : '';
-            if (note.stateKey) {
-                status = record.uncertainTime ? '时间先后未明' : isCurrent ? '当前状态' : '此前状态';
-                if (record.archiveOrder) status += '（按归档顺序）';
-                if (note.manualState) status += ' · 手工修订';
-            }
-            return '<article class="tiandao-card-panel sw-place-record">'
-                + '<div class="tiandao-field-caption"><b>时间</b>' + escapeHTML(note.time || '时间不详') + '</div>'
-                + '<div><b>人物</b>' + escapeHTML(note.people.join('、') || '未记名') + '</div>'
-                + '<div class="tiandao-fact-text"><b>事件</b>' + escapeHTML(placeEventText(note)) + '</div>'
-                + (status ? '<small>' + status + '</small>' : '')
-                + archiveRecordActions('placeNotes', record) + '</article>';
-        };
-        const wasOpen = list.querySelector?.('.sw-place-history')?.open && list.dataset.place === place.id;
-        list.innerHTML = (aliases.length ? '<div class="tiandao-field-caption">别名 · ' + escapeHTML(aliases.join('、')) + '</div>' : '')
-            + (searchingEvents ? '<h4>匹配的记录</h4>' : '<h4>最新记录</h4>') + latest.map(renderRecord).join('')
-            + (history.length ? '<details class="sw-place-history" ' + (wasOpen ? 'open' : '') + '><summary>历史留痕 · '
-                + history.length + ' 条</summary>' + page.items.map(renderRecord).join('') + '</details>' : '');
-        if (list.dataset) list.dataset.place = place.id;
-    } else {
-        list.textContent = places.length ? '没有匹配的地点' : settings.placeMemory
-            ? '暂无地点记录。' : '在「设置 → 运行」开启地点档案后开始记录。';
-    }
-    document.getElementById('tiandao_places_count').textContent = place
-        ? records.length + ' 条' + (history.length ? ' · 历史 ' + (placePage + 1) + '/' + pages + ' 页' : '') : '';
-    document.getElementById('tiandao_places_prev').disabled = placePage === 0;
-    document.getElementById('tiandao_places_next').disabled = placePage >= pages - 1;
+    const ctx = getSTContext(), settings = getSettings();
+    const memory = planningMemory || getPlanningMemory(ctx, getChatMemory());
+    const archive = playerArchiveView(memory, ledgerUserNames(ctx));
+    bindPlaceArchiveUI().render({
+        atlas: cachedBuildPlaceAtlas(archive),
+        chat: getStateSaveKey(ctx),
+        enabled: settings.placeMemory,
+        progress: placeCheckProgress(memory, settings, ctx.chat || []),
+        skin: document.documentElement?.dataset.swTheme || 'rose',
+    });
 }
 
 const archiveSearchTasks = new Map();
@@ -5039,12 +4976,18 @@ function bindArchiveRecordUI() {
 }
 
 function bindPlaceArchiveUI() {
-    const search = () => { placePage = 0; scheduleArchiveSearch('places', renderPlaceArchive); };
-    const reset = () => { placePage = 0; renderPlaceArchive(); };
-    document.getElementById('tiandao_places_search')?.addEventListener('input', search);
-    document.getElementById('tiandao_places_select')?.addEventListener('change', reset);
-    document.getElementById('tiandao_places_prev')?.addEventListener('click', () => { placePage--; renderPlaceArchive(); });
-    document.getElementById('tiandao_places_next')?.addEventListener('click', () => { placePage++; renderPlaceArchive(); });
+    const panel = document.getElementById('tiandao_places_panel');
+    if (!panel) return;
+    if (placeArchive?.panel !== panel) {
+        placeArchive = createPlaceArchiveView(panel, {
+            scopeOf: () => getStateSaveKey(getSTContext()),
+            keyOf: archiveRecordKey,
+            actions: archiveRecordActions,
+            refresh: renderPlaceArchive,
+            search: () => scheduleArchiveSearch('places', renderPlaceArchive),
+        });
+    }
+    return placeArchive;
 }
 
 let characterArchiveScope = '', lastCharacterArchiveHtml = '', lastCharacterArchiveList, refreshMvuReader;
@@ -7893,6 +7836,7 @@ function registerMemoryEvents(ctx = getSTContext()) {
                 storyPage = 0;
                 storySearchQuery = "";
                 storyMemoryScope = "active";
+                placeArchive?.reset();
                 lastInjectionPreview = null;
                 injectionRequestSequence++;
                 const searchInput = document.getElementById("tiandao_story_search");

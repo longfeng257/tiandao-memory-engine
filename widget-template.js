@@ -138,17 +138,34 @@ export function buildWidgetMarkup() {
                         <button type="button" role="tab" id="tiandao_book_narrative" aria-controls="tiandao_narrative_panel" class="tiandao-bookmark" aria-selected="false" tabindex="-1">脉络</button>
                         <button type="button" role="tab" id="tiandao_book_facts" aria-controls="tiandao_facts_panel" class="tiandao-bookmark" aria-selected="false" tabindex="-1">事实</button>
                     </nav>
-                    <section class="tiandao-story-operations" id="tiandao_places_panel" role="tabpanel" aria-labelledby="tiandao_book_places" hidden>
-                        <h3 class="tiandao-book-heading"><span class="tiandao-sec-mark" aria-hidden="true"></span><span class="tiandao-sec-title">地点留痕</span></h3>
-                        <input id="tiandao_places_search" type="search" class="tiandao-input tiandao-full-width" aria-label="搜索地点、人物、时间或事件" placeholder="搜索地点、区域或人物" />
-                        <select id="tiandao_places_select" class="tiandao-select tiandao-full-width" aria-label="选择地点"></select>
-                        <div id="tiandao_places_progress" class="tiandao-field-caption" role="status"></div>
+                    <section class="tiandao-story-operations sw-places" id="tiandao_places_panel" role="tabpanel" aria-labelledby="tiandao_book_places" hidden>
+                        <header id="tiandao_places_header">
+                            <div class="sw-place-documentName">
+                                <h2 class="sw-place-title">
+                                    <svg aria-hidden="true" class="sw-place-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M3 4v14q0 1 2 1h6M3 9h8"/><rect x="11" y="6" width="10" height="6" rx="1.5"/><rect x="11" y="16" width="10" height="6" rx="1.5"/></svg>
+                                    <span id="tiandao_places_title">地点目录</span>
+                                </h2><span id="tiandao_places_total"></span>
+                            </div>
+                            <span class="sw-place-progress" role="status">
+                                <svg aria-hidden="true" class="sw-place-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="m8 12 3 3 5-6"/></svg>
+                                <span id="tiandao_places_progress"></span>
+                            </span>
+                            <button type="button" id="tiandao_places_help" data-place-action="rules" aria-label="地点收录规范" title="地点收录规范" aria-haspopup="dialog">
+                                <svg aria-hidden="true" class="sw-place-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9.5"/><path d="M9 9a3 3 0 1 1 4 3q-1 .5-1 2m0 3v.1"/></svg>
+                            </button>
+                            <div class="sw-place-searchbox" id="tiandao_places_searchbox">
+                                <svg aria-hidden="true" class="sw-place-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="10" cy="10" r="7"/><path d="m15 15 6 6"/></svg>
+                                <input id="tiandao_places_search" type="search" aria-label="搜索地点、区域、别名、人物、时间或事件" placeholder="地名、人物或事件" />
+                                <button type="button" id="tiandao_places_clear" data-place-action="clear" aria-label="清空搜索" hidden>
+                                    <svg aria-hidden="true" class="sw-place-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M6 6l12 12M18 6 6 18"/></svg>
+                                </button>
+                            </div>
+                            <div id="tiandao_places_regions" hidden><select id="tiandao_places_region" aria-label="按区域筛选"></select></div>
+                            <div class="sw-place-art sw-place-headPrint" id="tiandao_places_headPrint" aria-hidden="true"></div>
+                        </header>
                         <div id="tiandao_places_list"></div>
-                        <div class="tiandao-action-grid">
-                            <button type="button" id="tiandao_places_prev" class="tiandao-btn tiandao-btn-sm">上一页</button>
-                            <span id="tiandao_places_count" class="tiandao-field-caption" role="status"></span>
-                            <button type="button" id="tiandao_places_next" class="tiandao-btn tiandao-btn-sm">下一页</button>
-                        </div>
+                        <div role="status" id="tiandao_places_live" class="tiandao-visually-hidden"></div>
+                        <dialog id="tiandao_places_dialog" aria-label="地点档案"></dialog>
                     </section>
                     <section class="tiandao-story-operations" id="tiandao_characters_panel" role="tabpanel" aria-labelledby="tiandao_book_characters">
                         <dialog id="tiandao_character_picker" aria-label="人物名录">

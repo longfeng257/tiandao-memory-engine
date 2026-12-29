@@ -4,11 +4,17 @@ import { fileURLToPath } from "node:url";
 const root = new URL("../", import.meta.url);
 const allowed = new Set(["index.js", "memory-engine.js", "llm-client.js", "raw-vectors.js", "summary-sanitizer.js", "long-term-memory.js", "fact-vectors.js", "host-persistence.js", "memory-backup.js", "task-gate.js", "recovery-store.js", "history-builder.js", "native-visibility.js", "prompt-bridge.js", "host-prompt.js", "state-protocol.js", "character-memory.js", "style.css", "tests/fixtures/widget-preview.html"]);
 allowed.add("place-memory.js");
+allowed.add("place-archive-view.js");
+for (const theme of ["rose", "moonveil", "emerald", "threadbook", "starglass", "washipaper", "pudding", "grimoire"]) {
+    allowed.add(`media/places/${theme}.webp`);
+}
 allowed.add("relationship-memory.js");
 allowed.add("world-story.js");
 allowed.add("widget-template.js");
 allowed.add("archive-view-ui.js");
 for (const module of ["todo-memory", "archive-cleanup", "ledger-cleanup", "memory-cleanup", "scene-memory", "narrative-memory", "narrative-view",
+    "character-status-sync", "character-status", "character-events", "character-archive", "character-art", "character-empty", "character-timeline",
+    "ledger-overview", "ledger-art", "world-delivery", "story-consequences", "scene-journeys", "clue-reminders",
     "archive-insights", "growth-continuity", "place-identity", "host-context", "archive-events", "archive-index-cache", "archive-records",
     "archive-retrieval-index", "debounced-task", "evidence-view", "extraction-context", "far-history", "live-archive",
     "memory-plan", "roleplay-context", "source-provenance", "story-clock", "state-variables", "mvu-reader"]) {
@@ -23,7 +29,9 @@ const server = http.createServer(async (request, response) => {
     if (!allowed.has(path)) { response.writeHead(404); response.end("Not found"); return; }
     try {
         const content = await readFile(fileURLToPath(new URL(path, root)));
-        response.setHeader("Content-Type", path.endsWith(".js") ? "text/javascript; charset=utf-8" : path.endsWith(".css") ? "text/css; charset=utf-8" : "text/html; charset=utf-8");
+        const type = path.endsWith(".webp") ? "image/webp" : path.endsWith(".js") ? "text/javascript; charset=utf-8"
+            : path.endsWith(".css") ? "text/css; charset=utf-8" : "text/html; charset=utf-8";
+        response.setHeader("Content-Type", type);
         response.setHeader("Cache-Control", "no-store");
         response.end(content);
     } catch { response.writeHead(500); response.end("Preview failed"); }

@@ -7,6 +7,7 @@ import { buildLedgerOverview } from '../ledger-overview.js';
 import * as characterArchiveView from '../character-archive.js';
 import * as facts from '../long-term-memory.js';
 import * as places from '../place-memory.js';
+import * as placeArchiveView from '../place-archive-view.js';
 import * as relationships from '../relationship-memory.js';
 import * as world from '../world-story.js';
 import { renderNarrativeView } from '../narrative-view.js';
@@ -45,7 +46,7 @@ function harness(count = 2) {
         autoHideOldMessages: false, vectorRawMemory: false, useEmbeddingApi: false, embeddingModel: 'mock' };
     const nodes = new Map();
     const scope = vm.createContext({ ...engine, ...facts, ...places, ...relationships, ...world, ...vectors, ...history, ...recovery, ...persistence, ...roleplayContext, ...archiveIndexCache, ...archiveRecords, ...liveArchive, ...evidence, paginateArchive,
-        renderNarrativeView, normalizeNarrativeNotes, buildLedgerOverview, ...characterArchiveView,
+        renderNarrativeView, normalizeNarrativeNotes, buildLedgerOverview, ...characterArchiveView, ...placeArchiveView,
         createSummaryTaskGate, createDebouncedTask, createPromptTextReader, isSubstantiveStoryText, AbortController, structuredClone, setTimeout, clearTimeout, console,
         document: { getElementById: id => nodes.get(id) }, window: {}, SillyTavern: { getContext: () => current },
         confirm: text => { confirmations.push(text); return true; },
@@ -253,62 +254,82 @@ test('人物档案不带账本同步或重新整理入口', () => {
     assert.doesNotMatch(card, /账本快照|同步状态|重新整理本轮|data-reorganize-round-state/);
 });
 
+function placeDOM(h) {
+    const listeners = new Map();
+    const ids = ['panel', 'header', 'title', 'total', 'progress', 'help', 'search', 'clear', 'region',
+        'regions', 'list', 'live', 'dialog', 'searchbox', 'headPrint'];
+    const node = id => h.nodes.get('tiandao_places_' + id);
+    for (const id of ids) h.nodes.set('tiandao_places_' + id, {
+        value: '', textContent: '', innerHTML: '', hidden: false, dataset: {}, ownerDocument: h.scope.document,
+        querySelector: () => null, querySelectorAll: () => [],
+        addEventListener(type, handler) { listeners.set(id + ':' + type, handler); },
+    });
+    const html = () => node('list').innerHTML;
+    return {
+        node, html, listeners,
+        records: () => html().match(/<article class="sw-place-note"[^>]*>[\s\S]*?<\/article>/g) || [],
+        page(index) {
+            const button = { dataset: { placeAction: 'page', placeValue: String(index) } };
+            listeners.get('panel:click')({ target: { closest: selector => selector === '[data-place-action]' ? button : null } });
+        },
+    };
+}
+
 test('the opt-in place panel, preview and generation see only saved notes from the active chat', async t => {
-    const h = harness(3), ctx = h.current(), listeners = new Map();
+    const h = harness(3), ctx = h.current(), ui = placeDOM(h);
     const external = t.mock.method(globalThis, 'fetch', () => assert.fail('browsing and place matching are local'));
-    const ids = ['place_memory', 'places_panel', 'places_search', 'places_select', 'places_list', 'places_prev', 'places_count', 'places_next'];
-    for (const id of ids) h.nodes.set('tiandao_' + id, { value: '', textContent: '', innerHTML: '', hidden: false,
-        addEventListener(type, handler) { listeners.set(id + ':' + type, handler); } });
-    const node = id => h.nodes.get('tiandao_' + id);
+    const toggle = { addEventListener(type, handler) { ui.listeners.set('place_memory:' + type, handler); } };
+    h.nodes.set('tiandao_place_memory', toggle);
     h.settings.longTermMemory = false;
     h.scope.saveSettings = () => {};
     h.api.bindSettingsUI();
-    assert.equal(node('place_memory').checked, false);
+    assert.equal(toggle.checked, false);
     ctx.chat.at(-2).mes = '回渡口看看';
     const memory = ctx.chatMetadata.tiandao_memory;
     const notes = Array.from({ length: 21 }, (_, i) => ({ name: '白鹭渡', region: '南港', aliases: ['旧渡口'],
         kind: 'event', people: ['沈舟'], evidence: '白鹭渡的旧事' + i, thread: '', visibility: 'public' }));
     memory.archivePool.push({ id: 'dock', level: 0, roundRange: '1', startMessageId: 0, endMessageId: 1, text: '当地旧事', placeNotes: notes });
     h.api.getChatMemory();
-    node('place_memory').checked = true;
-    listeners.get('place_memory:change')();
+    toggle.checked = true;
+    ui.listeners.get('place_memory:change')();
     assert.equal(h.settings.placeMemory, true);
     h.api.renderPlaceArchive();
-    assert.match(node('places_select').innerHTML, /南港 \/ 白鹭渡/);
-    assert.match(node('places_list').innerHTML, /<details class="sw-place-history"/);
-    assert.equal(node('places_count').textContent, '21 条 · 历史 1/3 页');
-    listeners.get('places_next:click')();
-    assert.equal(node('places_count').textContent, '21 条 · 历史 2/3 页');
-    node('places_search').value = '旧事0';
+    assert.match(ui.html(), /<small class="sw-place-path">南港<\/small>[\s\S]*<h2>白鹭渡<\/h2>/);
+    assert.match(ui.html(), /此地近况[\s\S]*旧事20[\s\S]*<details class="sw-place-past" open>[\s\S]*历史留痕\s*<small>20 条<\/small>[\s\S]*1 \/ 3 页/);
+    assert.equal(ui.records().length, 9);
+    assert.match(ui.html(), /data-place-action="page"[^>]*data-place-value="1"/);
+    ui.page(1);
+    assert.match(ui.html(), /旧事20[\s\S]*历史留痕\s*<small>20 条<\/small>[\s\S]*旧事11[\s\S]*2 \/ 3 页/);
+    assert.equal(ui.records().length, 9);
+    ui.node('search').value = '旧事0';
     h.api.renderPlaceArchive();
-    assert.match(node('places_list').innerHTML, /匹配的记录[\s\S]*旧事0/);
-    assert.doesNotMatch(node('places_list').innerHTML, /旧事20|历史留痕/);
-    assert.equal(node('places_count').textContent, '1 条');
-    node('places_search').value = '不存在的地点';
-    listeners.get('places_search:input')();
+    assert.match(ui.html(), /匹配记录[\s\S]*旧事0/);
+    assert.doesNotMatch(ui.html(), /旧事20|历史留痕/);
+    assert.equal(ui.records().length, 1);
+    ui.node('search').value = '不存在的地点';
+    ui.listeners.get('search:input')();
     await new Promise(resolve => setTimeout(resolve, 130));
-    assert.equal(node('places_list').textContent, '没有匹配的地点');
+    assert.match(ui.html(), /没有匹配的地点/);
+    assert.equal(ui.records().length, 0);
     memory.archivePool[0].placeNotes.at(-1).evidence = '尚未保存的改动';
     for (const opts of [{ allowNetwork: false }, { coreChat: ctx.chat }]) {
         const result = await h.api.refreshPromptInjection('', opts);
         assert.match(result.text, /白鹭渡的旧事20/);
         assert.doesNotMatch(result.text, /尚未保存的改动/);
     }
-    node('place_memory').checked = false;
-    listeners.get('place_memory:change')();
+    toggle.checked = false;
+    ui.listeners.get('place_memory:change')();
     assert.doesNotMatch((await h.api.refreshPromptInjection()).text, /【地点档案/);
     h.switchTo({ ...fixture(), chatId: 'next' });
     h.api.renderPlaceArchive();
-    assert.equal(node('places_search').value, '');
-    assert.equal(node('places_select').innerHTML, '');
+    assert.equal(ui.node('search').value, '');
+    assert.match(ui.html(), /地点档案尚未开启/);
+    assert.doesNotMatch(ui.html(), /白鹭渡|旧事/);
     assert.equal(external.mock.callCount(), 0);
 });
 
 test('地点检查进度与选中地点最近记录分开，空结果、缺项、失败和等待下次发送可区分', () => {
-    const h = harness(15);
-    for (const id of ['panel', 'search', 'select', 'progress', 'list', 'prev', 'count', 'next']) {
-        h.nodes.set('tiandao_places_' + id, { value: '', textContent: '', innerHTML: '', hidden: false });
-    }
+    const h = harness(15), ui = placeDOM(h);
     Object.assign(h.settings, { placeMemory: true, l0RoundsPerSummary: 3, summarizeTiming: 'on_next_send' });
     const memory = h.current().chatMetadata.tiandao_memory;
     const note = { name: '寝殿外', kind: 'event', evidence: '门外传来两声轻敲。', visibility: 'public' };
@@ -318,9 +339,11 @@ test('地点检查进度与选中地点最近记录分开，空结果、缺项�
     memory.lastProcessedRound = 12;
     function progress() {
         h.api.renderPlaceArchive(memory);
-        return h.nodes.get('tiandao_places_progress').textContent;
+        return ui.node('progress').textContent;
     }
-    assert.match(progress(), /进度未知（等待下次发送） · 此地最近记录：第 10–12 轮/);
+    const recent = () => ui.html().match(/<small class="sw-place-stamp">([^<]+)<\/small>/)?.[1];
+    assert.match(progress(), /进度未知（等待下次发送）/);
+    assert.equal(recent(), '此地最近记录 · 第 10–12 轮');
     entry.archiveProcessed = ['placeNotes'];
     assert.match(progress(), /已检查第 10–12 轮（等待下次发送）/);
     memory.archivePool.unshift({ level: 0, roundRange: '1-9', startMessageId: 0, endMessageId: 17, archiveProcessed: ['placeNotes'] });
@@ -328,49 +351,48 @@ test('地点检查进度与选中地点最近记录分开，空结果、缺项�
     const sources = [13, 14, 15].map(n => ({ startMessageId: n * 2 - 2, endMessageId: n * 2 - 1,
         roundRange: String(n), signature: String(n), processed: ['placeNotes'] }));
     memory.stateSync = { version: 1, base: { round: 12, endMessageId: 23 }, entries: [{ round: 15, endMessageId: 29 }], archives: sources };
-    assert.equal(progress(), '地点已检查至第 15 轮 · 此地最近记录：第 10–12 轮');
-    assert.equal(h.nodes.get('tiandao_places_count').textContent, '1 条');
+    assert.equal(progress(), '地点已检查至第 15 轮');
+    assert.equal(recent(), '此地最近记录 · 第 10–12 轮');
+    assert.equal(ui.records().length, 1);
     sources[1].processed = [];
     assert.match(progress(), /至第 13 轮（第 14 轮待同步）/);
     sources[1].archiveIssues = ['placeNotes'];
     assert.match(progress(), /第 14 轮校验失败/);
     sources[1].placeNotes = [{ ...note, name: '城门', evidence: '城门封闭。' }];
-    assert.match(progress(), /第 14 轮部分无效.*此地最近记录：第 10–12 轮/);
-    h.nodes.get('tiandao_places_search').value = '城门';
-    assert.match(progress(), /此地最近记录：第 14 轮/);
+    assert.match(progress(), /第 14 轮部分无效/);
+    assert.equal(recent(), '此地最近记录 · 第 10–12 轮');
+    ui.node('search').value = '城门';
+    assert.match(progress(), /第 14 轮部分无效/);
+    assert.equal(recent(), '此地最近记录 · 第 14 轮');
     h.settings.placeMemory = false;
-    assert.match(progress(), /地点档案已关闭.*此地最近记录：第 14 轮/);
+    assert.equal(progress(), '地点档案已关闭');
+    assert.equal(recent(), '此地最近记录 · 第 14 轮');
 });
 
 test('地点面板区分现状、插叙和无法排序的状态，删除来源后重新判断', () => {
-    const h = harness(2), ctx = h.current();
-    for (const id of ['places_panel', 'places_search', 'places_select', 'places_list', 'places_prev', 'places_count', 'places_next']) {
-        h.nodes.set('tiandao_' + id, { value: '', textContent: '', innerHTML: '', hidden: false });
-    }
+    const h = harness(2), ctx = h.current(), ui = placeDOM(h);
     const memory = ctx.chatMetadata.tiandao_memory;
     const record = (n, time, state) => ({ id: 'r' + n, level: 0, roundRange: String(n), startMessageId: n*2-2, endMessageId: n*2-1,
         text: '港口见闻。', placeNotes: [{ name: '芦荻港', region: '', aliases: [], kind: 'change', stateKey: '通航',
             state, time, thread: '', people: [], evidence: time + '芦荻港' + state + '。', visibility: 'public' }] });
     const html = () => {
         h.api.renderPlaceArchive(memory);
-        return h.nodes.get('tiandao_places_list').innerHTML;
+        return ui.html();
     };
     memory.archivePool.push(record(1, '第8天', '全面恢复通航'), record(2, '第2天', '封航'));
-    assert.match(html(), /全面恢复通航.*当前状态[\s\S]*历史留痕[\s\S]*封航.*此前状态/);
+    assert.match(html(), /当前状态[\s\S]*全面恢复通航[\s\S]*历史留痕[\s\S]*此前状态[\s\S]*封航/);
     memory.archivePool.push(record(3, '夏末', '更换航线'));
     const uncertain = html();
     assert.equal(uncertain.match(/时间先后未明/g)?.length, 2);
     assert.doesNotMatch(uncertain, /当前状态/);
     memory.archivePool.splice(-1);
     memory.archivePool.splice(-2, 1);
-    assert.match(html(), /封航.*当前状态/);
+    assert.match(html(), /当前状态[\s\S]*封航/);
+    assert.equal(ui.records().length, 1);
 });
 
 test('地点面板归并带中点前缀的同地点、标明当前/此前状态且不重复展示同句原文', () => {
-    const h = harness(2), ctx = h.current();
-    for (const id of ['places_panel', 'places_search', 'places_select', 'places_list', 'places_prev', 'places_count', 'places_next']) {
-        h.nodes.set('tiandao_' + id, { value: '', textContent: '', innerHTML: '', hidden: false });
-    }
+    const h = harness(2), ctx = h.current(), ui = placeDOM(h);
     const memory = ctx.chatMetadata.tiandao_memory;
     memory.archivePool.push(
         { id: 'r1', level: 0, roundRange: '1-3', startMessageId: 0, endMessageId: 3, text: '香炉翻倒。',
@@ -383,14 +405,15 @@ test('地点面板归并带中点前缀的同地点、标明当前/此前状态�
                 thread: '', evidence: '他的左臂骤然折弯，膝盖磕在翻倒的银质香炉边缘，溅起一片灰白的香灰。', visibility: 'public' }] },
     );
     h.api.renderPlaceArchive();
-    const selectHtml = h.nodes.get('tiandao_places_select').innerHTML;
-    const listHtml = h.nodes.get('tiandao_places_list').innerHTML;
-    assert.equal((selectHtml.match(/<option\b/g) || []).length, 1);
-    assert.match(selectHtml, /中央大教堂 \/ 专属告解室/);
+    const listHtml = ui.html();
+    assert.equal(ui.node('panel').dataset.size, 'one');
+    assert.match(listHtml, /<small class="sw-place-path">中央大教堂<\/small>[\s\S]*<h2>专属告解室<\/h2>/);
     assert.doesNotMatch(listHtml, /别名 · 中央大教堂·专属告解室/);
-    assert.match(listHtml, /时间不详[\s\S]*人物[\s\S]*阿斯塔[\s\S]*事件[\s\S]*当前状态/);
-    assert.match(listHtml, /此前状态/);
-    assert.doesNotMatch(listHtml, /第 [\d-]+ 轮|专属告解室|他的左臂/);
+    const records = ui.records();
+    assert.equal(records.length, 2);
+    assert.match(records[0], /时间不详[\s\S]*阿斯塔[\s\S]*当前状态[\s\S]*膝盖磕在翻倒的银质香炉边缘/);
+    assert.match(records[1], /此前状态/);
+    assert.doesNotMatch(records.join('').replace(/<[^>]+>/g, ''), /第 [\d–-]+ 轮|专属告解室|他的左臂/);
     assert.equal((listHtml.match(/撞翻了矮脚铜烛台旁的一只银质香炉/g) || []).length, 1);
     assert.doesNotMatch(listHtml, /查看原文依据/);
 });
@@ -424,12 +447,9 @@ test('档案委托点击覆盖编辑取消、校验、删除确认与保存失�
         placeNotes: [{ name: '广场', people: ['甲'], time: '九月初一', kind: 'event', visibility: 'public',
             event: '铜像揭幕', evidence: '广场铜像揭幕。' }] };
     memory.archivePool.push(entry); memory.levels[0].push(structuredClone(entry));
-    h.nodes.set('tiandao_places_panel', { hidden: false });
-    for (const id of ['search', 'select', 'progress', 'list', 'prev', 'count', 'next']) {
-        h.nodes.set('tiandao_places_' + id, { value: '', textContent: '', innerHTML: '', hidden: false });
-    }
+    const ui = placeDOM(h);
     h.api.renderPlaceArchive();
-    const key = h.nodes.get('tiandao_places_list').innerHTML.match(/data-archive-key="([^"]+)"/)?.[1];
+    const key = ui.html().match(/data-archive-key="([^"]+)"/)?.[1];
     assert.ok(key);
     let editor;
     const row = { dataset: { archiveField: 'placeNotes', archiveKey: key }, children: [{ hidden: false }],
@@ -471,7 +491,7 @@ test('档案委托点击覆盖编辑取消、校验、删除确认与保存失�
     assert.equal(memory.archivePool[0].placeNotes[0].event, '铜像落成', `${editor.alert.textContent} ${h.status.at(-1)}`);
 
     h.api.renderPlaceArchive();
-    row.dataset.archiveKey = h.nodes.get('tiandao_places_list').innerHTML.match(/data-archive-key="([^"]+)"/)?.[1];
+    row.dataset.archiveKey = ui.html().match(/data-archive-key="([^"]+)"/)?.[1];
     await click('delete');
     assert.match(h.confirmations.at(-1), /确定删除这条地点记录/);
     assert.equal(memory.archivePool[0].placeNotes, undefined);
@@ -489,29 +509,28 @@ test('档案条目编辑与删除走宿主确认，失败回退、切换聊天�
     memory.levels[0].push(structuredClone(entry));
     memory.lastProcessedRound = 1;
     memory.lastProcessedMessageId = 1;
-    for (const id of ['panel', 'search', 'select', 'progress', 'list', 'prev', 'count', 'next']) {
-        h.nodes.set('tiandao_places_' + id, { value: '', textContent: '', innerHTML: '', hidden: false });
-    }
-    const html = () => { h.api.renderPlaceArchive(); return h.nodes.get('tiandao_places_list').innerHTML; };
+    const panel = placeDOM(h);
+    const html = () => { h.api.renderPlaceArchive(); return panel.html(); };
     const key = () => html().match(/data-archive-key="([^"]+)"/)?.[1];
     const first = key();
     assert.ok(first);
-    assert.match(html(), /时间<\/b>九月初一[\s\S]*人物<\/b>甲[\s\S]*事件<\/b>新建雕像[\s\S]*编辑[\s\S]*删除/);
-    assert.doesNotMatch(html(), /同伴|广场|第 1 轮|依据/);
+    assert.match(panel.records()[0], /九月初一[\s\S]*甲[\s\S]*<p>新建雕像<\/p>[\s\S]*核对原文、编辑或删除/);
+    assert.doesNotMatch(panel.records()[0].replace(/<[^>]+>/g, ''), /同伴|广场|第 1 轮|依据/);
     h.fail(true);
     await assert.rejects(h.api.saveArchiveRecord('placeNotes', first, { event: '不应写入' }));
     assert.equal(key(), first);
     assert.doesNotMatch(JSON.stringify(memory), /不应写入/);
     h.fail(false);
     await h.api.saveArchiveRecord('placeNotes', first, { time: '九月初二', people: '甲、乙', event: '雕像落成' });
-    assert.match(html(), /九月初二.*甲、乙.*雕像落成/);
+    assert.match(html(), /九月初二[\s\S]*甲、乙[\s\S]*雕像落成/);
     assert.equal(memory.levels[0][0].placeNotes[0].event, '雕像落成');
     assert.equal(memory.archivePool[0].text, '广场新建雕像。');
     await assert.rejects(h.api.saveArchiveRecord('placeNotes', first, null), /记录已变更/);
     const second = key();
     await h.api.saveArchiveRecord('placeNotes', second, null);
     h.api.renderPlaceArchive();
-    assert.equal(h.nodes.get('tiandao_places_count').textContent, '');
+    assert.equal(panel.records().length, 0);
+    assert.doesNotMatch(panel.html(), /广场|data-archive-key/);
     assert.equal(memory.archivePool[0].placeNotes, undefined);
     assert.equal(memory.levels[0][0].placeNotes, undefined);
     h.api.renderWorldStory();

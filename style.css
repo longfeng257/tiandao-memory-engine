@@ -3578,11 +3578,6 @@
 .tiandao-cleanup-actions { justify-content: flex-end; }
 #tiandao_cleanup_results:empty { display: none; }
 
-.sw-place-record > div > b {
-    display: inline-block;
-    min-width: 3em;
-    color: var(--sw-accent-bright);
-}
 .sw-record-actions {
     display: flex;
     align-items: center;
@@ -3645,7 +3640,7 @@
 }
 .sw-record-fields textarea { resize: vertical; min-height: 4em; }
 .sw-record-fields [role="alert"] { color: var(--sw-accent-bright); }
-.sw-place-record, .sw-archive-delta { overflow-wrap: anywhere; }
+.sw-archive-delta { overflow-wrap: anywhere; }
 
 .tiandao-cleanup-select-bar {
     display: flex;
@@ -5343,3 +5338,522 @@
 @keyframes sw-meet-shine { 0%,100% { opacity: .76; } 30% { opacity: .2; } 72% { opacity: 1; } }
 @keyframes sw-meet-fall { from { transform: translate(4px,-9px); opacity: 0; } to { transform: none; opacity: 1; } }
 @keyframes sw-meet-reveal { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: none; } }
+
+/* 档案 · 地点。导航和筛选常驻，目录、档案分别滚动。 */
+.tiandao-card-body:has(> #tiandao_tab_archive_content:not([hidden]) #tiandao_places_panel:not([hidden])) {
+    padding: 12px 14px 16px;
+    overflow: hidden;
+    scrollbar-gutter: auto;
+}
+#tiandao_tab_archive_content:has(#tiandao_places_panel:not([hidden])) {
+    flex: 1;
+    min-height: 0;
+    grid-template-rows: auto minmax(0,1fr);
+    align-items: stretch;
+}
+#tiandao_tab_archive_content:has(#tiandao_places_panel:not([hidden])) .tiandao-bookmarks {
+    flex: none;
+    min-height: 0;
+    overflow: auto;
+    scrollbar-width: thin;
+}
+#tiandao_tab_archive_content:has(#tiandao_places_panel:not([hidden])) .tiandao-bookmark { flex: none; text-align: center; }
+#tiandao_tab_archive_content #tiandao_places_panel {
+    container: sw-places / size;
+    display: flex;
+    flex: 1;
+    flex-direction: column;
+    min-height: 0;
+    min-width: 0;
+    margin: 0;
+    gap: 0;
+    padding: 0;
+    overflow: hidden;
+}
+#tiandao_places_panel {
+    --place-size: 15px;
+    --place-paper: var(--sw-panel-bg);
+    --place-active: var(--sw-accent);
+    --place-good: var(--sw-ok);
+    --place-muted: var(--sw-muted);
+    --place-wash: #faf1e6;
+    --place-satin: color-mix(in srgb, var(--place-active) 6%, var(--place-paper));
+    --place-quiet: color-mix(in srgb, var(--sw-text) 17%, var(--place-muted));
+    --place-line: color-mix(in srgb, var(--place-active) 28%, var(--place-paper));
+    --place-directory: color-mix(in srgb, var(--place-satin) 40%, var(--place-paper));
+    background: var(--place-paper);
+    color: var(--sw-text);
+    font: calc(var(--place-size) * var(--sw-font-scale, 1))/1.6 var(--sw-theme-font);
+    overflow-wrap: anywhere;
+}
+[data-sw-theme="moonveil"] #tiandao_places_panel.sw-places { --place-wash: #f3effd; }
+[data-sw-theme="emerald"] #tiandao_places_panel.sw-places { --place-wash: #205548; border: 3px double var(--sw-line-strong); }
+[data-sw-theme="threadbook"] #tiandao_places_panel.sw-places { --place-wash: #f1e4cb; --place-size: 16px; }
+[data-sw-theme="threadbook"] .sw-place-history { background: repeating-linear-gradient(transparent 0 30px,#95553009 30px 31px); }
+[data-sw-theme="starglass"] #tiandao_places_panel.sw-places { --place-wash: #213562; --place-paper: #111c36; --place-good: #85e8c4; }
+[data-sw-theme="washipaper"] #tiandao_places_panel.sw-places { --place-wash: #edf0dd; --place-good: #336440; --place-muted: #545e4d; }
+[data-sw-theme="pudding"] #tiandao_places_panel.sw-places { --place-wash: #fff2d7; --place-good: #24644d; --place-active: #a65410; }
+[data-sw-theme="grimoire"] #tiandao_places_panel.sw-places {
+    --place-wash: #402e4d;
+    --place-good: #7fdbbf;
+    outline: 1px solid var(--sw-line-strong);
+    outline-offset: -4px;
+}
+:is([data-sw-theme="grimoire"], [data-sw-theme="starglass"], [data-sw-theme="emerald"]) .sw-places { color-scheme: dark; }
+#tiandao_places_panel :where(header, nav, section, article, div, span, small, button, summary, strong, b) { min-width: 0; }
+.sw-places :where(h2, h3, p) { margin: 0; }
+.sw-places small { color: var(--place-muted); font-size: .86em; }
+.sw-place-ico { width: 1.12em; height: 1.12em; flex: none; vertical-align: -.18em; }
+.sw-places :where(button, select, input) {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    min-height: 36px;
+    margin: 0;
+    padding: 0;
+    border: 0;
+    border-radius: var(--sw-btn-radius);
+    background: transparent;
+    color: inherit;
+    font: inherit;
+    cursor: pointer;
+}
+.sw-places button:enabled:hover { background-color: var(--sw-accent-soft); color: var(--sw-accent-bright); }
+.sw-places button:disabled { cursor: default; opacity: .44; }
+#tiandao_places_panel :is(button, input, select, summary, .sw-place-paper):focus-visible {
+    outline: 2px solid var(--place-active);
+    outline-offset: -2px;
+}
+.sw-places :is(.sw-place-primary, .sw-place-outline) {
+    padding: 6px 14px;
+    border: 1px solid var(--sw-line-strong);
+    font-weight: 600;
+    color: var(--sw-accent-bright);
+}
+.sw-places .sw-place-primary { background: var(--place-active); color: var(--sw-accent-fg); }
+
+/* 目录标题、检查进度与筛选 */
+#tiandao_places_panel > header {
+    display: flex;
+    flex: none;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 9px 14px;
+    padding: 12px 21px;
+    border-bottom: 1px solid var(--sw-line);
+    background: var(--place-paper);
+}
+.sw-place-documentName, .sw-place-title, .sw-place-progress { display: flex; align-items: center; }
+.sw-place-documentName { gap: 12px; }
+.sw-place-title {
+    gap: 9px;
+    margin: 0;
+    font: 700 1.35em/1.4 var(--sw-heading-font);
+    letter-spacing: .05em;
+    color: var(--sw-accent-bright);
+}
+#tiandao_places_total { font-size: .89em; font-weight: 500; color: var(--sw-accent-bright); }
+.sw-place-progress {
+    gap: 5px;
+    margin: 0 auto 0 8px;
+    max-width: 34%;
+    color: var(--place-quiet);
+    font-size: .86em;
+    line-height: 1.6;
+}
+.sw-place-progress .sw-place-ico { color: var(--place-good); }
+.sw-places[data-checked=false] .sw-place-progress .sw-place-ico { display: none; }
+#tiandao_places_help, #tiandao_places_clear { width: 36px; flex: none; color: var(--place-muted); }
+#tiandao_places_help { margin-right: -7px; order: 6; }
+.sw-place-searchbox { position: relative; flex: 0 1 278px; order: 3; }
+#tiandao_places_search, #tiandao_places_region {
+    display: block;
+    width: 100%;
+    min-width: 0;
+    min-height: 38px;
+    border: 1px solid var(--sw-line-strong);
+    border-radius: var(--sw-btn-radius);
+    box-shadow: none;
+    background: var(--place-paper);
+    font-family: inherit;
+}
+#tiandao_places_search { padding: 6px 34px; font-size: .93em; color: var(--sw-text); cursor: text; }
+#tiandao_places_search::placeholder { color: var(--place-muted); opacity: 1; }
+#tiandao_places_search:placeholder-shown { padding-right: 7px; }
+#tiandao_places_search::-webkit-search-cancel-button { display: none; }
+.sw-place-searchbox > .sw-place-ico, #tiandao_places_clear { position: absolute; top: 50%; transform: translateY(-50%); color: var(--place-muted); }
+.sw-place-searchbox > .sw-place-ico { left: 11px; pointer-events: none; }
+#tiandao_places_clear { right: 0; }
+#tiandao_places_regions { order: 4; max-width: 11em; }
+#tiandao_places_region { padding: 5px 8px; color: var(--sw-text-soft); font-size: .91em; cursor: pointer; }
+#tiandao_places_region option { background: var(--sw-surface); color: var(--sw-text); }
+
+#tiandao_places_list, .sw-place-reader { display: flex; flex: 1; min-height: 0; flex-direction: column; overflow: hidden; }
+.sw-place-spread { display: grid; grid-template-columns: 34% minmax(0,1fr); height: 100%; min-height: 0; }
+.sw-place-directory, .sw-place-paper, .sw-place-blankwrap, .sw-place-zerowrap {
+    flex: 1;
+    min-height: 0;
+    overflow: auto;
+    overscroll-behavior: contain;
+    scrollbar-width: thin;
+    scrollbar-color: var(--sw-line-strong) transparent;
+}
+.sw-places :is(h3, summary) { display: flex; gap: 9px; align-items: center; font: 700 1.08em/1.6 var(--sw-heading-font); color: var(--sw-accent-bright); }
+.sw-places summary { min-height: 44px; font-size: 1.04em; cursor: pointer; list-style: none; }
+.sw-places summary small { font: 500 .82em/1.5 var(--sw-theme-font); }
+.sw-places summary:hover { background-color: var(--place-satin); }
+.sw-places summary::-webkit-details-marker { display: none; }
+.sw-places details:not([open]) > summary .sw-place-ico { transform: rotate(-90deg); }
+
+/* 目录按区域和直属场所分层；无上级时直接显示地名。 */
+.sw-place-directory { padding: 4px 13px 24px; border-right: 1px solid var(--sw-line); background: var(--place-directory); }
+.sw-place-tree { margin: 0; border: 0; padding: 0; }
+.sw-place-tree > summary {
+    position: sticky;
+    top: 0;
+    z-index: 2;
+    min-height: 45px;
+    gap: 7px;
+    padding: 4px 5px;
+    border-bottom: 1px solid var(--sw-line);
+    background: var(--place-directory);
+    font-size: 1.08em;
+}
+.sw-place-tree[open] > summary:hover { box-shadow: inset 0 -1px var(--place-line); }
+.sw-place-tree summary small { margin-left: auto; font-size: .78em; }
+.sw-place-treeBody { padding: 5px 0; }
+.sw-place-twig { display: grid; grid-template-columns: 28% minmax(0,1fr); padding-left: 5px; }
+.sw-place-direct { grid-template-columns: 1fr; }
+.sw-place-parent {
+    display: flex;
+    gap: 6px;
+    align-items: center;
+    align-self: start;
+    padding: 12px 0 10px;
+    color: var(--place-quiet);
+    font-size: .9em;
+    line-height: 1.55;
+}
+.sw-place-parent::after { content: ''; flex: 1; min-width: 6px; height: 1px; background: var(--place-line); }
+.sw-places .sw-place-leaf {
+    display: flex;
+    position: relative;
+    align-items: center;
+    justify-content: flex-start;
+    gap: 7px;
+    width: calc(100% - 12px);
+    margin-left: 12px;
+    min-height: 44px;
+    padding: 7px 9px 7px 11px;
+    text-align: left;
+    scroll-margin-top: 48px;
+}
+.sw-place-leaf::before {
+    content: '';
+    position: absolute;
+    width: 12px;
+    left: -12px;
+    inset-block: 0;
+    background: linear-gradient(var(--place-line),var(--place-line)) no-repeat left 22px / 12px 1px,
+                linear-gradient(var(--place-line),var(--place-line)) no-repeat left top / 1px 100%;
+}
+.sw-place-leaf:first-child::before { background-position: left 22px, bottom left; background-size: 12px 1px, 1px calc(100% - 22px); }
+.sw-place-leaf:last-child::before { background-position: left 22px, top left; background-size: 12px 1px, 1px 22px; }
+.sw-place-leaf:only-child::before { background-size: 12px 1px, 0 0; }
+.sw-place-direct .sw-place-leaf::before { display: none; }
+.sw-place-direct .sw-place-leaf { padding-left: 12px; margin: 0; width: 100%; }
+.sw-place-leafName { flex: 1; display: flex; align-items: baseline; gap: 5px; flex-wrap: wrap; }
+.sw-place-leafName b { font: 700 1.08em/1.55 var(--sw-heading-font); letter-spacing: .03em; overflow-wrap: anywhere; }
+.sw-place-leaf small { color: var(--place-quiet); font-size: .83em; }
+.sw-place-leaf .sw-place-ico, .sw-place-snippet, .sw-place-mobileNav, .sw-place-headPrint { display: none; }
+.sw-place-leaf[aria-current=true] { background: var(--sw-accent-soft); color: var(--sw-accent-bright); box-shadow: inset 3px 0 var(--place-active); }
+.sw-place-leaf[aria-current=true] small { color: var(--sw-accent-bright); }
+.sw-places[data-size=few] .sw-place-twig { padding-block: 6px; }
+.sw-places[data-size=few] .sw-place-tree summary { min-height: 53px; }
+.sw-places[data-size=few] .sw-place-leafName b { font-size: 1.18em; }
+
+/* 详情横幅，长地名优先保留文字空间。 */
+.sw-place-art { pointer-events: none; user-select: none; overflow: hidden; }
+.sw-place-art svg { display: block; width: 100%; height: 100%; }
+.sw-place-cover { position: absolute; right: 0; top: 0; height: 100%; width: 58%; mask-image: linear-gradient(90deg,transparent,#000 31%); }
+.sw-place-cover svg, .sw-place-headPrint svg { overflow: visible; }
+.sw-place-placeBanner {
+    display: flex;
+    position: relative;
+    isolation: isolate;
+    align-items: center;
+    min-height: 142px;
+    overflow: hidden;
+    padding: 15px 25px;
+    border-bottom: 1px solid var(--sw-line);
+    background: linear-gradient(105deg,var(--place-satin) 5%,var(--place-wash) 92%);
+}
+.sw-place-intro { display: grid; flex: auto; gap: 2px; position: relative; z-index: 1; max-width: 48%; }
+.sw-place-intro small { color: var(--sw-text-soft); font-size: .9em; font-variant-numeric: tabular-nums; }
+.sw-place-intro .sw-place-path { color: var(--sw-accent-bright); }
+.sw-place-intro .sw-place-stamp { font-size: .83em; margin-top: 5px; color: var(--place-quiet); text-wrap: balance; word-break: keep-all; }
+.sw-place-intro h2 { font: 700 1.95em/1.46 var(--sw-heading-font); letter-spacing: .06em; overflow-wrap: anywhere; color: var(--sw-text); }
+.sw-place-wideName .sw-place-intro { max-width: 61%; }
+.sw-place-wideName h2 { font-size: 1.48em; letter-spacing: .025em; text-wrap: balance; }
+.sw-place-wideName .sw-place-cover { width: 43%; mask-image: linear-gradient(90deg,transparent,#000 43%); }
+.sw-places[data-size=one] .sw-place-intro { margin-left: 2%; }
+.sw-places[data-size=one] .sw-place-history { padding-inline: 5%; }
+.sw-places[data-size=one] .sw-place-placeBanner { min-height: 184px; }
+
+.sw-place-history { padding: 13px 25px 22px; }
+.sw-place-history h3::after { content: ''; height: 1px; flex: 1; background: var(--sw-line); margin-left: 6px; }
+.sw-place-note { display: flex; align-items: start; justify-content: space-between; gap: 8px; position: relative; margin-left: 6px; padding: 10px 0 10px 23px; }
+.sw-place-note::before {
+    content: '';
+    position: absolute;
+    width: 8px;
+    height: 8px;
+    top: 18px;
+    left: -4px;
+    border-radius: 50%;
+    background: var(--place-active);
+    box-shadow: 0 0 0 4px var(--sw-accent-soft);
+}
+.sw-place-note:not(:last-of-type)::after { content: ''; position: absolute; inset: 30px auto -11px 0; border-left: 1px solid var(--sw-line-strong); }
+.sw-place-notehead { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 12px; line-height: 1.55; }
+.sw-place-notehead time { color: var(--sw-accent-bright); font-weight: 600; font-size: .92em; }
+.sw-place-person { color: var(--place-quiet); font-size: .92em; }
+.sw-place-note p { margin-top: 2px; line-height: 1.72; color: var(--sw-text); text-wrap: pretty; }
+.sw-place-other { display: block; color: var(--sw-accent-bright); margin-bottom: 5px; }
+.sw-places .sw-place-tools { margin-top: -5px; min-height: 37px; width: 36px; flex: none; color: var(--place-quiet); }
+.sw-place-tag {
+    display: inline-block;
+    font: 600 .8em/1.65 var(--sw-theme-font);
+    padding: 1px 7px;
+    border-radius: 4px;
+    color: var(--sw-accent-bright);
+    background: var(--sw-accent-soft);
+}
+.sw-place-tnow { background: color-mix(in srgb,var(--place-good) 11%,var(--place-paper)); color: var(--place-good); }
+.sw-place-tpast { color: var(--place-quiet); background: var(--sw-surface-2); }
+.sw-place-past { border-top: 1px solid var(--sw-line); margin-top: 5px; padding-top: 3px; }
+.sw-place-past .sw-place-note { padding-block: 7px; }
+.sw-place-past .sw-place-note::before { width: 6px; height: 6px; left: -3px; top: 15px; background: var(--sw-line-strong); box-shadow: none; }
+.sw-place-past .sw-place-note:not(:last-of-type)::after { top: 26px; bottom: -6px; }
+.sw-place-pages { display: flex; align-items: center; justify-content: center; gap: 12px; margin-top: 18px; }
+
+.sw-place-blankwrap, .sw-place-zerowrap { display: grid; align-items: center; }
+.sw-place-blankwrap { justify-content: center; background: linear-gradient(var(--place-satin),transparent); }
+.sw-place-blank { padding: 5% 20px; text-align: center; }
+.sw-place-blank h2 { font: 700 1.5em/1.45 var(--sw-heading-font); letter-spacing: .1em; color: var(--sw-text); }
+.sw-place-blank p { max-width: 28em; color: var(--place-muted); line-height: 1.9; margin: 12px auto 21px; }
+.sw-place-blank > small { margin: -4px auto 23px; display: block; color: var(--place-good); }
+.sw-place-emptyicon { display: flex; align-items: center; justify-content: center; gap: 16px; color: var(--sw-accent-bright); font-size: 2.4em; margin-bottom: 15px; }
+.sw-place-emptyicon::before, .sw-place-emptyicon::after { content: ''; width: 56px; height: 1px; background: var(--sw-line-strong); }
+.sw-place-emptyart { width: min(420px,92%); margin: 0 auto 24px; overflow: hidden; }
+.sw-place-blankPrint svg {
+    width: 106%;
+    transform: translateX(-5%);
+    mask-image: linear-gradient(90deg,transparent,#000 20% 70%,transparent 83%),
+                linear-gradient(0deg,transparent,#000 15% 88%,transparent);
+    mask-composite: intersect;
+}
+.sw-place-blankPrint image { transform-box: view-box; transform-origin: 0 0; transform: translate(-9px,10px) scale(.86); }
+
+/* 收录规则和原文核对共用弹窗，修改仍由档案编辑器处理。 */
+#tiandao_places_dialog {
+    position: fixed;
+    inset: 0;
+    width: min(498px,94vw);
+    max-height: 86dvh;
+    margin: auto;
+    padding: 0;
+    border: 1px solid var(--sw-line-strong);
+    border-radius: var(--sw-card-radius);
+    box-shadow: var(--sw-shell-shadow);
+    color: var(--sw-text);
+    background: var(--place-paper);
+    font: inherit;
+    overflow-wrap: anywhere;
+}
+#tiandao_places_dialog[open] { display: flex; flex-direction: column; }
+#tiandao_places_dialog::backdrop { background: #150d1a70; }
+.sw-place-dialogbar {
+    display: flex;
+    flex: none;
+    align-items: center;
+    justify-content: space-between;
+    padding: 4px 9px 4px 20px;
+    border-bottom: 1px solid var(--sw-line);
+    color: var(--sw-accent-bright);
+    font-size: 1.1em;
+}
+.sw-place-dialogbar .sw-place-close { width: 44px; min-height: 44px; font-size: 1.4em; }
+.sw-place-dialogbody { overflow: auto; overscroll-behavior: contain; padding: 14px 20px 20px; }
+.sw-place-dialogbody :is(h3,p,.sw-place-notehead) { margin: 10px 0; }
+.sw-place-dialogbody > :first-child { margin-top: 0; }
+.sw-place-dialogbody p { line-height: 1.8; }
+.sw-place-dialogbody blockquote {
+    margin: 10px 0;
+    padding: 12px 16px;
+    border-inline-start: 3px solid var(--sw-line-strong);
+    background: var(--place-satin);
+    color: var(--sw-text-soft);
+    white-space: pre-wrap;
+}
+#tiandao_places_dialog .sw-record-actions > button { width: 44px; height: 44px; }
+#tiandao_places_dialog .sw-record-fields input { display: block; padding: 6px 10px; cursor: text; border: 1px solid var(--sw-line); }
+#tiandao_places_dialog .sw-record-fields button { padding-inline: 14px; border: 1px solid var(--sw-line-strong); }
+#tiandao_places_dialog [data-archive-action=save] { color: var(--sw-accent-fg); background: var(--place-active); }
+
+@container sw-places (max-width: 875px) {
+    #tiandao_places_panel > header { gap: 6px 10px; padding: 9px 15px; }
+    .sw-place-searchbox { flex: 1 1 190px; }
+    .sw-place-title { font-size: 1.2em; gap: 5px; }
+    .sw-place-spread { grid-template-columns: 36% minmax(0,1fr); }
+    .sw-place-directory { padding-inline: 9px; }
+    .sw-place-placeBanner { padding: 14px 17px; }
+    .sw-place-intro .sw-place-stamp { font-size: .81em; }
+    .sw-place-history { padding-inline: 17px; }
+}
+
+/* 窄屏按当前阅读状态切换视图，目录保留原滚动位置和折叠状态。 */
+@container sw-places (max-width: 705px) {
+    .sw-place-spread { display: block; }
+    .sw-place-reader, .sw-place-directory { height: 100%; }
+    .sw-place-reader, .sw-places[data-open=true] .sw-place-directory,
+    #tiandao_places_panel[data-open=true] > header { display: none; }
+    .sw-places[data-open=true] .sw-place-reader { display: flex; }
+    .sw-place-mobileNav {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 5px;
+        min-height: 49px;
+        border-bottom: 1px solid var(--sw-line);
+        padding: 0 8px 0 4px;
+    }
+    .sw-place-step { display: flex; align-items: center; gap: 4px; }
+    .sw-place-step span { min-width: 49px; text-align: center; color: var(--place-quiet); font: 500 .91em/1.5 var(--sw-theme-font); font-variant-numeric: tabular-nums; }
+    .sw-place-step button { min-width: 40px; min-height: 44px; color: var(--sw-accent-bright); }
+    .sw-places .sw-place-goBack { font-size: 1.02em; font-weight: 600; min-height: 44px; gap: 4px; color: var(--sw-accent-bright); }
+
+    #tiandao_places_panel > header {
+        display: grid;
+        grid-template-columns: minmax(0, 1fr) auto auto;
+        gap: 3px 7px;
+        padding: 6px 12px;
+    }
+    .sw-place-documentName { grid-column: 1; gap: 9px; }
+    .sw-place-title { font-size: 1.12em; gap: 6px; }
+    #tiandao_places_total { font-size: .84em; }
+    .sw-place-progress { grid-column: 2; max-width: 49cqw; margin: 0; gap: 4px; font-size: .81em; justify-self: end; }
+    #tiandao_places_help { grid-column: 3; grid-row: 1; margin: 0 -5px 0 0; width: 34px; }
+    #tiandao_places_panel:not([data-size=one]) > header {
+        position: relative;
+        isolation: isolate;
+        grid-template-columns: fit-content(48%) minmax(32px,1fr) auto;
+        grid-template-rows: auto auto auto;
+        gap: 0 5px;
+        padding: 9px 12px 11px;
+        background: linear-gradient(110deg,var(--place-paper) 40%,var(--place-wash));
+    }
+    .sw-place-headPrint {
+        position: absolute;
+        display: block;
+        inset: 0 0 auto auto;
+        width: min(52%,214px);
+        height: min(77px, 5.45em);
+        z-index: -1;
+        mask-image: linear-gradient(90deg, transparent, #000 34%);
+    }
+    .sw-places:not([data-size=one]) .sw-place-title { font-size: 1.26em; gap: 0; }
+    .sw-places:not([data-size=one]) .sw-place-title .sw-place-ico { display: none; }
+    .sw-places:not([data-size=one]) .sw-place-documentName { grid-row: 1; flex-wrap: wrap; row-gap: 0; }
+    .sw-places:not([data-size=one]) #tiandao_places_help { grid-column: 2; width: 32px; min-height: 36px; justify-self: start; margin: 0; }
+    .sw-places:not([data-size=one]) .sw-place-progress {
+        grid-row: 2;
+        grid-column: 1/-1;
+        max-width: max(54%, 100% - 185px);
+        justify-self: start;
+        padding-bottom: 11px;
+        font-size: .84em;
+        line-height: 1.65;
+    }
+    .sw-place-searchbox { grid-column: 1/3; grid-row: 3; }
+    .sw-places header:has(#tiandao_places_regions[hidden]) .sw-place-searchbox { grid-column: 1/-1; }
+    #tiandao_places_regions { grid-column: 3; grid-row: 3; width: max(94px,5em); }
+    #tiandao_places_search, #tiandao_places_region { min-height: 40px; }
+    #tiandao_places_search { font-size: .96em; padding-inline: 29px 25px; }
+    .sw-place-searchbox > .sw-place-ico { left: 8px; }
+    #tiandao_places_region { padding-inline: 4px; font-size: .86em; }
+    .sw-place-directory { padding: 0 12px 20px; border-right: 0; background: var(--place-paper); }
+    .sw-place-tree > summary { background: var(--place-paper); }
+    .sw-places .sw-place-leaf { padding: 8px; gap: 6px; min-height: 46px; }
+    .sw-place-leaf .sw-place-ico { display: block; width: 1em; color: var(--sw-accent-bright); }
+    .sw-place-leafName b { font-size: 1.13em; }
+    .sw-place-leaf[aria-current=true] { box-shadow: none; background: transparent; color: var(--sw-text); }
+    .sw-place-leaf[aria-current=true] small { color: var(--place-quiet); }
+    .sw-place-leaf:focus-visible { background: var(--place-satin); }
+    .sw-places[data-size=few] .sw-place-leaf { display: grid; grid-template-columns: minmax(0,1fr) auto auto; gap: 3px 7px; }
+    .sw-places[data-size=few] .sw-place-leaf .sw-place-ico { grid-column: 3; }
+    .sw-places[data-size=few] .sw-place-snippet { display: block; grid-column: 1/-1; text-wrap: balance; color: var(--sw-text-soft); font-size: .97em; line-height: 1.67; }
+    .sw-places[data-size=few] .sw-place-tree summary { min-height: 47px; }
+
+    .sw-place-placeBanner, .sw-places[data-size=one] .sw-place-placeBanner { min-height: 125px; padding: 12px 15px; }
+    .sw-place-intro { max-width: 53%; }
+    .sw-places[data-size=one] .sw-place-intro { margin-left: 0; }
+    .sw-place-cover { mask-image: linear-gradient(90deg,transparent 9%,#000 36%); }
+    .sw-place-intro .sw-place-stamp { font-size: .82em; margin-top: 2px; }
+    .sw-place-intro h2 { font-size: 1.74em; }
+    .sw-place-intro small { font-size: .89em; }
+    .sw-place-wideName .sw-place-intro { max-width: 70%; }
+    .sw-place-wideName h2 { font-size: 1.36em; line-height: 1.48; letter-spacing: 0; }
+    .sw-place-wideName .sw-place-cover { width: 37%; mask-image: linear-gradient(90deg,transparent 20%,#000 45%); }
+    .sw-place-history { padding: 12px 14px 20px; }
+    .sw-place-note { padding-left: 16px; gap: 4px; }
+    .sw-place-notehead { gap: 3px 9px; }
+    .sw-place-tag { font-size: .83em; }
+    .sw-place-pages { margin-top: 10px; }
+    .sw-place-zerowrap .sw-place-blank { padding-block: 20px; }
+}
+@container sw-places (max-width: 410px) {
+    .sw-place-cover svg { transform-origin: right center; transform: scale(1.1); }
+    .sw-place-cover svg[preserveAspectRatio^="xMaxYMax"] { transform-origin: right bottom; }
+    .sw-place-wideName .sw-place-cover svg { transform: scale(1.19); }
+}
+@container sw-places (max-width: 360px) {
+    .sw-place-directory { padding-inline: 9px; }
+    .sw-place-twig { padding-left: 1px; }
+    .sw-place-parent { font-size: .85em; }
+    .sw-place-leafName b { font-size: 1.07em; }
+    .sw-places .sw-place-leaf { gap: 4px; padding-inline: 7px 4px; }
+    #tiandao_places_search { padding-inline: 27px 22px; font-size: .9em; }
+    #tiandao_places_regions { width: max(82px,5em); }
+    .sw-places:not([data-size=one]) .sw-place-title { font-size: 1.15em; }
+    .sw-place-headPrint { width: 46%; }
+    .sw-places[data-size=one] :is(.sw-place-title, .sw-place-progress) .sw-place-ico { display: none; }
+    .sw-place-intro .sw-place-stamp { font-size: .79em; }
+    .sw-place-history { padding-inline: 12px; }
+    .sw-place-wideName h2 { font-size: 1.22em; }
+    .sw-place-wideName .sw-place-intro { max-width: 72%; }
+}
+@container sw-places (max-width: 340px) {
+    .sw-place-cover svg { transform: scale(1.18); }
+    .sw-place-cover { mask-image: linear-gradient(90deg,transparent 18%,#000 41%); }
+    #tiandao_places_search::placeholder { font-size: min(1em, 5cqw); }
+}
+@container sw-places (max-height: 315px) {
+    #tiandao_places_panel > header { max-height: 56cqh; overflow: auto; }
+    .sw-place-emptyart { width: min(78%,55cqh); margin-bottom: 8px; }
+}
+@media (max-width: 600px) {
+    .tiandao-card-body:has(> #tiandao_tab_archive_content:not([hidden]) #tiandao_places_panel:not([hidden])) { padding: 8px 7px; }
+    #tiandao_tab_archive_content:has(#tiandao_places_panel:not([hidden])) .tiandao-bookmark {
+        flex: 1;
+        min-width: 0;
+        margin-inline: 0;
+        padding: 8px 1px;
+        font-size: min(.96em,4.1vw);
+        letter-spacing: 0;
+        white-space: nowrap;
+    }
+    #tiandao_tab_archive_content #tiandao_places_panel { --place-size: 14px; }
+    .sw-places button { min-height: 40px; }
+}
