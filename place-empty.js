@@ -1,3 +1,4 @@
+import { renderArchiveEmpty } from './archive-view-ui.js';
 import { renderArchiveTrim } from './character-empty.js';
 
 const repeat = (n, fn) => Array.from({ length: n }, (_, i) => fn(i)).join('');
@@ -6,30 +7,19 @@ function cornerDefs(theme) {
     const { edge, motif } = renderArchiveTrim(theme, {
         mark: '<use href="#sw-at-mark"/>',
         trim: 'url(#sw-at-gold)',
-        inset: theme === 'moonveil',
     });
     return (`<g id="sw-at-mark">${motif}</g><g id="sw-at-edge" stroke-linecap="round" stroke-linejoin="round">${edge}</g>`)
         .replaceAll('sw-meet-metal', 'sw-at-gold').replaceAll('sw-meet-purpleR', 'sw-at-lilac');
 }
 
-const flare = '<svg aria-hidden="true" viewBox="0 0 106 20"><path d="M4 10H82M55 10L70 6M60 10L75 14" stroke="currentColor" fill="none"/><path d="M1 10 5 8 9 10 5 12ZM76 10 82 7 88 10 82 13ZM95 1Q96 9 105 10 96 11 95 19 94 11 85 10 94 9 95 1Z" fill="currentColor"/></svg>';
-const corners = ['tl', 'tr', 'bl', 'br'].map(pos =>
-    `<svg aria-hidden="true" focusable="false" class="sw-at-corner at-${pos}" viewBox="0 0 140 120"><use href="#sw-at-edge"/></svg>`).join('');
-
-export function renderPlaceEmpty(enabled, progress, art, help) {
-    const title = enabled ? '还没有地点记录' : '地点档案尚未开启';
-    const copy = enabled
-        ? '<span>公开正文里有据可查的场所变化、重要事件、</span><span>人生里程碑和重要约定，会归到发生地点。</span><span>日常进出不会生成档案。</span>'
-        : '<span>在<strong>「设置 → 运行」</strong>里打开</span><span><strong>「启用世界档案 · 地点」</strong>，</span><span>从下一次归档开始记录。</span>';
-    const status = enabled ? `<small role="status"><span>${progress.replaceAll('（', '</span><span>（')}</span></small>` : '';
-    return `<div class="sw-place-blankwrap"><section class="sw-place-blank">
-        <div class="sw-place-art sw-place-emptyart" aria-hidden="true">${art}</div>
-        <div class="sw-at-copy">
-            <h2>${flare}<span>${title}</span>${flare}</h2>
-            <p>${copy}</p>${status}
-            <div>${help}</div>
-        </div>${corners}
-    </section></div>`;
+export function renderPlaceEmpty(enabled, progress, art) {
+    const status = enabled && progress
+        ? `<small role="status"><span>${progress.replaceAll('（', '</span><span>（')}</span></small>` : '';
+    return renderArchiveEmpty({
+        subject: '地点', className: 'sw-place-blankwrap', art, corner: 'sw-at-edge',
+        description: '各地的变迁、要事与约定', disabledSetting: !enabled && '地点档案',
+        status, helpId: 'tiandao_places_dialog', helpAttrs: ' data-place-action="rules"',
+    });
 }
 
 // Only the theme changes the map. Reuse its markup across progress updates.

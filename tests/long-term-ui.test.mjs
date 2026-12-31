@@ -331,9 +331,25 @@ test('the opt-in place panel, preview and generation see only saved notes from t
     h.switchTo({ ...fixture(), chatId: 'next' });
     h.api.renderPlaceArchive();
     assert.equal(ui.node('search').value, '');
-    assert.match(ui.html(), /地点档案尚未开启/);
+    assert.match(ui.html(), /尚未收录地点[\s\S]*在「设置 → 运行」中开启地点档案后，[\s\S]*地点如何收录/);
     assert.doesNotMatch(ui.html(), /白鹭渡|旧事/);
     assert.equal(external.mock.callCount(), 0);
+});
+
+test('地点空页只在实际聊天里显示检查进度，欢迎语不算待检查轮次', () => {
+    const h = harness(1), ui = placeDOM(h);
+    h.settings.placeMemory = true;
+    const home = { ...fixture(), getCurrentChatId: () => undefined, chat: [{ is_user: false, mes: '欢迎使用酒馆' }] };
+    h.switchTo(home);
+    h.api.renderPlaceArchive();
+    assert.match(ui.html(), /尚未收录地点[\s\S]*各地的变迁、要事与约定。[\s\S]*地点如何收录/);
+    assert.doesNotMatch(ui.html(), /role="status"|地点待检查/);
+    h.switchTo(fixture(1));
+    h.api.renderPlaceArchive();
+    assert.match(ui.html(), /role="status"[\s\S]*地点待检查/);
+    h.switchTo(home);
+    h.api.renderPlaceArchive();
+    assert.doesNotMatch(ui.html(), /role="status"|地点待检查/);
 });
 
 test('地点检查进度与选中地点最近记录分开，空结果、缺项、失败和等待下次发送可区分', () => {

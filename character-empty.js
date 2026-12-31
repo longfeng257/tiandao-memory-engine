@@ -116,15 +116,15 @@ const corner =
     star(27, 27, 6) +
     star(69, 29, 3) +
     star(52, 47, 2);
-// 人物与势力共用页角图案。各插画传入自己的 SVG 引用，切换档案时互不依赖。
-export function renderArchiveTrim(k, { mark = use('motif'), trim = metal, inset = false } = {}) {
-    return { motif: k === 'emerald' ? peacock(trim) : accents[k], edge: edging(k, mark, trim, inset) };
+// 人物、地点与势力共用页角图案。各插画传入自己的 SVG 引用，切换档案时互不依赖。
+export function renderArchiveTrim(k, { mark = use('motif'), trim = metal } = {}) {
+    return { motif: k === 'emerald' ? peacock(trim) : accents[k], edge: edging(k, mark, trim) };
 }
 
-function edging(k, mark, trim, inset) {
+function edging(k, mark, trim) {
     if (k === 'grimoire') return corner;
     let tracer = pen('M5 95V5H133M14 52V14H78M5 55Q34 55 36 35Q39 7 88 5', rim, 1) + dot(5, 96, 1.8, rim) + dot(133, 5, 1.8, rim);
-    let detail = (inset ? at(30, 31, 0.68, -18, mark) : at(27, 27, 0.82, -24, mark)) + star(57, 27, 5) + star(32, 55, 3.5);
+    let detail = (k === 'moonveil' ? at(30, 31, 0.68, -18, mark) : at(27, 27, 0.82, -24, mark)) + star(57, 27, 5) + star(32, 55, 3.5);
     if (k === 'emerald') {
         tracer = pen('M4 103V30H17V17H30V4H133M11 92V38H24V24H38V11H91M17 70V47H33V33H47V17H72', rim, 1.5);
         detail = at(26, 26, 0.82, -45, mark) + jewel(59, 15, 0.46, trim);
@@ -500,11 +500,7 @@ export function renderEncounterArt(theme) {
         pool(0, 93, 75, 36, 'url(#sw-meet-softSun)', 0.73) +
         star(0, 97, 8, milk) +
         star(-50, 64, 4, milk);
-    const art = `<svg aria-hidden="true" focusable="false" class="sw-character-empty-art" viewBox="-320 -222 640 390" xmlns="http://www.w3.org/2000/svg">
+    return `<svg aria-hidden="true" focusable="false" class="sw-character-empty-art" viewBox="-320 -222 640 390" xmlns="http://www.w3.org/2000/svg">
 ${defs}<g stroke-linejoin="round" stroke-linecap="round">${dust}${land}${outline}${people}${bough}${ornaments(key, beam)}${book}
 <g class="sw-meet-petals">${petals}</g><g class="sw-meet-glint">${star(116, -98, 7, milk)}${star(-96, -143, 7, milk)}${star(-169, 42, 6, milk)}${star(125, 58, 6, milk)}</g></g></svg>`;
-    const corners = ['tl', 'tr', 'bl', 'br']
-        .map((pos) => `<svg aria-hidden="true" focusable="false" class="sw-meet-corner sw-meet-${pos}" viewBox="0 0 140 120">${use('corner')}</svg>`)
-        .join('');
-    return art + corners;
 }

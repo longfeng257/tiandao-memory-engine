@@ -10,6 +10,7 @@ import { characterKnowledge } from '../character-memory.js';
 import { buildCharacterPlans } from '../character-plans.js';
 import { canCheckTodo, setTodoCompletion, todoForViewer, todoStatus } from '../todo-memory.js';
 import * as characterArchiveView from '../character-archive.js';
+import { bindMvuReader } from '../mvu-reader.js';
 import * as cleanup from '../memory-cleanup.js';
 import * as recovery from "../recovery-store.js";
 import * as history from "../history-builder.js";
@@ -94,7 +95,7 @@ function harness({ renderTimeline = false, nativeSync = false, events = false } 
     };
     installStorage(current);
     const scope = vm.createContext({
-        buildLedgerOverview, ...characterArchiveView, characterExperiences, characterKnowledge, buildCharacterPlans,
+        buildLedgerOverview, ...characterArchiveView, bindMvuReader, characterExperiences, characterKnowledge, buildCharacterPlans,
         canCheckTodo, setTodoCompletion, todoForViewer, todoStatus,
         ...cleanup, ...engine, ...recovery, ...history, ...hostPrompt, ...stateProtocol, ...hostPersistence, ...visibility, ...bridge, ...memoryBackup, ...longTermMemory, ...factVectors, ...roleplayContext, ...archiveIndexCache, ...archiveRecords, ...liveArchive, ...world, ...evidence, createSummaryTaskGate, createDebouncedTask,
         window: {}, SillyTavern: { getContext: () => current },
@@ -117,9 +118,10 @@ function harness({ renderTimeline = false, nativeSync = false, events = false } 
     scope.nativeSync = nativeSync; scope.registerEvents = events;
     vm.runInContext(source + '\nconst nativeSyncHidden = syncHiddenMessagesState; updateFloatingWidgetUI = () => { if (renderTimeline) renderStoryTimeline(); }; renderRecoveryPoints = () => {}; if (!renderTimeline) renderStoryTimeline = () => {}; if (!nativeSync) syncHiddenMessagesState = () => {}; updateStatusBar = text => messages.push(text); globalThis.api = { scanChatHistory, organizeStoryMemory, runStoryResummarize, resummarizeStoryRange, getPendingBacklog, buildResummarizePlan, resummarizeRoundInPlace, refreshLedgerFromLatestL0, enqueueLiveStateUpdates, enqueuePendingAiTurns, processSingleAiTurn, refreshPromptInjection, retryPendingSummarySave, retryHierarchyMerges, getPendingSummarySave, recoverPendingSummaries, renderStoryRecoveryState, invalidateActiveSummaryWork, syncLegacyHidden: nativeSyncHidden, saveChatMemory, registerMemoryEvents, flushVisibility: () => visibilitySaveQueue, getCachedRoundIndex, interceptor: globalThis.tiandaoMemoryInterceptor, requestSummaryTaskStop, checkpointBeforeChange, importMemoryJsonFile, restoreSelectedRecovery, buildTimelineHtml, buildLedgerHtml, getLedgerFreshness, invalidateRoundIndexCache, updateTodoCompletion, deleteLedgerItem, memoryOperationBusy, clearCurrentChatMemory, saveStoryEntry: window.tiandaoSaveStoryEntry, preview: () => lastInjectionPreview, setScope: value => {storyMemoryScope=value}, setSearch: value => {storySearchQuery=value} }; if (registerEvents) registerMemoryEvents();', scope);
     vm.runInContext('Object.assign(api, { bindCleanupPanel, cleanup: () => cleanupPreview, selectLedgerCharacter, reorganizeCurrentRoundState, saveCurrentWidgetScroll, restoreCurrentWidgetScroll, captureLedgerDisclosureState });', scope);
+    vm.runInContext('Object.assign(api, { bindWorldArchiveUI, refreshMvu: () => refreshMvuReader() });', scope);
     vm.runInContext('api.resummarizeStoryEntry = window.tiandaoResummarizeStoryEntry;', scope);
     return { api: scope.api, nodes, readers, messages, setConfirm: callback => { confirmFn = callback; },
-        current: () => current, switchTo: value => { installStorage(value); current = value; }, document: scope.document,
+        current: () => current, switchTo: value => { installStorage(value); current = value; }, document: scope.document, window: scope.window,
         persist: value => persisted.set(contextKey(current), structuredClone(value || current.chatMetadata)),
         emit: (name, ...args) => eventSource.emit(name, ...args), nativeSaves: () => nativeSaves, swipeRefreshes: () => swipeRefreshes,
         persistedChat: () => persistedChats.get(contextKey(current)),
@@ -1999,6 +2001,44 @@ test('director can complete and undo another character’s task across a snapsho
     assert.match(overview(), /0 未完成[\s\S]*R1 → R3变化 · 1[\s\S]*私下见面[\s\S]*已完成/);
     await h.api.updateTodoCompletion('secret', false);
     assert.match(overview(), /1 未完成[\s\S]*R1 → R3待办无变化/);
+});
+
+test('MVU hides on the welcome screen and follows active chats even before any characters are archived', () => {
+    const h = harness(), reads = [];
+    h.window.TavernHelper = { getVariables({ message_id }) { reads.push(message_id); } };
+    const status = {}, control = { addEventListener() {} };
+    const panel = { open: false, addEventListener() {}, querySelector(selector) {
+        if (selector === '[role="status"]') return status;
+        if (selector === '.tiandao-char-variable-list') return { replaceChildren() {} };
+        return control;
+    } };
+    h.nodes.set('tiandao_mvu_reader', panel);
+    h.api.bindWorldArchiveUI();
+
+    const home = makeContext('');
+    home.chatMetadata.tiandao_memory.stateLedger.characters = {};
+    home.chat = [{ is_user: false, mes: '欢迎使用酒馆' }];
+    h.switchTo(home);
+    h.api.refreshMvu();
+    assert.equal(panel.hidden, true);
+
+    const chat = makeContext(0);
+    chat.chatMetadata.tiandao_memory.stateLedger.characters = {};
+    chat.chat = [];
+    h.switchTo(chat);
+    h.api.refreshMvu();
+    assert.equal(panel.hidden, false);
+    chat.chat.push({ is_user: false, mes: '初次见面' });
+    panel.open = true;
+    h.api.refreshMvu();
+    assert.deepEqual(reads, [0]);
+
+    h.switchTo(home);
+    h.api.refreshMvu();
+    assert.equal(panel.hidden, true);
+    assert.equal(panel.open, false);
+    assert.equal(status.textContent, '');
+    assert.deepEqual(reads, [0]);
 });
 
 test('ledger directory keeps a single selection across refresh and resets on chat switch', () => {

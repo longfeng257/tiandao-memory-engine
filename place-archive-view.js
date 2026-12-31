@@ -15,7 +15,6 @@ const icons = {
     next: '<path d="m10 5 7 7-7 7"/>',
     down: '<path d="m5 9 7 7 7-7"/>',
     search: '<circle cx="10" cy="10" r="7"/><path d="m15 15 6 6"/>',
-    book: '<path d="M12 5Q7 2 2 4v15q5-2 10 1 5-3 10-1V4q-5-2-10 1v15"/>',
     more: '<circle cx="5" cy="12" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/>',
 };
 const icon = name => `<svg class="sw-place-ico" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">${icons[name]}</svg>`;
@@ -129,11 +128,6 @@ function navigation(position, count) {
     return `<div class="sw-place-mobileNav">${button('return', icon('back') + '地点目录', '返回地点目录', 'goBack')}${steps}</div>`;
 }
 
-function emptyView(enabled, progress, art) {
-    const help = button('rules', icon('book') + '收录规则' + icon('next'), '地点收录规范', 'outline', '', 'aria-haspopup="dialog"');
-    return renderPlaceEmpty(enabled, escape(progress), art, help);
-}
-
 const noMatches = `<div class="sw-place-zerowrap"><div class="sw-place-blank">
     <div class="sw-place-emptyicon">${icon('search')}</div><h2>没有匹配的地点</h2>
     <p>换个地名、别名、人物或事件关键词试试。</p>${button('reset', '清除筛选', '清除筛选', 'primary')}</div></div>`;
@@ -164,7 +158,7 @@ export function createPlaceArchiveView(panel, { scopeOf, keyOf, actions, refresh
     const node = id => panel.ownerDocument.getElementById('tiandao_places_' + id);
     const input = node('search'), region = node('region'), list = node('list'), dialog = node('dialog');
     const find = name => list.querySelector('.sw-place-' + name);
-    let scope, theme, model, selected, page = 0, returnY = 0;
+    let scope, theme, model, selected, placeEnabled, page = 0, returnY = 0;
     let previousHtml, previousRegionOptions, dialogKey, records = new Map();
 
     function closeDialog() {
@@ -185,7 +179,7 @@ export function createPlaceArchiveView(panel, { scopeOf, keyOf, actions, refresh
         if (next === theme) return;
         theme = next;
         const art = ornament(theme, panel.dataset.size === 'empty');
-        for (const slot of panel.querySelectorAll('.sw-place-art:not(:empty)')) slot.innerHTML = art;
+        for (const slot of panel.querySelectorAll('.sw-place-art:not(:empty), .sw-empty-art')) slot.innerHTML = art;
     }
 
     function header(count, progress, art) {
@@ -254,6 +248,7 @@ export function createPlaceArchiveView(panel, { scopeOf, keyOf, actions, refresh
             reset();
             scope = chat;
         }
+        placeEnabled = enabled;
         setTheme(skin);
         const next = directoryModel(atlas, fold(input.value), region.value);
         const filtering = next.query !== model?.query || next.region !== model?.region;
@@ -269,7 +264,7 @@ export function createPlaceArchiveView(panel, { scopeOf, keyOf, actions, refresh
         header(atlas.places.length, progress, art);
         records.clear();
         const html = entry ? reader(atlas, entry, position, art)
-            : atlas.places.length ? noMatches : emptyView(enabled, progress, art);
+            : atlas.places.length ? noMatches : renderPlaceEmpty(enabled, escape(progress), art);
         if (dialogKey && !records.has(dialogKey)) closeDialog();
         if (html === previousHtml) return;
         previousHtml = html;
@@ -348,7 +343,13 @@ export function createPlaceArchiveView(panel, { scopeOf, keyOf, actions, refresh
         if (scope !== scopeOf()) return refresh();
         const { placeAction: action, placeValue: value, archiveKey } = trigger.dataset;
         switch (action) {
-            case 'rules': showDialog('地点收录规范', rules); break;
+            case 'rules': {
+                const empty = panel.dataset.size === 'empty';
+                const hint = empty && !placeEnabled
+                    ? '<p>地点档案尚未开启。在「设置 → 运行」中打开<strong>「启用世界档案 · 地点」</strong>，下次归档时开始收录。</p>' : '';
+                showDialog(empty ? '地点如何收录' : '地点收录规范', hint + rules);
+                break;
+            }
             case 'source': {
                 const record = records.get(archiveKey);
                 if (record) showDialog('记录详情', evidence(record, actions), archiveKey);

@@ -1,3 +1,4 @@
+import { renderArchiveEmpty } from './archive-view-ui.js';
 import { renderArchiveTrim } from './character-empty.js';
 
 // 势力空页的矢量插画。色彩跟随当前主题，图形只引用本页的定义。
@@ -736,7 +737,6 @@ function renderFactionArt(key) {
     const { motif, edge } = renderArchiveTrim(key, {
         mark: '<use href="#sw-flag-' + mark + '"/>',
         trim: gilt,
-        inset: key === 'moonveil',
     });
     const defs = (key === 'moonveil' ? '' : group(mark, motif)) + group('edge', g(edge, 'stroke-linecap="round" stroke-linejoin="round"')) + themes[key];
     return (
@@ -763,22 +763,11 @@ let cached;
 export function renderFactionEmpty(theme, enabled) {
     const key = Object.hasOwn(themes, theme) ? theme : 'rose';
     if (cached?.key === key && cached.enabled === enabled) return cached.html;
-    const html = `<section class="sw-flag-empty" aria-labelledby="sw-flag-title">
-        ${renderFactionArt(key)}
-        <div class="sw-flag-copy">
-            <h2 id="sw-flag-title">
-                <svg aria-hidden="true" viewBox="0 0 115 24"><g id="sw-flag-ornament"><path d="M6 12H92M58 12Q74 12 84 6M64 12Q78 12 89 18" stroke="currentColor" fill="none"/><path d="M0 12l6-2 6 2-6 2Zm72-2Q78 2 91 4Q84 10 72 10m5 4q9 8 18 5-7-5-18-5m19-2 9-3 3-7 2 7 5 3-5 3-2 7-3-7Z"/></g></svg>
-                <span>暂无势力记录</span>
-                <svg aria-hidden="true" viewBox="0 0 115 24"><use href="#sw-flag-ornament"/></svg>
-            </h2>
-            <p aria-live="polite">${enabled ? '有新进展时会显示在这里。' : '开启脉络记录后，从新归档开始收录。'}</p>
-            <button class="sw-flag-help" type="button" aria-haspopup="dialog" aria-controls="sw-flag-guide">
-                <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M12 6Q7 3 2 5V19Q7 17 12 20Q17 17 22 19V5Q17 3 12 6V20"/></svg>
-                <span>势力如何收录</span>
-                <svg aria-hidden="true" viewBox="0 0 24 24"><path d="m9 5 7 7-7 7"/></svg>
-            </button>
-        </div>
-        <dialog id="sw-flag-guide" class="sw-flag-dialog" aria-labelledby="sw-flag-guide-title">
+    const html = renderArchiveEmpty({
+        subject: '势力', className: 'sw-flag-empty', art: renderFactionArt(key), corner: 'sw-flag-edge',
+        description: '势力的成员、驻地与关系变化', disabledSetting: !enabled && '剧情脉络',
+        helpId: 'sw-flag-guide',
+        dialog: `<dialog id="sw-flag-guide" class="sw-flag-dialog" aria-labelledby="sw-flag-guide-title">
             <header>
                 <span aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M5 22V3m0 1c4-4 10 4 16 0v11c-6 4-12-4-16 0M3 22h4"/><path d="m13 8 1 2 2 1-2 1-1 2-1-2-2-1 2-1Z" fill="currentColor" stroke="none"/></svg></span>
                 <h4 id="sw-flag-guide-title">势力如何收录</h4>
@@ -790,12 +779,8 @@ export function renderFactionEmpty(theme, enabled) {
             <p>比如，青山盟向云川阁提出结盟。云川阁表态前，档案里只会记下青山盟的提议。</p>
             <h5>为什么这里还是空的？</h5>
             <p>${enabled ? '如果剧情里只提到了势力的名字，还没有明确的变化，这里就会暂时留空。' : '「剧情脉络」已关闭。可以在「设置 → 运行」中开启。'}</p>
-        </dialog>
-        <svg class="sw-page-corner corner-tl" viewBox="0 0 140 120" aria-hidden="true"><use href="#sw-flag-edge"/></svg>
-        <svg class="sw-page-corner corner-tr" viewBox="0 0 140 120" aria-hidden="true"><use href="#sw-flag-edge"/></svg>
-        <svg class="sw-page-corner corner-bl" viewBox="0 0 140 120" aria-hidden="true"><use href="#sw-flag-edge"/></svg>
-        <svg class="sw-page-corner corner-br" viewBox="0 0 140 120" aria-hidden="true"><use href="#sw-flag-edge"/></svg>
-    </section>`;
+        </dialog>`,
+    });
     cached = { key, enabled, html };
     return html;
 }

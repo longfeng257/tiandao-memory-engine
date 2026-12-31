@@ -38,7 +38,7 @@ test('独立势力空页切换八套主题，图案自包含，收录说明跟�
     assert.equal(new Set(pages).size, themes.length);
     assert.equal(render('__proto__'), pages[0]);
     for (const html of pages) {
-        assert.match(html, /暂无势力记录[\s\S]*有新进展时会显示在这里。/);
+        assert.match(html, /尚未收录势力[\s\S]*随着剧情推进，这里会记录[\s\S]*势力的成员、驻地与关系变化。/);
         assert.match(html, /aria-controls="sw-flag-guide"[\s\S]*势力如何收录[\s\S]*<dialog id="sw-flag-guide"[\s\S]*只提到了势力的名字/);
         assert.doesNotMatch(html, /sw-narrative-tools|0 项|已关闭|<select/);
         const ids = [...html.matchAll(/ id="([^"]+)"/g)].map(match => match[1]);
@@ -46,8 +46,8 @@ test('独立势力空页切换八套主题，图案自包含，收录说明跟�
         for (const [, ref] of html.matchAll(/(?:href="|url\()#([\w-]+)/g)) assert.ok(ids.includes(ref), ref);
     }
     const off = renderNarrativeView({}, { ...options, theme: 'rose', enabled: false });
-    assert.match(off, /开启脉络记录后，从新归档开始收录。[\s\S]*「剧情脉络」已关闭。/);
-    assert.doesNotMatch(off, /有新进展时/);
+    assert.match(off, /在「设置 → 运行」中开启剧情脉络后，[\s\S]*「剧情脉络」已关闭。/);
+    assert.doesNotMatch(off, /随着剧情推进/);
 });
 
 test('势力空页不替换分类视图、搜索结果或已有记录，旧版留存不计入当前记录', () => {

@@ -4870,7 +4870,7 @@ function renderArchiveSection(section, prefix, categories, planningMemory, reset
         list.innerHTML = html;
         if (section === 'factions') {
             const help = document.getElementById('sw-flag-guide');
-            if (help) bindArchiveHelp(list.querySelector('.sw-flag-help'), help);
+            if (help) bindArchiveHelp(list.querySelector('.sw-empty-help'), help);
         }
         narrativeViews.set(list, { scope, html });
     }
@@ -4925,7 +4925,7 @@ function renderPlaceArchive(planningMemory = null) {
         atlas: cachedBuildPlaceAtlas(archive),
         chat: getStateSaveKey(ctx),
         enabled: settings.placeMemory,
-        progress: placeCheckProgress(memory, settings, ctx.chat || []),
+        progress: isActiveChatContext(ctx) ? placeCheckProgress(memory, settings, ctx.chat || []) : '',
         skin: document.documentElement?.dataset.swTheme || 'rose',
     });
 }
@@ -5237,10 +5237,10 @@ async function changeWorldDecision(id, decision) {
 function bindWorldArchiveUI() {
     const mvu = document.getElementById('tiandao_mvu_reader');
     if (mvu) refreshMvuReader = bindMvuReader(mvu, window, () => {
-        const ctx = getSTContext(), chat = ctx.chat;
+        const ctx = getSTContext(), visible = isActiveChatContext(ctx);
+        const chat = visible ? ctx.chat : null;
         const id = chat?.findLastIndex(message => isAiReplyMessage(message, getSettings().includeNativeHidden)) ?? -1;
-        return { scope: getStateSaveKey(ctx), chat, id, message: chat?.[id], swipe: chat?.[id]?.swipe_id,
-            visible: true };
+        return { scope: getStateSaveKey(ctx), chat, id, message: chat?.[id], swipe: chat?.[id]?.swipe_id, visible };
     });
     document.getElementById('tiandao_factions_search')?.addEventListener('input', () => {
         scheduleArchiveSearch('factions', () => renderFactionArchive(null, true));
