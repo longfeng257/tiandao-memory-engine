@@ -144,8 +144,28 @@ test('只读实际原文且逐组验证白名单，拒绝身份、时间、其�
     assert.equal(rows.length, 1);
     const draft = structuredClone(m);
     rows[0].apply(draft);
-    Object.assign(m.stateLedger.characters.林舟, { location: '庭院', locationEvidence: '林舟已走到庭院。', locationRound: 3 });
+    assert.equal(rows[0].evidence, '第 3 轮');
+    Object.assign(m.stateLedger.characters.林舟, { location: '庭院', locationRound: 3 });
     assert.deepEqual(draft, m);
+});
+
+test('账本更正无需引文，拒绝捏造的旧成长引文，地点修改不保留旧句', () => {
+    const m = fixture();
+    m.stateLedger.characters.林舟.locationEvidence = '林舟来到桥头。';
+    const growth = { key: '判断', dimension: 'cognition', state: '先问清缘由' };
+    const batch = source(3, { changes: person({ location: '书房' }) }, { changes: person({ growth: [growth] }) },
+        { changes: person({ growth: [{ ...growth, state: '错误更正', evidence: '从未出现的句子' }] }) });
+    batch.sourceText = '林舟走到书房，决定以后先问清缘由。';
+    const { rows, warnings } = review(m, [batch]);
+    assert.equal(rows.length, 2);
+    assert.equal(warnings.length, 1);
+    assert.match(warnings[0], /旧版引文/);
+    for (const row of rows) row.apply(m);
+    const actor = m.stateLedger.characters.林舟;
+    assert.equal(actor.location, '书房');
+    assert.equal(actor.locationEvidence, undefined);
+    assert.equal(actor.growth[0].state, growth.state);
+    assert.equal(actor.growth[0].evidence, undefined);
 });
 
 test('保护较新历史，允许连续未变化字段，缺段、游标领先、断链时跳过早期状态', () => {

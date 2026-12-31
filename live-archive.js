@@ -199,7 +199,7 @@ export function archiveNoteIdentity(field, note) {
 
 function noteIdentity(field, note) {
     if (field === 'placeNotes') return [note.kind, note.name, note.region, note.parent, note.thread, note.state, note.evidence, note.event];
-    if (field === 'relationNotes') return [note.fromKey || note.from, note.toKey || note.to, note.kind, note.topic, note.status, note.visibility, note.knownBy, note.state, note.evidence];
+    if (field === 'relationNotes') return [note.fromKey || note.from, note.toKey || note.to, note.kind, note.topic, note.status, note.visibility, note.knownBy, note.state, note.time, note.place];
     if (field === 'narrativeNotes') {
         const identity = [note.kind, note.name, note.topic, note.state, note.status, note.evidence];
         if (note.kind === 'consequence') identity.push(note.effect, note.people, note.visibility, note.occurredAt,

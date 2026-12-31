@@ -10,6 +10,7 @@ import { buildLiveArchiveSource, getArchiveReadView } from '../live-archive.js';
 import { createMemoryBackup, parseMemoryBackup } from '../memory-backup.js';
 import { worldStoryRecords } from '../world-story.js';
 import { renderNarrativeView } from '../narrative-view.js';
+import { isTodoActive, isTodoOverdue } from '../todo-memory.js';
 
 const settings = { ...DEFAULT_SETTINGS, sceneMemory: true, narrativeMemory: true, worldMode: 'review',
     autoHideOldMessages: false, enableRetrieval: false, useEmbeddingApi: false, summaryRetryCount: 0,
@@ -230,19 +231,22 @@ test('续写只用经宿主过滤的可见尾句判定转场，旧用户动作�
 test('逐轮离场 41 轮后按别名重逢，备份与 L0 重叠不重复，不凭空补共同经历', () => {
     const memory = createEmptyMemoryData(), lines = [];
     for (let n = 1; n <= 43; n++) {
-        const changes = n === 1 ? { characters: { 阿青: { present: true },
-            阿舟: { present: true, aliases: ['舟哥'], variables: { 体力: 42 }, statusAndAction: '正在斟茶' } } }
+        const changes = n === 1 ? { characters: { 阿青: { present: true, importance: 'core', importanceReason: '长期负责整修渡船' },
+            阿舟: { present: true, aliases: ['舟哥'], importance: 'supporting', importanceReason: '承担后续修船工作',
+                variables: { 体力: 42 }, statusAndAction: '正在斟茶' } } }
             : n === 2 ? { characters: { 阿舟: { present: false } } } : {};
         const text = n === 1 ? '阿青和阿舟一起修船。阿舟正在斟茶。' : n === 2 ? '阿舟离开了。' : '天色渐亮。';
         advance(memory, n, { ...changes, time: '第' + n + '天' }, text);
         lines.push('继续。', text);
     }
     const restored = parseMemoryBackup(JSON.stringify(createMemoryBackup(memory, 'story')), 'story').memory;
-    const meet = () => plan(restored, [...lines, '久别重逢，我又见到舟哥。'], {}, { scopedLedger: true, worldMode: 'off' });
-    assert.match(injected(meet(), 'ledger'), /"体力":42/);
+    const meet = (options = {}) => plan(restored, [...lines, '久别重逢，我又见到舟哥。'], options, { scopedLedger: true, worldMode: 'off' });
+    assert.doesNotMatch(injected(meet(), 'ledger'), /"体力":42/);
+    const asZhou = injected(meet({ roleplayNames: ['舟哥'] }), 'ledger');
+    assert.match(asZhou, /"体力":42/);
     assert.match(injected(meet(), 'reunion'), /上次分别记录在第 2 轮/);
     assert.doesNotMatch(injected(meet(), 'reunion'), /共同经历/);
-    for (const text of [buildNarrativeStoryView(restored), injected(meet(), 'ledger')]) {
+    for (const text of [buildNarrativeStoryView(restored), asZhou]) {
         assert.match(text, /最后记录的行动（第 1 轮）: 正在斟茶/);
         assert.doesNotMatch(text, /当前行动: 正在斟茶/);
     }
@@ -283,8 +287,9 @@ test('插叙保留在历史里，档案、生成与撤回均沿用最新发生�
     assert.ok(!invalid.processed.includes('narrativeNotes'));
 });
 
-test('预算紧张只精简无关离场人物的展示，保留全部变量、剧情线索及诊断明细', () => {
-    const memory = createEmptyMemoryData(), characters = { 阿青: { present: true } };
+test('预算充足或紧张都不展开离场人物的私有变量，保留扮演者变量和剧情线索的诊断明细', () => {
+    const memory = createEmptyMemoryData(), characters = { 阿青: { present: true, importance: 'core',
+        importanceReason: '负责追回铜印', variables: { 银钱: 43, 账目: '账'.repeat(1200) } } };
     for (let n = 1; n <= 30; n++) characters['远客' + n] = { present: false, importance: 'supporting',
         importanceReason: '与商队有持续联系', named: true,
         variables: Object.fromEntries(Array.from({ length: 20 }, (_, i) => ['数值' + i, i+n])) };
@@ -293,13 +298,12 @@ test('预算紧张只精简无关离场人物的展示，保留全部变量、�
     const generate = (contextSize, scopedLedger = false) => plan(memory, ['看一眼。', '铜印遗失。', '铜印下落如何？'],
         { contextSize }, { scopedLedger });
     const compact = generate(8192), expanded = generate(), small = generate(1024), scoped = generate(8192, true);
-    assert.ok(expanded.tokens > compact.budget.inputTargetTokens);
     assert.ok(compact.tokens <= compact.budget.inputTargetTokens);
-    assert.ok(compact.budget.compactTokensSaved > 0);
-    assert.equal(compact.characterCosts.filter(item => item.compact && item.variableTokens).length, 30);
-    assert.equal(compact.characterCosts.length, 31);
-    for (const person of Object.values(characters).slice(1)) assert.ok(injected(compact, 'ledger').includes(JSON.stringify(person.variables)));
+    assert.equal(Object.keys(memory.stateLedger.characters).length, 31);
     for (const result of [compact, expanded, scoped]) {
+        assert.deepEqual(result.characterCosts.filter(item => item.variableTokens).map(item => item.name), ['阿青']);
+        assert.ok(injected(result, 'ledger').includes(JSON.stringify(characters.阿青.variables)));
+        assert.doesNotMatch(injected(result, 'ledger'), /数值0|远客/);
         assert.match(injected(result, 'narrative'), /铜印遗失/);
         assert.ok(injected(result, 'world_director'));
         assert.equal(result.selection.find(item => item.kind === 'narrative').injected, true);
@@ -315,8 +319,8 @@ test('预算紧张只精简无关离场人物的展示，保留全部变量、�
 test('放置、取回、同名异物和漏报交出方只影响对应实物，回滚可还原归属', () => {
     const memory = createEmptyMemoryData();
     const original = { time: '第1天', characters: {
-        阿青: { inventory: ['铜印（甲号）：真品', '铜印（乙号）：备用'] },
-        白衣客: { canonicalName: '沈舟', aliases: ['阿舟'], inventory: [] },
+        阿青: { inventory: ['铜印（甲号）：真品', '铜印（乙号）：备用'], importance: 'core', importanceReason: '长期保管铜印' },
+        白衣客: { canonicalName: '沈舟', aliases: ['阿舟'], inventory: [], importance: 'supporting', importanceReason: '负责接管并转交铜印' },
     }, todosAndPromises: [] };
     const update = (roundNumber, characters) => {
         const next = mergeStateLedger(memory.stateLedger, { characters }, roundNumber);
@@ -457,8 +461,9 @@ for (const [text, time, expected] of [
     for (const ledger of [main, full, independent]) {
         assert.equal(ledger.time, expected);
         const afterDeadline = ['第5天', '第五天'].includes(expected);
-        assert.equal(ledger.todosAndPromises[0].status, afterDeadline ? 'expired' : undefined);
-        assert.equal(ledger.todosAndPromises[1].status, undefined);
+        assert.ok(ledger.todosAndPromises.every(isTodoActive));
+        assert.equal(isTodoOverdue(ledger.todosAndPromises[0], ledger.time), afterDeadline);
+        assert.equal(isTodoOverdue(ledger.todosAndPromises[1], ledger.time), false);
         assert.equal(ledger.characters.阿青.bodyStatus, afterDeadline ? '' : state.characters.阿青.bodyStatus);
         assert.equal(ledger.characters.阿青.variables.银钱, 2);
     }
@@ -476,9 +481,11 @@ test('假设跳时附带的模型过期标记不关闭承诺，真实过期仍�
     const memory = createEmptyMemoryData();
     recordStateLedger(memory, turn(1), delta);
     advance(memory, 2, { time: '第5天' }, '现在是第5天。');
-    assert.equal(memory.stateLedger.todosAndPromises[0].status, 'expired');
+    assert.ok(isTodoActive(memory.stateLedger.todosAndPromises[0]));
+    assert.ok(isTodoOverdue(memory.stateLedger.todosAndPromises[0], memory.stateLedger.time));
     assert.ok(rollbackLiveState(memory, 2));
     assert.equal(memory.stateLedger.todosAndPromises[0].status, undefined);
+    assert.equal(isTodoOverdue(memory.stateLedger.todosAndPromises[0], memory.stateLedger.time), false);
     assert.equal(memory.stateLedger.time, '第3天');
 });
 

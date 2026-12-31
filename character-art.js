@@ -14,16 +14,16 @@ function themeKey(theme) {
     return typeof theme === "string" && Object.hasOwn(palettes, theme) ? theme : "rose";
 }
 
-// Scope gradient IDs to each banner when comparing multiple characters.
+// Hidden cards share the DOM with the active card, so SVG gradient IDs must remain unique.
 // Keep a single template per theme and scope the references on each insertion.
 const templates = new Map();
 const gradientPrefix = "sw-char-art-";
-let bannerCount = 0;
+let portraitCount = 0;
 
 export function renderCharacterArt(theme) {
     const key = themeKey(theme);
     if (!templates.has(key)) templates.set(key, buildCharacterArt(key));
-    return templates.get(key).replaceAll(gradientPrefix, `${gradientPrefix}${++bannerCount}-`);
+    return templates.get(key).replaceAll(gradientPrefix, `${gradientPrefix}${++portraitCount}-`);
 }
 
 function buildCharacterArt(theme) {
@@ -487,5 +487,85 @@ function buildCharacterArt(theme) {
                 ? star(x, y, 4.8, front ? glow : bronze)
                 : dot(x, y, i % 3 === 0 ? 1.8 : 1.22, front ? gold : bronze, "none", 0, 0.7);
         });
-    return `<svg class="botanical" aria-hidden="true" focusable="false" fill="none" stroke-linecap="round" stroke-linejoin="round" viewBox="0 0 340 164"><defs>${defs}</defs>${base}${art}${glints}</svg>`;
+    const sprig = giltStroke("M-8 83C25 47 42 84 54 41S103 53 144-5", 0.95) + rope(-5, 65, 48, 118, 94, -4, 19, 1.8);
+    let echo = "";
+    if (theme === "threadbook") {
+        echo =
+            pen("M-3 54H93M23 61H158M53 66H95", bronze, 1.3, 0.53) +
+            dot(45, 39, 28, "none", bronze, 1.2, 0.33) +
+            pen("M-4 53Q9 27 22 47Q27 36 35 48Q58 13 82 47Q96 33 108 51H42", bronze, 1.5, 0.7) +
+            pen("M-6 55Q12 21 32 53M48 44Q62 27 73 43M89 47Q97 41 101 47M2 73H52M8 79H32", gold, 1.75) +
+            join(6, i =>
+                group(
+                    17 + i * 21,
+                    10 + ((i * 41) % 86),
+                    51 * i,
+                    0.78,
+                    oval(0, 0, 3, 6, i % 3 ? mid : gold, "none", 0, 0.79)
+                )
+            );
+    } else if (theme === "washipaper") {
+        echo =
+            pen("M-5 39H90M8 44H135M-8 87H71M25 92H58", bronze, 1.3, 0.5) +
+            group(13, 1, 88, 0.86, spray(0, 0, 0, 1)) +
+            group(18, 4, 19, 0.79, spray(0, 0, 0, 1, 1)) +
+            leaf(23, 32, 106, 0.84) +
+            join(4, i =>
+                group(24 + i * 24, 24 + ((i * 35) % 80), 40 * i + 50, 0.75, oval(0, 0, 3, 6, i % 2 ? gold : mid))
+            );
+    } else if (theme === "starglass") {
+        echo =
+            rope(2, 87, 63, 110, 107, -10, 18, 1.42) +
+            pen("M-8 33Q68 81 112 11Q139 49 208 -6", gold, 1.3, 0.72) +
+            star(112, 11, 10, glow) +
+            star(75, 85, 10) +
+            star(33, 27, 8, pale) +
+            star(121, 53, 6) +
+            star(16, 104, 5) +
+            star(151, 24, 4) +
+            dot(15, 45, 3, glow) +
+            tassel(46, 51, 40, 0.77, ink("stone")) +
+            join(18, i => dot(12 + ((i * 13) % 106), 7 + ((i * i * 29) % 98), 1.2 + (i % 2), gold));
+    } else if (theme === "grimoire") {
+        echo =
+            rope(-12, 91, 60, 113, 111, -10, 19, 1.7) +
+            rope(29, -6, 77, 71, 171, 0, 18, 1.6) +
+            giltStroke("M-5 29Q50 65 88 26T164 -8M0 92Q58 112 98 15", 1.1) +
+            tassel(32, 44, 34, 0.99, ink("stone")) +
+            tassel(56, 45, 14, 0.5, ink("pearl")) +
+            star(118, 35, 8) +
+            star(72, 93, 7, glow) +
+            star(13, 29, 10) +
+            pearl(98, 19, 4);
+    } else if (theme === "emerald") {
+        echo =
+            sprig +
+            giltStroke("M-6 17L33 58H68L94 35M-3 30L29 67H63L112 13M-7 55L28 91L40 78", 1.65) +
+            path("M16 59L30 43L45 59L30 78Z", ink("stone"), foil, 2) +
+            pearl(29, 39, 3.6) +
+            tassel(30, 92, 12, 0.64) +
+            star(116, 24, 6) +
+            star(76, 66, 7, glow);
+    } else {
+        echo =
+            sprig +
+            giltStroke("M-9 3Q79 68 186-2M-9 101C25 93 28 67 16 62C-5 56 3 84 11 72", 1.25) +
+            tassel(38, 74, 11, 0.8, theme === "pudding" ? ink("pearl") : gem) +
+            star(68, 80, 7, bronze) +
+            star(120, 28, 7, bronze) +
+            star(90, 53, 4) +
+            pearl(94, 31, 3.8);
+        if (theme === "rose")
+            echo += spray(-11, 18, 48, 0.81, 0) + flake(39, 33, 0.57) + flake(18, 24, 0.38) + pearl(56, 27, 4);
+        if (theme === "moonveil")
+            echo +=
+                spray(-8, -2, 63, 0.76, 0) +
+                flake(35, 24, 0.42) +
+                tassel(58, 37, 16, 0.72, ink("pearl")) +
+                tassel(15, 68, 25, 0.99);
+        if (theme === "pudding")
+            echo += spray(-5, 7, 43, 0.84) + pearl(40, 27, 7.5) + pearl(54, 25, 5.75) + pearl(69, 23, 3.8);
+    }
+    const line = 'aria-hidden="true" focusable="false" fill="none" stroke-linecap="round" stroke-linejoin="round"';
+    return `<span class="embroidery" aria-hidden="true"><svg class="botanical" ${line} viewBox="0 0 340 164"><defs>${defs}</defs>${base}${art}${glints}</svg><svg class="counter" ${line} viewBox="0 0 200 140">${echo}</svg></span>`;
 }

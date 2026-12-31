@@ -13,7 +13,7 @@ import { createMemoryBackup, parseMemoryBackup } from '../memory-backup.js';
 
 const growth = (extra = {}) => ({
     key: '对导师的信任', dimension: 'relationship', target: '导师-1',
-    state: '先核实命令，再决定是否执行', evidence: '明确表示今后会先核实命令。', ...extra,
+    state: '先核实命令，再决定是否执行', ...extra,
 });
 const selector = ({ key, dimension, target }) => ({ key, dimension, ...(target ? { target } : {}) });
 const growthSeries = (count, start = 0) => Array.from({ length: count }, (_, index) => growth({
@@ -93,7 +93,7 @@ test('growth removes duplicate or superseded keys before replacing one complete 
     const duplicate = growth({ key: '导师信任的旧重复项', sourceRound: 2 });
     const independent = growth({ key: '对导师的服从', state: '不再盲目服从', sourceRound: 2 });
     const previous = [original, duplicate, independent];
-    const incoming = [growth({ state: '愿意听取解释', evidence: '导师主动提供了证据。', sourceRound: 999 })];
+    const incoming = [growth({ state: '愿意听取解释', sourceRound: 999 })];
     const removals = [selector(original), selector(duplicate), selector(duplicate)];
     const before = structuredClone({ previous, incoming, removals });
     const next = mergeGrowth(previous, incoming, 7, removals);
@@ -102,7 +102,7 @@ test('growth removes duplicate or superseded keys before replacing one complete 
     assert.deepEqual(next.find(item => item.key === independent.key), independent);
     assert.equal(next.some(item => item.key === duplicate.key), false);
     assert.deepEqual({ previous, incoming, removals }, before);
-    const replacement = growth({ key: '师徒信任', state: '有证据时愿意合作', evidence: '双方共同查证了争议命令。' });
+    const replacement = growth({ key: '师徒信任', state: '有证据时愿意合作' });
     const renamed = mergeGrowth(next, [replacement], 8, [selector(original)]);
     assert.deepEqual(renamed, [independent, { ...replacement, sourceRound: 8 }]);
 });
@@ -111,7 +111,7 @@ test('growth keeps one current entry per exact identity through repeated updates
     let facts = [growth({ state: '旧状态', sourceRound: 1 }), growth({ state: '较新状态', sourceRound: 2 })];
     assert.equal(mergeGrowth(facts, []).length, 1);
     for (let round = 3; round <= 30; round++) {
-        const current = growth({ state: '当前选择 ' + round, evidence: '本次明确决定 ' + round, sourceRound: 999 });
+        const current = growth({ state: '当前选择 ' + round, sourceRound: 999 });
         facts = mergeGrowth(facts, [growth({ state: '同批较早决定' }), current], round);
         assert.deepEqual(facts, [{ ...current, sourceRound: round }]);
     }
@@ -151,7 +151,7 @@ test('growth singleton dimensions still require their stored canonical key for a
     assert.deepEqual(mergeGrowth(facts, [], 5, [{ key: 'lifeStage', dimension: 'lifeStage' }]), [facts[1]]);
 });
 
-test('growth source rounds come from the caller and unchanged state plus evidence retain their provenance', () => {
+test('growth source rounds come from the caller and unchanged states retain their provenance without keeping quotes', () => {
     const established = mergeGrowth([], [growth({ sourceRound: 999 })], 3);
     assert.equal(established[0].sourceRound, 3);
     const repeated = growth({ sourceRound: 888 });
@@ -160,7 +160,7 @@ test('growth source rounds come from the caller and unchanged state plus evidenc
     const changedState = mergeGrowth(established, [growth({ state: '愿意一起调查', sourceRound: 999 })], 10);
     assert.equal(changedState[0].sourceRound, 10);
     const changedEvidence = mergeGrowth(established, [growth({ evidence: '再次明确承诺先核查。', sourceRound: 999 })], 11);
-    assert.equal(changedEvidence[0].sourceRound, 11);
+    assert.deepEqual(changedEvidence, established);
     const loaded = JSON.parse(JSON.stringify(established));
     assert.deepEqual(mergeGrowth(loaded, [repeated], 12), established);
     assert.equal(mergeGrowth([], [growth({ sourceRound: 999 })])[0].sourceRound, 0);
@@ -176,7 +176,7 @@ test('growth invalid commands reject the whole batch without changing any inputs
         assert.equal(JSON.stringify({ previous, incoming, invalid }), before);
     }
     assert.throws(() => mergeGrowth(previous, incoming, 4, [validRemoval, { ...validRemoval, target: 42 }]));
-    for (const invalid of [null, {}, '新状态', [growth({ state: '' })], [growth({ dimension: ['relationship'] })], [growth(), growth({ evidence: '' })]]) {
+    for (const invalid of [null, {}, '新状态', [growth({ state: '' })], [growth({ dimension: ['relationship'] })], [growth(), growth({ state: '' })]]) {
         const before = JSON.stringify({ previous, invalid });
         assert.throws(() => mergeGrowth(previous, invalid, 4, [validRemoval]));
         assert.equal(JSON.stringify({ previous, invalid }), before);
@@ -187,7 +187,7 @@ test('growth invalid commands reject the whole batch without changing any inputs
 test('formatted growth exposes its aspect key and preserves the existing UI fields', () => {
     const fact = growth({ sourceRound: 8 });
     assert.deepEqual(formatCharacterGrowth({ growth: [fact] }, { '导师-1': { canonicalName: '沈先生' } }), [{
-        key: fact.key, label: '关系与信任 · 沈先生', state: fact.state, evidence: fact.evidence, sourceRound: 8,
+        key: fact.key, label: '关系与信任 · 沈先生', state: fact.state, sourceRound: 8,
     }]);
 });
 
@@ -200,17 +200,17 @@ test('stored growth retains every valid entry while strict commands keep the 100
     assert.throws(() => normalizeGrowth(facts, { strict: true }), /100/);
     assert.throws(() => normalizeCharacterMemory({ growth: facts }, { strict: true }), /100/);
     assert.deepEqual(normalizeGrowth(facts.slice(0, 100), { strict: true }), facts.slice(0, 100));
-    const invalidTail = [...facts, growth({ evidence: '' })];
+    const invalidTail = [...facts, growth({ state: '' })];
     assert.deepEqual(normalizeGrowth(invalidTail), facts);
-    assert.throws(() => normalizeGrowth(invalidTail, { strict: true, maxEntries: Infinity }), /剧情依据/);
-    assert.throws(() => normalizeCharacterMemory({ growth: invalidTail }, { strict: true, maxGrowthEntries: Infinity }), /剧情依据/);
+    assert.throws(() => normalizeGrowth(invalidTail, { strict: true, maxEntries: Infinity }), /角色成长/);
+    assert.throws(() => normalizeCharacterMemory({ growth: invalidTail }, { strict: true, maxGrowthEntries: Infinity }), /角色成长/);
     assert.throws(() => normalizeCharacterMemory({ growth: facts, growthRemove: facts.map(selector) }, {
         strict: true, maxGrowthEntries: Infinity,
     }), /角色成长删除/);
     const formatted = formatCharacterGrowth({ growth: facts });
     assert.equal(formatted.length, facts.length);
     assert.deepEqual(formatted.at(-1), { key: facts.at(-1).key, label: '认知与判断',
-        state: facts.at(-1).state, evidence: facts.at(-1).evidence, sourceRound: 1 });
+        state: facts.at(-1).state, sourceRound: 1 });
 });
 
 test('growth accumulates beyond 100 identities without evicting previous facts or new facts', () => {
@@ -228,13 +228,13 @@ test('growth accumulates beyond 100 identities without evicting previous facts o
 
 test('growth updates and precisely removes tail identities beyond entry 100', () => {
     const previous = growthSeries(125);
-    const incoming = { ...previous.at(-1), state: '遇到分歧时共同查证', evidence: '双方约定今后共同核实。', sourceRound: 999 };
+    const incoming = { ...previous.at(-1), state: '遇到分歧时共同查证', sourceRound: 999 };
     const next = mergeGrowth(previous, [incoming], 8, [selector(previous[120])]);
     assert.equal(next.length, 124);
     assert.deepEqual(next.slice(0, 120), previous.slice(0, 120));
     assert.equal(next.some(entry => entry.key === previous[120].key), false);
-    const { state, evidence, sourceRound } = previous.at(-1);
-    assert.deepEqual(next.at(-1), { ...incoming, sourceRound: 8, before: state, history: [{ state, evidence, sourceRound }] });
+    const { state, sourceRound } = previous.at(-1);
+    assert.deepEqual(next.at(-1), { ...incoming, sourceRound: 8, before: state, history: [{ state, sourceRound }] });
     assert.deepEqual(mergeGrowth(next, [], 9, [selector(incoming)]), next.slice(0, -1));
     assert.deepEqual(previous, growthSeries(125));
 });
@@ -262,7 +262,7 @@ test('101-entry update and removal commands reject atomically even when identiti
 });
 
 const decision = (state, extra = {}) => ({
-    key: '求证', dimension: 'cognition', target: '', state, evidence: `决定${state}`, ...extra,
+    key: '求证', dimension: 'cognition', target: '', state, ...extra,
 });
 const timeline = facts => formatGrowthTimeline({ growth: facts });
 
@@ -274,28 +274,28 @@ test('timeline retains reversals, sorts across aspects and keeps the injection v
     const facts = mergeGrowth(third, [decision('成年', { key: '年龄', dimension: 'lifeStage' })], 8);
     const label = '认知与判断 · 求证';
     assert.deepEqual(timeline(facts), [
-        { label: '人生阶段', before: '', state: '成年', trigger: '', time: '', evidence: '决定成年', sourceRound: 8 },
-        { label, before: '坚持核查', state: '听从安排', trigger: '失去判断信心', time: '', evidence: '决定听从安排', sourceRound: 7 },
-        { label, before: '听从安排', state: '坚持核查', trigger: '发现误报', time: '初夏', evidence: '决定坚持核查', sourceRound: 3 },
-        { label, before: '自行安排', state: '听从安排', trigger: '交接工作', time: '春末', evidence: '决定听从安排', sourceRound: 1 },
+        { label: '人生阶段', before: '', state: '成年', trigger: '', time: '', place: '', sourceRound: 8 },
+        { label, before: '坚持核查', state: '听从安排', trigger: '失去判断信心', time: '', place: '', sourceRound: 7 },
+        { label, before: '听从安排', state: '坚持核查', trigger: '发现误报', time: '初夏', place: '', sourceRound: 3 },
+        { label, before: '自行安排', state: '听从安排', trigger: '交接工作', time: '春末', place: '', sourceRound: 1 },
     ]);
     assert.deepEqual(formatCharacterGrowth({ growth: facts })[0], {
-        label: '认知与判断', key: '求证', state: '听从安排', evidence: '决定听从安排', sourceRound: 7,
+        label: '认知与判断', key: '求证', state: '听从安排', sourceRound: 7,
     });
     assert.deepEqual(timeline(mergeGrowth(third, [], 9, [selector(initial)])), []);
     assert.deepEqual(timeline([decision('旧档')])[0], {
-        label, before: '', state: '旧档', trigger: '', time: '', evidence: '决定旧档', sourceRound: 0,
+        label, before: '', state: '旧档', trigger: '', time: '', place: '', sourceRound: 0,
     });
 });
 
-test('time is explicit, falls back only to a supplied story anchor and never dates unchanged states', () => {
+test('time is explicit, does not borrow a scene timestamp and never dates unchanged states', () => {
     const fact = decision('等待确认');
     const first = mergeGrowth([], [fact], 1, [], '未知时间');
     assert.equal(timeline(first)[0].time, '');
     assert.deepEqual(mergeGrowth(first, [fact], 2, [], '次日'), first);
     const next = mergeGrowth(first, [decision('自行查证')], 3, [], ' 初冬 ');
     const last = mergeGrowth(next, [decision('共同查证', { time: '冬至' })], 4, [], '冬季');
-    assert.deepEqual(timeline(last).map(row => row.time), ['冬至', '初冬', '']);
+    assert.deepEqual(timeline(last).map(row => row.time), ['冬至', '', '']);
 });
 
 for (const mode of ['full', 'incremental']) test(mode + ' accepts echoed history but only local changes create points', () => {
@@ -330,7 +330,7 @@ test('strict backup validation checks every nested point and keeps long flat his
     assert.deepEqual(parseMemoryBackup(serialized, 'fictional-timeline').memory.stateLedger.characters.阿岚.growth, facts);
     const entry = facts[0], last = entry.history.at(-1);
     for (const invalid of [null, 1, {}, [null], [{ ...last, history: [] }], [{ ...last, unknown: 1 }],
-        [{ ...last, time: 2 }], [{ ...last, evidence: '' }], [{ ...last, before: [] }], [{ ...last, trigger: {} }],
+        [{ ...last, time: 2 }], [{ ...last, place: [] }], [{ ...last, before: [] }], [{ ...last, trigger: {} }],
         [{ ...last, sourceRound: -1 }], [{ ...last, sourceRound: 1.2 }], [{ ...last, sourceRound: Number.MAX_SAFE_INTEGER + 1 }],
         [...entry.history, { ...last, sourceRound: '1' }]]) {
         const malformed = { ...entry, history: invalid };
@@ -382,7 +382,7 @@ test('undoing a removal keeps restored history through later changes to the same
         const ledger = { characters: { 阿岚: { growth: structuredClone(facts) } } };
         rebaseGrowthStorage(ledger, round => round > 2 ? round - 1 : round, previous);
     }
-    assert.deepEqual(timeline(previous.get('阿岚')).map(row => [row.before, row.state, row.sourceRound]), [
+    assert.deepEqual(timeline(previous.get('阿岚').growth).map(row => [row.before, row.state, row.sourceRound]), [
         ['变化', '反复', 4], ['重建', '变化', 3], ['初始', '重建', 2], ['', '初始', 1],
     ]);
 });
@@ -423,6 +423,6 @@ for (const snapshot of [true, false]) test('deleting a middle transition relinks
 });
 
 test('growth instructions require concise replacement states and explicit precise removal commands', () => {
-    for (const rule of ['简洁当前状态', '整体替换旧状态', '不逐轮追加', '一句简短、可核对的事实或短对话', 'growthRemove', '不按相似文案猜测合并',
-        '全部清空也须逐项列出 selector', 'sourceRound 由插件记录']) assert.ok(CHARACTER_MEMORY_RULES.includes(rule), rule);
+    for (const rule of ['简洁当前状态', '整体替换旧状态', '不逐轮追加', '不摘录对话', 'growthRemove', '不按相似文案猜测合并',
+        '全部清空也须逐项列出 selector', '不要生成 sourceRound']) assert.ok(CHARACTER_MEMORY_RULES.includes(rule), rule);
 });

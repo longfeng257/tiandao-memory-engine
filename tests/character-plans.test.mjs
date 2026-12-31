@@ -1,0 +1,261 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { archiveEditFields, archiveRecordKey, changeArchiveRecord, locateArchiveRecord } from '../archive-records.js';
+import { buildCharacterPlans } from '../character-plans.js';
+import { applyTodoChanges, canCheckTodo, editTodo, expireTodosByStoryTime, isTodoActive, isTodoOverdue,
+    mergeTodoList, normalizeTodoList, setTodoCompletion, todoForViewer, todoStatus, validateTodo } from '../todo-memory.js';
+import { applyStateChanges, buildInjectedMemoryPrompt, createEmptyMemoryData, getStateLedgerAtMessage,
+    mergeStateLedger, recordStateLedger, rollbackLiveState, stampLatestL0StateSnapshot } from '../memory-engine.js';
+import { createMemoryBackup, parseMemoryBackup } from '../memory-backup.js';
+
+const meeting = { id: 'meet', ownerId: '沈知微', participantIds: ['小满'], awareIds: ['阿宁'],
+    kind: 'task', text: '商会普通周例会', time: '明天 09:00', routine: true };
+const promise = { id: 'promise', ownerId: '小满', participantIds: ['阿宁'], kind: 'promise',
+    text: '一起去游乐园', time: '2026.01.18 20:00', due: '当天闭园前' };
+const characters = { 沈知微: { aliases: ['沈掌柜'] }, 小满: {}, 阿宁: {} };
+const plan = (rows, name = '小满', round = 1) => buildCharacterPlans(rows, characters, name, false, round,
+    { actions: (field, { note }) => '<button data-test="' + field + '-' + note.id + '">编辑</button>' });
+const update = (ledger, changes, round) => applyStateChanges(ledger, { version: 1, baseRound: round - 1, changes }, round);
+function save(memory, round, changes) {
+    const ledger = update(memory.stateLedger, changes, round);
+    assert.ok(recordStateLedger(memory, { roundNumber: round, endMessageId: 2 * round - 1 }, ledger));
+}
+const reload = memory => parseMemoryBackup(JSON.stringify(createMemoryBackup(memory, 'plans')), 'plans').memory;
+const key = (memory, id) => archiveRecordKey('plans', 'todo', {
+    note: memory.stateLedger.todosAndPromises.find(row => row.id === id) });
+const edit = (memory, id, patch) => changeArchiveRecord(memory, 'plans', 'todo', key(memory, id), patch);
+
+test('摘要和列表共享一次勾选，换人可撤销，旁听者只有知情权', () => {
+    const [before] = normalizeTodoList([meeting]);
+    const done = setTodoCompletion(before, true, 1);
+    for (const id of ['小满', '沈知微']) {
+        assert.equal(plan([before], id).taskCount, 1);
+        const checked = plan([done], id);
+        assert.equal(checked.taskCount, 0);
+        for (const html of [checked.quickTasks, checked.tasks]) assert.match(html, /data-todo-id="meet" checked/);
+        assert.equal(plan([done], id, 2).quickTasks, '');
+        assert.match(plan([done], id, 2).tasks, /已完成<span>1/);
+        const restored = plan([setTodoCompletion(done, false, 1)], id);
+        assert.equal(restored.taskCount, 1);
+        assert.doesNotMatch(restored.quickTasks, / checked/);
+    }
+    assert.doesNotMatch(plan([before], '阿宁').tasks, /商会/);
+    assert.equal(todoForViewer(before, '阿宁').id, meeting.id);
+    assert.equal(todoForViewer(before, '其他人'), null);
+});
+
+test('两种事项各有四组，永久约定、失约、取消只有编辑删除，永久在全部状态均不可勾选', () => {
+    for (const status of ['pending', 'completed', 'cancelled', 'missed']) {
+        const permanent = editTodo(promise, { permanent: 'yes', status }, 2);
+        assert.equal(todoStatus(permanent), status);
+        assert.equal(canCheckTodo(permanent), false);
+        assert.throws(() => setTodoCompletion(permanent, true, 2), /永久约定/);
+        const { quickTasks, tasks } = plan([permanent], '小满', 2);
+        assert.equal((tasks.match(/data-plan-group=/g) || []).length, 8);
+        assert.match(tasks, /永久约定/);
+        assert.match(tasks, /data-test="todo-promise"/);
+        assert.doesNotMatch(tasks + quickTasks, /checkbox|闭园/);
+        if (['missed', 'cancelled'].includes(status)) {
+            const closed = plan([editTodo(promise, { status }, 2)]);
+            assert.doesNotMatch(closed.tasks, /checkbox/);
+            assert.equal(closed.taskCount, 0);
+        }
+    }
+});
+
+test('共用编辑器能改参与者、类别、期限、状态，复用唯一人物键，取消不改账本', () => {
+    const memory = createEmptyMemoryData();
+    memory.stateLedger.characters = structuredClone(characters);
+    save(memory, 1, { todosAdd: [meeting, promise] });
+    const old = key(memory, promise.id);
+    const before = structuredClone(memory);
+    const fields = archiveEditFields(locateArchiveRecord(memory, 'plans', 'todo', old));
+    assert.deepEqual(fields.map(field => field.name), ['kind', 'status', 'time', 'due', 'people', 'permanent', 'text']);
+    assert.throws(() => edit(memory, promise.id, { people: '、' }), /有效的人物/);
+    assert.throws(() => edit(memory, promise.id, { due: '永久', permanent: 'no' }), /永久/);
+    assert.deepEqual(memory, before);
+    edit(memory, promise.id, { people: '沈掌柜、沈知微、阿宁', kind: 'task', permanent: 'no', status: 'missed',
+        time: '第9天', due: '第10天', text: '出席商会年会' });
+    const updated = memory.stateLedger.todosAndPromises[1];
+    assert.deepEqual([updated.ownerId, updated.participantIds, updated.kind, updated.time, updated.due, updated.status],
+        ['沈知微', ['阿宁'], 'task', '第9天', '第10天', 'missed']);
+    assert.doesNotMatch(plan([updated]).tasks, /商会年会/);
+    assert.match(plan([updated], '阿宁').tasks, /商会年会/);
+    assert.throws(() => changeArchiveRecord(memory, 'plans', 'todo', old, null), /已变更/);
+    edit(memory, promise.id, { status: 'completed' });
+    assert.equal(memory.stateLedger.todosAndPromises[1].completedRound, 1);
+    assert.equal(memory.stateLedger.todosAndPromises[1].completedBy, 'player');
+});
+
+test('删除标记随快照和备份回滚，重整旧轮不复活，后来另约仍可收录', () => {
+    const memory = createEmptyMemoryData();
+    save(memory, 1, { todosAdd: [meeting, promise] });
+    save(memory, 2, {});
+    edit(memory, promise.id, null);
+    assert.ok(stampLatestL0StateSnapshot(memory));
+    const restored = reload(memory);
+    const current = getStateLedgerAtMessage(restored, 3).ledger;
+    assert.equal(current.deletedTodos.length, 1);
+    assert.doesNotMatch(JSON.stringify(current.deletedTodos), /游乐园|小满/);
+    for (const replay of [promise, { ...promise, id: '' }]) {
+        const full = mergeStateLedger(current, { todosAndPromises: [replay] }, 2);
+        const delta = update(current, { todosAdd: [replay] }, 2);
+        for (const ledger of [full, delta]) assert.deepEqual(ledger.todosAndPromises.map(row => row.id), [meeting.id]);
+    }
+    const fresh = update(current, { todosAdd: [{ ...promise, id: '', time: '2026.01.25' }] }, 3);
+    assert.equal(fresh.todosAndPromises.length, 2);
+    assert.ok(rollbackLiveState(restored, 2));
+    assert.equal(restored.stateLedger.todosAndPromises.length, 2);
+    assert.equal(restored.stateLedger.deletedTodos, undefined);
+});
+
+test('同一天聊多轮再跳一周，例会原条完成，选择、模糊日期、手动更正及永久承诺保留', () => {
+    const memory = createEmptyMemoryData();
+    const choices = [{ ...meeting, id: 'choice', text: '会上决定是否签署合伙协议' },
+        { ...meeting, id: 'unknown', text: '参加晨会', time: '下个月' },
+        { ...promise, id: 'lifelong', text: '永久保密', permanent: true, due: '' }];
+    save(memory, 1, { time: '2026.01.12', todosAdd: [meeting, ...choices] });
+    save(memory, 2, {});
+    save(memory, 3, { time: '2026.01.19' });
+    const rows = memory.stateLedger.todosAndPromises;
+    assert.deepEqual(rows.map(todoStatus), ['completed', 'pending', 'pending', 'pending']);
+    assert.equal(rows[0].inferred, true);
+    assert.equal(rows[0].completedAt, undefined);
+    assert.equal(rows[0].completedRound, 3);
+    assert.ok(isTodoOverdue(rows[1], memory.stateLedger.time));
+    assert.match(plan(rows).tasks, /跳时默认完成/);
+    const undone = setTodoCompletion(rows[0], false, 3);
+    assert.ok(isTodoActive(expireTodosByStoryTime([undone], '2026.01.19', '2026.01.12', 4)[0]));
+    save(memory, 4, { todosCancel: [meeting.id] });
+    const restored = reload(memory);
+    assert.equal(restored.stateLedger.todosAndPromises.length, 4);
+    const corrected = restored.stateLedger.todosAndPromises[0];
+    assert.equal(todoStatus(corrected), 'cancelled');
+    assert.equal(corrected.inferred, undefined);
+    assert.ok(rollbackLiveState(restored, 6));
+    assert.deepEqual(restored.stateLedger.todosAndPromises, rows);
+    assert.ok(rollbackLiveState(restored, 4));
+    assert.ok(restored.stateLedger.todosAndPromises.every(isTodoActive));
+});
+
+test('真实取消只通知已知者，查档和演绎一致，后续通知与重复整理都不复制原条', () => {
+    const ledger = { time: '第1天', characters, todosAndPromises: [meeting] };
+    for (const full of [false, true]) {
+        const close = (base, who, round) => {
+            const item = { id: meeting.id, status: 'cancelled', statusAwareIds: [who] };
+            return full ? mergeStateLedger(base, { todosAndPromises: [{ text: meeting.text, ...item }] }, round)
+                : update(base, { todosAdd: [item] }, round);
+        };
+        const first = close(ledger, '沈知微', 2);
+        const rows = first.todosAndPromises;
+        assert.equal(plan(rows, '沈知微').taskCount, 0);
+        assert.equal(plan(rows, '小满').taskCount, 1);
+        const prompt = name => buildInjectedMemoryPrompt({ stateLedger: first }, [], '沈知微', { roleplayNames: [name] });
+        assert.doesNotMatch(prompt('沈知微'), /商会普通周例会/);
+        assert.match(prompt('小满'), /商会普通周例会/);
+        assert.doesNotMatch(prompt('小满'), /已取消/);
+        const notified = close(close(first, '小满', 3), '小满', 3).todosAndPromises;
+        assert.equal(notified.length, 1);
+        assert.deepEqual(notified[0].statusAwareIds, ['沈知微', '小满']);
+        assert.equal(plan(notified, '小满').taskCount, 0);
+        assert.equal(todoStatus(todoForViewer(notified[0], '阿宁')), 'pending');
+    }
+});
+
+test('同名不同时间或参与人不串单，同一 ID 改期只改原条', () => {
+    const seed = [meeting, { ...meeting, id: '', time: '第9天' }, { ...meeting, id: '', participantIds: ['阿宁'] }];
+    const moved = { ...meeting, time: '第5天' };
+    for (const apply of [(rows, items) => applyTodoChanges(rows, { todosAdd: items }, 1),
+        (rows, items) => mergeTodoList(rows, items, 1)]) {
+        const rows = apply([], seed);
+        assert.equal(rows.length, 3);
+        assert.deepEqual(apply(rows, seed), rows);
+        const revised = apply(rows, [moved]);
+        assert.equal(revised.length, 3);
+        assert.equal(revised[0].time, moved.time);
+        assert.deepEqual(revised.slice(1), rows.slice(1));
+        revised.forEach(validateTodo);
+    }
+});
+
+test('跨轮改到明日以改期当天为准，重整不推迟，跳时后按新日期结算', () => {
+    for (const full of [false, true]) {
+        const advance = (ledger, round, time, ...items) => full
+            ? mergeStateLedger(ledger, { time, todosAndPromises: items }, round)
+            : update(ledger, { time, todosAdd: items }, round);
+        let ledger = advance({ characters }, 1, '2026.01.12', { ...meeting, time: '2026.01.21 09:00' });
+        ledger = advance(ledger, 2, '2026.01.13');
+        const moved = { id: meeting.id, text: meeting.text, time: '明日 11:00' };
+        ledger = advance(ledger, 3, '2026.01.14', moved);
+        assert.equal(ledger.todosAndPromises[0].timeBase, '2026.01.14');
+        assert.equal(ledger.todosAndPromises[0].sourceRound, 1);
+        ledger = advance(ledger, 4, '2026.01.15 10:00', moved);
+        assert.equal(ledger.todosAndPromises[0].timeBase, '2026.01.14');
+        assert.equal(todoStatus(ledger.todosAndPromises[0]), 'pending');
+        ledger = advance(ledger, 5, '2026.01.22');
+        assert.equal(ledger.todosAndPromises.length, 1);
+        assert.equal(ledger.todosAndPromises[0].inferred, true);
+    }
+});
+
+test('未获知结算时只读原安排，勾选不能覆盖另一人已知的结果', () => {
+    for (const status of ['cancelled', 'missed', 'completed']) {
+        const [record] = applyTodoChanges([meeting], { todosAdd: [
+            { id: meeting.id, status, statusAwareIds: ['沈知微'] },
+        ] }, 2);
+        const prior = structuredClone(record);
+        const visible = todoForViewer(record, '小满');
+        assert.equal(todoStatus(visible), 'pending');
+        assert.equal(canCheckTodo(visible), true);
+        assert.throws(() => setTodoCompletion(record, true, 3, '小满'), /请刷新/);
+        assert.throws(() => setTodoCompletion(visible, true, 3), /请刷新/);
+        assert.deepEqual(record, prior);
+        assert.equal(todoStatus(todoForViewer(record, '沈知微')), status);
+    }
+});
+
+test('部分人获知取消时，返回的结算文案和日期不能替换共享的原安排', () => {
+    const original = { ...meeting, time: '第5天', due: '第6天' };
+    const before = { time: '第1天', characters, todosAndPromises: [original] };
+    const item = { id: meeting.id, text: '已取消商会例会', time: '第2天', due: '取消通知已发', statusAwareIds: ['沈知微'] };
+    const closed = { ...item, status: 'cancelled' };
+    for (const ledger of [
+        update(before, { todosAdd: [closed] }, 2),
+        update(before, { todosAdd: [item], todosCancel: [item.id] }, 2),
+        mergeStateLedger(before, { todosAndPromises: [closed] }, 2),
+    ]) {
+        const rows = ledger.todosAndPromises;
+        assert.equal(todoStatus(todoForViewer(rows[0], '沈知微')), 'cancelled');
+        assert.equal(plan(rows, '小满').taskCount, 1);
+        const prompt = buildInjectedMemoryPrompt({ stateLedger: ledger }, [], '沈知微', { roleplayNames: ['小满'] });
+        for (const text of [plan(rows, '小满').quickTasks, prompt]) {
+            assert.match(text, /商会普通周例会/);
+            assert.match(text, /第5天/);
+            assert.match(text, /第6天/);
+            assert.doesNotMatch(text, /取消|第2天/);
+        }
+    }
+});
+
+test('只改内容并提交空期限，仍保留原有相对日期的参照日', () => {
+    const [original] = expireTodosByStoryTime([{ ...meeting, sourceRound: 1 }], '第1天', '', 1);
+    const next = editTodo(original, { text: '商会财务例会', time: original.time, due: '' }, 4, undefined, '第5天');
+    assert.equal(next.timeBase, '第1天');
+    assert.ok(isTodoOverdue(next, '第5天'));
+});
+
+test('相对日期和点分日期过期后，关键决定保留未完成，人物页与演绎都提示核实', () => {
+    for (const time of ['明天 09:00', '2026.01.13 09:00']) {
+        const planItem = { ...meeting, time, text: '在周例会上决定是否退出车队', routine: false };
+        const before = update({ characters }, { time: '2026.01.12', todosAdd: [planItem] }, 1);
+        const after = update(before, { time: '2026.01.19' }, 2);
+        const prompt = ledger => buildInjectedMemoryPrompt({ stateLedger: ledger }, [], '沈知微', { roleplayNames: ['小满'] });
+        assert.doesNotMatch(prompt(before), /仅核实结果/);
+        assert.equal(todoStatus(after.todosAndPromises[0]), 'pending');
+        assert.match(planForTime(after), /结果待确认/);
+        assert.match(prompt(after), /仅核实结果/);
+    }
+    function planForTime(ledger) {
+        return buildCharacterPlans(ledger.todosAndPromises, characters, '小满', false, 2, { storyTime: ledger.time }).tasks;
+    }
+});

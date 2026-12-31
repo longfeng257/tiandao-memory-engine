@@ -12,9 +12,10 @@ import { buildStateUpdateInstruction, readMainResponseState } from '../state-pro
 const patch = (characters, baseRound = 0) => ({ version: 1, baseRound, changes: { characters } });
 const settings = { ...DEFAULT_SETTINGS, apiUrl: 'https://example.invalid/v1', apiKey: 'test', model: 'test',
     enableRetrieval: false, useEmbeddingApi: false, summaryRetryCount: 0 };
+const companion = { importance: 'supporting', importanceReason: '接下来持续同行，负责保管信件' };
 const initial = () => mergeStateLedger({}, { characters: {
-    林舟: { aliases: ['阿舟'], wear: '白衬衫、黑色长裤', bodyStatus: '手腕有勒痕；脚踝疼痛', statusAndAction: '整理信件', inventory: ['铜钥匙'] },
-    许宁: { wear: '蓝外套', bodyStatus: '手背有擦伤', statusAndAction: '在院中浇花' },
+    林舟: { ...companion, aliases: ['阿舟'], wear: '白衬衫、黑色长裤', bodyStatus: '手腕有勒痕；脚踝疼痛', statusAndAction: '整理信件', inventory: ['铜钥匙'] },
+    许宁: { ...companion, wear: '蓝外套', bodyStatus: '手背有擦伤', statusAndAction: '在院中浇花' },
 } }, 1);
 const appearance = info => normalizeCharacterAppearance(info);
 const advance = (memory, round, characters) => recordStateLedger(memory, { endMessageId: round * 2 - 1, roundNumber: round },
@@ -149,7 +150,7 @@ for (const mode of ['full', 'incremental']) {
         const memory = createEmptyMemoryData(); memory.stateLedger = ledger;
         const loaded = reload(memory);
         assert.deepEqual(appearance(loaded.stateLedger.characters.林舟), { bodyStatus: '', statusAndAction: '', wear: '' });
-        const prompt = buildInjectedMemoryPrompt(loaded), view = buildNarrativeStoryView(loaded);
+        const prompt = buildInjectedMemoryPrompt(loaded, [], '林舟'), view = buildNarrativeStoryView(loaded);
         for (const text of [prompt, view]) {
             assert.doesNotMatch(text, /勒痕|脚踝疼痛|整理信件|坐在桌旁/);
             assert.match(text, /当前行动: 无持续行动/);
@@ -168,7 +169,7 @@ for (const mode of ['full', 'incremental']) {
                 assert.equal(info.statusAndAction, statusAndAction);
                 assert.equal(info.bodyStatus, body.bodyStatus ?? initial().characters.林舟.bodyStatus);
                 assert.equal(info.wear, coat + '、白衬衫、黑色长裤');
-                assert.ok(buildInjectedMemoryPrompt(loaded).includes(statusAndAction));
+                assert.ok(buildInjectedMemoryPrompt(loaded, [], '林舟').includes(statusAndAction));
             }
         }
         const previous = initial();
@@ -180,7 +181,7 @@ for (const mode of ['full', 'incremental']) {
 
     test(mode + ' unfastened clothing reloads, deduplicates inventory and unlocks re-worn items', () => {
         for (const [item, worn] of [['白衬衫', '白衬衫（未系扣）'], ['黑色不系带皮鞋', '黑色不系带皮鞋']]) {
-            const previous = mergeStateLedger({}, { characters: { 林舟: { wear: '黑色长裤',
+            const previous = mergeStateLedger({}, { characters: { 林舟: { ...companion, wear: '黑色长裤',
                 removedItemsLock: [item + '（已脱下）', '戒指（已摘下）'] } } }, 1);
             const ledger = update(previous, { 林舟: { wear: worn + '、黑色长裤' } }, 2);
             const memory = createEmptyMemoryData(); memory.stateLedger = ledger;
@@ -317,7 +318,7 @@ test('nine days then four days: time removes transient effects, healing removes 
     recordStateLedger(memory, { endMessageId: 5, roundNumber: 3 }, third);
     const loaded = reload(memory);
     assert.equal(loaded.stateLedger.characters.林舟.bodyStatus, '');
-    assert.doesNotMatch(buildInjectedMemoryPrompt(loaded), /红肿充血|钥匙反复刮擦|左手腕擦伤/);
+    assert.doesNotMatch(buildInjectedMemoryPrompt(loaded, [], '林舟'), /红肿充血|钥匙反复刮擦|左手腕擦伤/);
     assert.equal(getStateLedgerAtMessage(loaded, 1).ledger.characters.林舟.bodyStatus, scrape);
     rollbackMemoryFromMessageIndex(loaded, 4);
     assert.equal(loaded.stateLedger.characters.林舟.bodyStatus, '左手腕擦伤');
@@ -390,14 +391,14 @@ test('clears survive live delta and keyframe reloads, and swiping restores only 
     assert.equal(memory.stateLedger.characters.林舟.bodyStatus, '手腕疼痛');
     advance(memory, 21, { 林舟: { bodyStatus: '脚踝疼痛', statusAndAction: '走向门口' } });
     assert.equal(reload(memory).stateLedger.characters.林舟.bodyStatus, '脚踝疼痛');
-    assert.doesNotMatch(buildInjectedMemoryPrompt(memory), /清点物品|手腕疼痛/);
+    assert.doesNotMatch(buildInjectedMemoryPrompt(memory, [], '林舟'), /清点物品|手腕疼痛/);
 });
 
 test('archived clears survive snapshot and delta round-trips while rollback restores the surviving state', async t => {
     let round = 0;
     const requests = [];
     const changes = [
-        { bodyStatus: '手腕有勒痕；脚踝疼痛', statusAndAction: '整理信件', wear: '白衬衫、黑裤' },
+        { ...companion, bodyStatus: '手腕有勒痕；脚踝疼痛', statusAndAction: '整理信件', wear: '白衬衫、黑裤' },
         { bodyStatus: '脚踝疼痛', statusAndAction: '坐在桌旁' },
         { bodyStatus: '', statusAndAction: '', wear: '' },
     ];
@@ -534,7 +535,7 @@ test('legacy clothing uses colon labels only at presentation boundaries', async 
     assert.equal(formatRemovedItem('戒指（已摘下）'), '戒指：已摘下');
     assert.equal(formatRemovedItem('围巾'), '围巾');
     assert.equal(formatRemovedItem('“甲：乙”徽章（编号1）：由许宁保管'), '“甲：乙”徽章：编号1，由许宁保管');
-    const outputs = [buildInjectedMemoryPrompt(memory), buildNarrativeStoryView(memory)];
+    const outputs = [buildInjectedMemoryPrompt(memory, [], '林舟'), buildNarrativeStoryView(memory)];
     t.mock.method(globalThis, 'fetch', async (_url, options) => {
         const [system, user] = JSON.parse(options.body).messages;
         assert.match(system.content, /衣服名：介绍/);

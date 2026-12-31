@@ -15,12 +15,13 @@ function ledger() {
         白衣客: { canonicalName: '林绫', aliases: ['阿绫'], present: false, importance: 'supporting', importanceReason: '长期同伴',
             location: '远方港口', lastSeenRound: 1, wear: '墨色斗篷', inventory: ['玉佩：贴身收藏'],
             placedItems: ['旧匣：放在港口屋内'], viewTarget: '远港密信内容', bodyStatus: '左手伤痕', variables: { 港口声望: 82 },
-            growth: [{ key: '谨慎', dimension: 'cognition', target: '', state: '出发前核实航线', evidence: '出发前核实航线' }] },
+            growth: [{ key: '谨慎', dimension: 'cognition', target: '', state: '出发前核实航线', turningPoint: true },
+                { key: '去留', dimension: 'cognition', target: '', state: '准备独自离队', turningPoint: true, publicAttested: true }] },
     }, todosAndPromises: [
         { id: 'local', text: '核实账册', ownerId: '沈舟', completed: false },
         { id: 'remote', text: '远港私人约定', ownerId: '白衣客', completed: false },
         { id: 'aware', text: '同伴已告知的约定', ownerId: '白衣客', awareIds: ['沈舟'], completed: false },
-    ] }, 1);
+    ] }, 1, '林绫公开表示，今后出发前核实航线。<private>林绫准备独自离队。</private>');
 }
 const fact = (id, subjects, text = '火星陨石具有黑色熔壳') => ({ id, subjects, text, visibility: 'public' });
 
@@ -80,7 +81,7 @@ test('world simulation receives a bounded offstage projection without widening t
     assert.match(prompt, /远港私人约定/);
     assert.match(prompt, /场外推演资料/);
     assert.match(prompt, /世界人物基准[\s\S]*出发前核实航线/);
-    assert.doesNotMatch(prompt, /墨色斗篷|玉佩|旧匣|远港密信内容|左手伤痕|港口声望|history|evidence/);
+    assert.doesNotMatch(prompt, /墨色斗篷|玉佩|旧匣|远港密信内容|左手伤痕|港口声望|准备独自离队|history|evidence/);
     assert.match(requests[0].messages[0].content, /worldNotes/);
     assert.match(requests[0].messages[0].content, /不要把其中的幕后进展当作正文事实/);
 });

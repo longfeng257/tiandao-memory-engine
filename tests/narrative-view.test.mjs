@@ -30,6 +30,44 @@ test('独立分区按各自的 ID 翻页，单页不重复显示分类，世界�
     assert.doesNotMatch(story, /分舵|自然篇章|个人时间线|关系图/);
 });
 
+test('独立势力空页切换八套主题，图案自包含，收录说明跟随脉络开关', () => {
+    const options = { category: 'faction', allowedCategories: ['faction'], idPrefix: 'td-factions', enabled: true };
+    const render = theme => renderNarrativeView({}, { ...options, theme });
+    const themes = ['rose', 'moonveil', 'emerald', 'threadbook', 'starglass', 'washipaper', 'pudding', 'grimoire'];
+    const pages = themes.map(render);
+    assert.equal(new Set(pages).size, themes.length);
+    assert.equal(render('__proto__'), pages[0]);
+    for (const html of pages) {
+        assert.match(html, /暂无势力记录[\s\S]*有新进展时会显示在这里。/);
+        assert.match(html, /aria-controls="sw-flag-guide"[\s\S]*势力如何收录[\s\S]*<dialog id="sw-flag-guide"[\s\S]*只提到了势力的名字/);
+        assert.doesNotMatch(html, /sw-narrative-tools|0 项|已关闭|<select/);
+        const ids = [...html.matchAll(/ id="([^"]+)"/g)].map(match => match[1]);
+        assert.equal(new Set(ids).size, ids.length);
+        for (const [, ref] of html.matchAll(/(?:href="|url\()#([\w-]+)/g)) assert.ok(ids.includes(ref), ref);
+    }
+    const off = renderNarrativeView({}, { ...options, theme: 'rose', enabled: false });
+    assert.match(off, /开启脉络记录后，从新归档开始收录。[\s\S]*「剧情脉络」已关闭。/);
+    assert.doesNotMatch(off, /有新进展时/);
+});
+
+test('势力空页不替换分类视图、搜索结果或已有记录，旧版留存不计入当前记录', () => {
+    const record = source(1, note({ kind: 'faction', name: '青衣社', topic: '驻地' }));
+    const render = (archivePool, query = '', enabled = true) =>
+        renderNarrativeView({ archivePool }, { category: 'faction', allowedCategories: ['faction'], query, enabled });
+    assert.match(render([{ ...record, legacyNarrative: true }]), /sw-flag-empty/);
+    assert.doesNotMatch(view([], 'faction'), /sw-flag-empty/);
+    for (const pool of [[], [record]]) {
+        const search = render(pool, '北盟');
+        assert.match(search, /sw-narrative-tools[\s\S]*没有匹配的记录/);
+        assert.doesNotMatch(search, /sw-flag-empty/);
+    }
+    for (const enabled of [true, false]) {
+        const populated = render([record], '', enabled);
+        assert.match(populated, /1 项[\s\S]*青衣社 · 驻地/);
+        assert.doesNotMatch(populated, /sw-flag-empty|sw-flag-guide/);
+    }
+});
+
 test('个人经历按主人唯一别名筛选，旁观者与同场者不继承他人认知', () => {
     const personal = (name, state) => note({ kind: 'experience', name, state, evidence: name + state, people: ['小青', '阮红'], visibility: 'private' });
     const memory = { stateLedger: ledger('东市', { aliases: ['小青'] }),

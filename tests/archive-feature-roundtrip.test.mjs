@@ -20,7 +20,9 @@ test('place, relationship and world archive records survive normalization, backu
         placeNotes: [{ name: '白鹭渡', region: '南港', aliases: ['旧渡口'], people: ['阿绫', '沈舟'], kind: 'seen',
             evidence: '阿绫在白鹭渡将铜印交还沈舟。', visibility: 'public' }],
         relationNotes: [{ from: '阿绫', to: '沈舟', fromKey: '阿绫', toKey: '沈舟', kind: 'debt', topic: '铜印', status: 'ended',
-            visibility: 'public', knownBy: ['阿绫', '沈舟'], evidence: '阿绫在白鹭渡将铜印交还沈舟。' }],
+            visibility: 'public', knownBy: ['阿绫', '沈舟'], evidence: '阿绫在白鹭渡将铜印交还沈舟。' },
+            { from: '阿绫', to: '沈舟', kind: 'attitude', topic: '合作', status: 'active', state: '愿意继续同行',
+                visibility: 'public', knownBy: ['沈舟'] }],
         worldNotes: [{ id: 'harbor-repair', actor: '沈舟', thread: '渡船维修', activity: '船匠完成渡船维修', location: '南港', time: '次日',
             stage: 'resolved', kind: 'observed', impact: 'routine', visibility: 'observable', observable: '船匠告知渡船已修好',
             evidence: '次日，船匠告知渡船已修好。', decision: 'accepted' }],
@@ -42,6 +44,9 @@ test('place, relationship and world archive records survive normalization, backu
         ...DEFAULT_SETTINGS, autoHideOldMessages: false, enableRetrieval: false, placeMemory: true, relationshipMemory: true, worldMode: 'off',
     }, [], '沈舟', { generationEnd: 3, placeQuery: '旧渡口', relationshipQuery: '阿绫借铜印' });
     assert.ok(assembled.messages.some(message => message.extra?.suwei_kind === 'place' && message.mes.includes('白鹭渡')));
-    assert.ok(assembled.messages.some(message => message.extra?.suwei_kind === 'relationship' && message.mes.includes('已结束')));
+    const relations = assembled.messages.filter(message => message.extra?.suwei_kind === 'relationship');
+    assert.equal(relations.length, 1);
+    assert.match(relations[0].mes, /愿意继续同行/);
+    assert.doesNotMatch(relations[0].mes, /已结束|铜印/);
 });
 

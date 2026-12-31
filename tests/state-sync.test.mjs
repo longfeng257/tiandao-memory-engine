@@ -42,7 +42,7 @@ test('state protocol parses data without changing source and rejects incomplete 
 
 test('protocol instructions are explicit about deltas, physical identity and continuation', () => {
     const prompt = buildStateUpdateInstruction(5, true);
-    for (const text of ['baseRound', '只返回变化字段', '物品不限条数', '衣物追踪', 'placedItems', 'inventoryAdd、inventoryRemove、placedItemsAdd、placedItemsRemove', '续写', 'data-suwei-state', '未回应的要求', '时间不可解析', '不猜测过期']) assert.ok(prompt.includes(text));
+    for (const text of ['baseRound', '只返回变化字段', '物品不限条数', '衣物追踪', 'placedItems', 'inventoryAdd、inventoryRemove、placedItemsAdd、placedItemsRemove', '续写', 'data-suwei-state', '未被接受的邀请', '未明示留空', '过期不能推断失约或取消']) assert.ok(prompt.includes(text), text);
     assert.ok(prompt.includes('"baseRound":5'));
     assert.match(prompt, /<details hidden data-suwei-state="1">/);
 });
@@ -117,7 +117,8 @@ test('离场四十轮后按唯一别名更新状态，备份、增量回放及�
     for (let n = 3; n <= 42; n++) advance(memory, n, { time: '第' + n + '天' });
     assert.deepEqual(memory.stateLedger.characters.甲.variables, original);
     assert.doesNotMatch(buildInjectedMemoryPrompt(memory, [], '', { loadedCharacters: [] }), /难度\.上限/);
-    assert.match(buildInjectedMemoryPrompt(memory, [], '', { loadedCharacters: ['甲'] }), /"信任":70/);
+    assert.doesNotMatch(buildInjectedMemoryPrompt(memory, [], '', { loadedCharacters: ['甲'] }), /"信任":70/);
+    assert.match(buildInjectedMemoryPrompt(memory, [], '', { roleplayNames: ['雪岚'], loadedCharacters: [] }), /"信任":70/);
     const changes = { relationships: { 乙: { 信任: 0 } }, 标签: [false], 备注: '<status>重逢</status>' };
     advance(memory, 43, { characters: { 雪岚: { present: true, variables: changes, variablesRemove: [['难度.上限']] } } });
     const loaded = parseMemoryBackup(JSON.stringify(createMemoryBackup(memory, 'branch')), 'branch').memory;
@@ -126,7 +127,7 @@ test('离场四十轮后按唯一别名更新状态，备份、增量回放及�
     assert.deepEqual(variables.relationships.乙, { 信任: 0, 结盟: false });
     assert.deepEqual(variables.标签, [false]);
     assert.equal(Object.hasOwn(variables, '难度.上限'), false);
-    assert.doesNotMatch(buildInjectedMemoryPrompt(loaded), /<status>/);
+    assert.doesNotMatch(buildInjectedMemoryPrompt(loaded, [], '甲'), /<status>/);
     assert.deepEqual(getStateLedgerAtMessage(loaded, 1).ledger.characters.甲.variables, original);
     assert.deepEqual(getStateLedgerAtMessage(loaded, 83).ledger.characters.甲.variables, original);
     assert.equal(rollbackMemoryFromMessageIndex(loaded, 84), true);
@@ -189,7 +190,12 @@ test('默认随 L0 更新与两种逐轮协议共用变量规则，整组省略�
     await summarizeSingleTurn(SETTINGS, memory, { startMessageId: 0, endMessageId: 1, roundNumber: 1, shouldCommit: () => true,
         dialogueText: '甲的寒冷状态已解除。' });
     assert.equal(calls.length, 1);
-    for (const prompt of [calls[0][0].content, buildStateUpdateInstruction(1, false), buildStateUpdateInstruction(1, true)]) {
+    for (const prompt of [calls[0][0].content, buildStateUpdateInstruction(1, false, SETTINGS), buildStateUpdateInstruction(1, true, SETTINGS)]) {
+        assert.match(prompt, /人物关系已关闭/);
+        assert.match(prompt, /状态栏定向分数由插件独立读取/);
+        assert.match(prompt, /variablesRemove/);
+    }
+    for (const prompt of [buildStateUpdateInstruction(1, false), buildStateUpdateInstruction(1, true)]) {
         assert.match(prompt, /variables\.relationships/);
         assert.match(prompt, /variablesRemove/);
         assert.match(prompt, /不因人物离场而清零/);
@@ -222,12 +228,13 @@ test('a growth selector read from the injected snapshot removes only its exact s
     ].map(entry => ({ ...entry, state: '遇事先核实再行动', evidence: '明确表示今后先核查。' }));
     advance(memory, 1, { characters: {
         [characterKey]: { canonicalName: '林遥', growth },
-        [target]: { canonicalName: '沈砚' },
-        [otherTarget]: { canonicalName: '苏晴' },
+        [target]: { canonicalName: '沈砚', importance: 'supporting', importanceReason: '持续指导林遥学习' },
+        [otherTarget]: { canonicalName: '苏晴', importance: 'supporting', importanceReason: '长期与林遥共同调查' },
     } });
     const chat = [{ is_user: true, mes: '问起往后的打算' }, { is_user: false, mes: '她决定先核查。' }, { is_user: true, mes: '继续交谈' }];
     const before = JSON.stringify(memory);
-    const plan = buildChatHistoryReplacement(memory, chat, chat, { ...SETTINGS, stateUpdateMode: 'main_response' }, [], characterKey, { generationType: 'normal' });
+    const plan = buildChatHistoryReplacement(memory, chat, chat, { ...SETTINGS, relationshipMemory: true,
+        stateUpdateMode: 'main_response' }, [], characterKey, { generationType: 'normal' });
     const snapshot = plan.messages.find(message => message.extra?.suwei_kind === 'ledger');
     const identity = snapshot.mes.match(/账本人物键（更新时沿用）: ([^\n]+)/);
     assert.ok(identity, '账本快照应提供更新用的 JSON 人物键');
@@ -387,7 +394,7 @@ test('placed items survive keyframe snapshots and rollback', () => {
     assert.deepEqual(loaded.stateLedger.characters.甲.placedItems, []);
     assert.deepEqual(loaded.stateLedger.characters.甲.inventory, ['铜钥匙']);
 });
-test('completed incremental todos expire and free space for new promises', () => {
+test('completed incremental todos retain history when new promises arrive', () => {
     const memory = fixture();
     const promises = Array.from({ length: 8 }, (_, index) => '约定' + (index + 1));
     advance(memory, 1, { todosAdd: promises });
@@ -396,19 +403,22 @@ test('completed incremental todos expire and free space for new promises', () =>
     assert.deepEqual(memory.stateLedger.todosAndPromises.slice(0, 2).map(todo => todo.completedRound), [2, 2]);
     const reloaded = normalizeMemoryData(JSON.parse(JSON.stringify(memory)));
     advance(reloaded, 3, { todosComplete: [firstId], todosAdd: ['新约定', ' 新约定 ', '另一项约定'] });
-    assert.deepEqual(reloaded.stateLedger.todosAndPromises.map(todo => todo.text), [...promises.slice(2), '新约定', '另一项约定']);
-    assert.ok(reloaded.stateLedger.todosAndPromises.every(todo => !todo.completed));
+    assert.deepEqual(reloaded.stateLedger.todosAndPromises.map(todo => todo.text), [...promises, '新约定', '另一项约定']);
+    assert.deepEqual(reloaded.stateLedger.todosAndPromises.filter(todo => todo.completed).map(todo => todo.completedRound), [2, 2]);
     assert.equal(getStateLedgerAtMessage(reloaded, 3).ledger.todosAndPromises[0].completedRound, 2);
 });
 
-test('state time changes expire only explicitly past comparable story deadlines', () => {
+test('state time changes keep obligations open and flag only comparable past deadlines for verification', () => {
     const memory = fixture();
     const ledger = applyStateChanges(memory.stateLedger, patch({ time: '第5天', todosAdd: [
         { id: 'past', text: '送信', ownerId: '甲', due: '第4天' },
         { id: 'unknown', text: '回信', ownerId: '甲', due: '尽快' },
     ] }), 5);
-    assert.equal(ledger.todosAndPromises.find(todo => todo.id === 'past').status, 'expired');
-    assert.equal(ledger.todosAndPromises.find(todo => todo.id === 'unknown').status, undefined);
+    assert.ok(ledger.todosAndPromises.every(todo => !todo.completed && !todo.status));
+    const prompt = buildInjectedMemoryPrompt({ stateLedger: ledger }, [], '甲', { roleplayNames: ['甲'], ledgerOnly: true });
+    assert.match(prompt, /送信.*仅核实结果/);
+    assert.match(prompt, /回信.*尽快/);
+    assert.doesNotMatch(prompt, /回信.*仅核实结果/);
 });
 
 test('a player-completed todo is not refreshed by an empty incremental update', () => {
@@ -417,7 +427,8 @@ test('a player-completed todo is not refreshed by an empty incremental update', 
     const sameRound = applyStateChanges(memory.stateLedger, patch({ todosComplete: ['manual'] }), 4);
     assert.equal(sameRound.todosAndPromises[0].completedBy, 'player');
     const nextRound = applyStateChanges(sameRound, patch(), 5);
-    assert.deepEqual(nextRound.todosAndPromises, []);
+    assert.deepEqual(nextRound.todosAndPromises, sameRound.todosAndPromises);
+    assert.equal(nextRound.todosAndPromises[0].completedRound, 4);
 });
 
 test('visibility-only state changes hide and reveal existing private observations without redating them', () => {
@@ -790,7 +801,7 @@ test('canonical and alias patches in one response compose without losing items o
 test('newly introduced aliases in one patch refer to the same character', () => {
     const memory = fixture();
     const next = applyStateChanges(memory.stateLedger, patch({ characters: {
-        乙: { aliases: ['小乙'], inventoryAdd: ['地图'] },
+        乙: { aliases: ['小乙'], inventoryAdd: ['地图'], importance: 'supporting', importanceReason: '持续负责带队寻路' },
         小乙: { inventoryAdd: ['罗盘'] },
     } }), 1);
     assert.deepEqual(Object.keys(next.characters), ['甲', '乙']);

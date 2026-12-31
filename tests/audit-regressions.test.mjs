@@ -5,7 +5,7 @@ import {
  recordStateLedger, getStateLedgerCursor, reconcileMemoryAfterMessageDeletion,
  buildChatMessageFingerprint, buildInjectedMemoryPrompt, getStateLedgerAtMessage,
 } from '../memory-engine.js';
-const actor = extra => ({location:'营地', wear:'布衣', inventory:[], removedItemsLock:[], ...extra});
+const actor = extra => ({importance:'supporting', importanceReason:'持续护送队伍', location:'营地', wear:'布衣', inventory:[], removedItemsLock:[], ...extra});
 const change = (characters, baseRound = 0) => ({version:1,baseRound,changes:{characters}});
 const trait = (state, round) => ({key:'信任',dimension:'relationship',target:'导师',state,evidence:'在剧情中明确作出该决定',sourceRound:round});
 const chat = n => Array.from({length:n},(_,i)=>[{is_user:true,mes:'输入'+(i+1)},{is_user:false,mes:'回复'+(i+1)}]).flat();
@@ -22,7 +22,10 @@ test('a revealed real name replaces the display identity while retaining the sta
  ledger=applyStateChanges(ledger, change({戴面具的引路人:{canonicalName:'沈舟',named:true}}), 2);
  assert.equal(ledger.characters.戴面具的引路人.canonicalName,'沈舟');
  assert.deepEqual(Object.keys(ledger.characters),['戴面具的引路人']);
- assert.match(buildInjectedMemoryPrompt({stateLedger:ledger}), /【沈舟】/);
+ const owner=buildInjectedMemoryPrompt({stateLedger:ledger}, [], '', {roleplayNames:['戴面具的引路人']});
+ assert.match(owner, /【沈舟】/);
+ assert.match(owner, /戴面具的引路人/);
+ assert.doesNotMatch(buildInjectedMemoryPrompt({stateLedger:ledger}), /沈舟/);
  assert.match(buildInjectedMemoryPrompt({stateLedger:ledger}), /戴面具的引路人/);
 });
 

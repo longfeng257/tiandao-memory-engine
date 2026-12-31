@@ -54,7 +54,8 @@ test('growth identity injection keeps stable JSON identities alongside display n
         [characterKey]: { canonicalName: '林遥', growth },
         [target]: { canonicalName: '沈砚' },
     }, todosAndPromises: [] } };
-    const before = JSON.stringify(memory), options = { ledgerOnly: true, snapshotRound: 2 };
+    const before = JSON.stringify(memory), options = { ledgerOnly: true, snapshotRound: 2,
+        relationshipMemory: true, sceneCharacters: [characterKey, target] };
     const plain = buildInjectedMemoryPrompt(memory, [], characterKey, options);
     assert.equal(buildInjectedMemoryPrompt(memory, [], characterKey, { ...options, includeGrowthIdentity: false }), plain);
     assert.deepEqual(readGrowthIdentities(plain), { characterKeys: [], selectors: [] });
@@ -63,7 +64,7 @@ test('growth identity injection keeps stable JSON identities alongside display n
         characterKeys: [characterKey, target],
         selectors: growth.map(({ key, dimension, target }) => ({ key, dimension, target })),
     });
-    for (const text of ['**【林遥】**', '**【沈砚】**', '长期成长·关系与信任 · 沈砚', '长期成长·认知与判断', '先核实再行动']) {
+    for (const text of ['**【林遥】**', '长期成长·关系与信任 · 沈砚', '长期成长·认知与判断', '先核实再行动']) {
         assert.ok(prompt.includes(text), text);
         assert.ok(plain.includes(text), text);
     }
@@ -72,10 +73,11 @@ test('growth identity injection keeps stable JSON identities alongside display n
     const verboseMemory = structuredClone(memory);
     for (const entry of verboseMemory.stateLedger.characters[characterKey].growth) {
         entry.evidence = '冗长证据'.repeat(120);
-        entry.sourceRound = 999;
     }
     assert.equal(buildInjectedMemoryPrompt(verboseMemory, [], characterKey, options), plain);
     assert.equal(buildInjectedMemoryPrompt(verboseMemory, [], characterKey, { ...options, includeGrowthIdentity: true }), prompt);
+    for (const entry of verboseMemory.stateLedger.characters[characterKey].growth) entry.sourceRound = 999;
+    assert.doesNotMatch(buildInjectedMemoryPrompt(verboseMemory, [], characterKey, options), /先核实再行动/);
     for (const match of prompt.matchAll(/(?:账本人物键（更新时沿用）: |；更新标识: )([^\n]+)/g)) {
         assert.doesNotMatch(match[1], /[<>]/);
     }
@@ -84,7 +86,7 @@ test('growth identity injection keeps stable JSON identities alongside display n
     assert.equal(JSON.stringify(memory), before);
 });
 
-test('legacy relationship growth and its selector are private to the owner without hiding other growth', () => {
+test('legacy growth and its selector remain private to the owner and honor the relationship switch', () => {
     const ledger = growthSnapshot(1);
     const owner = ledger.characters['人物-1'], target = ledger.characters['对象-1'];
     owner.aliases.push('同名者');
@@ -97,13 +99,18 @@ test('legacy relationship growth and its selector are private to the owner witho
     for (const viewer of ['人物-1', '林遥1', '旅人', '沈砚1', '', '未登记者', '同名者']) {
         const self = ['人物-1', '林遥1', '旅人'].includes(viewer);
         for (const includeGrowthIdentity of [false, true]) {
-            const prompt = buildInjectedMemoryPrompt(memory, [], viewer, { ledgerOnly: true, includeGrowthIdentity });
-            assert.match(prompt, /长期成长·认知与判断: 查过原件再决定/);
-            if (self) assert.match(prompt, /长期成长·关系与信任 · 沈砚1: 当前判断1/);
-            else assert.doesNotMatch(prompt, /长期成长·关系与信任|当前判断1|明确约定1|信任-1/);
+            const options = { ledgerOnly: true, includeGrowthIdentity, sceneCharacters: ['对象-1'] };
+            const prompt = buildInjectedMemoryPrompt(memory, [], viewer, { ...options, relationshipMemory: true });
+            if (self) {
+                assert.match(prompt, /长期成长·认知与判断: 查过原件再决定/);
+                assert.match(prompt, /长期成长·关系与信任 · 沈砚1: 当前判断1/);
+                const disabled = buildInjectedMemoryPrompt(memory, [], viewer, { ...options, relationshipMemory: false });
+                assert.match(disabled, /查过原件再决定/);
+                assert.doesNotMatch(disabled, /长期成长·关系与信任|当前判断1|明确约定1|信任-1/);
+            } else assert.doesNotMatch(prompt, /查过原件再决定|长期成长·关系与信任|当前判断1|明确约定1|信任-1/);
             const { characterKeys, selectors } = readGrowthIdentities(prompt);
             assert.deepEqual(characterKeys.sort(), includeGrowthIdentity ? ['人物-1', '对象-1'] : []);
-            assert.deepEqual(selectors, includeGrowthIdentity ? (self ? [relation, judgment] : [judgment]) : []);
+            assert.deepEqual(selectors, includeGrowthIdentity && self ? [relation, judgment] : []);
         }
     }
     assert.deepEqual(memory, before);
@@ -117,7 +124,8 @@ for (const generationType of ['normal', 'swipe', 'continue']) {
         if (generationType === 'normal') f.fullChat.push({ is_user: true, mes: '当前问题' });
         const before = JSON.stringify(f.memory);
         const core = f.core(f.fullChat.length - (generationType === 'swipe' ? 1 : 0));
-        const plan = build(f, { core, settings: { stateUpdateMode: 'main_response', autoHideOldMessages: false }, options: { generationType } });
+        const plan = build(f, { core, settings: { stateUpdateMode: 'main_response', relationshipMemory: true,
+            autoHideOldMessages: false }, options: { generationType } });
         const expectedRound = generationType === 'normal' ? 3 : 2;
         const ledgerIndex = plan.messages.findIndex(message => message.extra?.suwei_kind === 'ledger');
         const ledger = plan.messages[ledgerIndex];
@@ -156,7 +164,7 @@ test('growth identities and state protocol share the same mode and generation ga
             const label = String(stateUpdateMode) + '/' + String(generationType);
             const expected = stateUpdateMode === 'main_response' && !['quiet', 'impersonate'].includes(generationType);
             const plan = build(f, { core: f.core(f.fullChat.length - (generationType === 'swipe' ? 1 : 0)),
-                settings: { stateUpdateMode }, options: { generationType } });
+                settings: { stateUpdateMode, relationshipMemory: true }, options: { generationType } });
             const ledger = plan.messages.find(message => message.extra?.suwei_kind === 'ledger');
             const identities = readGrowthIdentities(ledger.mes);
             assert.equal(identities.characterKeys.length > 0, expected, label);
@@ -172,12 +180,13 @@ test('growth identities and state protocol share the same mode and generation ga
 test('growth context keeps eight public cleaned messages and up to 1000 characters per message', () => {
     const f = fixture(5);
     const growth = [{ key: '核验', dimension: 'cognition', state: '私下要求核实账目', evidence: '她说要查原件',
-        phase: 'tentative', sourceRound: 1, situation: '账簿', behavior: '逐页核对' }];
+        phase: 'stable', turningPoint: true, sourceRound: 1, situation: '账簿', behavior: '逐页核对' }];
     for (const entry of f.memory.archivePool) entry.postStateSnapshot = { characters: { 旅人: {}, 阿岚: { growth } }, todosAndPromises: [] };
     f.memory.stateLedger = structuredClone(f.memory.archivePool.at(-1).postStateSnapshot);
     for (const message of f.fullChat) message.mes = '雨停了。';
     f.fullChat[2].mes = '<story>她拿出账簿。' + '说明'.repeat(300) + '</story>';
-    const options = { settings: { sceneMemory: true, autoHideOldMessages: false, targetContentTags: 'story' } };
+    const options = { settings: { sceneMemory: true, autoHideOldMessages: false, targetContentTags: 'story' },
+        options: { roleplayNames: ['阿岚'] } };
     const ledgerText = () => build(f, options).messages.find(message => message.extra?.suwei_kind === 'ledger').mes;
     assert.match(ledgerText(), /逐页核对/);
     for (const mes of ['<private><story>账簿</story></private>雨停了。', '<story><thinking>账簿</thinking>雨停了。</story>',
@@ -212,7 +221,8 @@ test('history forwards exact roleplay owner names to growth recall', () => {
         key: '信任', dimension: 'relationship', target: '旅人', state: '私下愿意托付', evidence: '仅本人知道的判断',
     }] } }, todosAndPromises: [] };
     f.memory.stateLedger = structuredClone(f.memory.archivePool[0].postStateSnapshot);
-    const ledger = options => build(f, { options }).messages.find(message => message.extra?.suwei_kind === 'ledger').mes;
+    const ledger = options => build(f, { settings: { relationshipMemory: true }, options })
+        .messages.find(message => message.extra?.suwei_kind === 'ledger').mes;
     assert.doesNotMatch(ledger({}), /私下愿意托付/);
     assert.match(ledger({ roleplayNames: ['人物键'] }), /私下愿意托付/);
     assert.match(ledger({ roleplayNames: ['阿岚'] }), /私下愿意托付/);

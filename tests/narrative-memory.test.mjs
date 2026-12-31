@@ -219,7 +219,7 @@ test('renamed experience owners keep a stable key and require explicit host auth
 });
 
 
-test('代词重逢可取回公开借债，角色只显示可见习惯，200 人账本不会被裁掉', () => {
+test('代词重逢取回本人知晓的关系，旧借债和他人私下习惯不外泄，200 人账本不会被裁掉', () => {
     const m = createEmptyMemoryData();
     const growth = mergeGrowth([], [{ dimension: 'relationship', key: '信任', target: '阿绫', state: '私下决定疏远',
         evidence: '不让阿绫知道那封信。', behavior: '谈行程时只报出发时间' }], 1);
@@ -228,17 +228,19 @@ test('代词重逢可取回公开借债，角色只显示可见习惯，200 人�
     chars.沈舟 = { present: false, importance: 'core', growth, lastSeenRound: 1 };
     for (let i = 0; i < 198; i++) chars['商人' + i] = { present: false, importance: 'supporting', inventory: ['水壶', '路引'], location: '北城' };
     m.archivePool = [{ ...entry(1), postStateSnapshot: { characters: { 沈舟: { present: true } } },
-        relationNotes: [{ from: '沈舟', to: '阿绫', fromKey: '沈舟', toKey: '阿绫', kind: 'debt', topic: '借款', status: 'active', visibility: 'public', knownBy: [], evidence: '借走三十两。' }] },
+        relationNotes: [{ from: '沈舟', to: '阿绫', fromKey: '沈舟', toKey: '阿绫', kind: 'debt', topic: '借款', status: 'active', visibility: 'public', knownBy: [], evidence: '借走三十两。' },
+            { from: '沈舟', to: '阿绫', kind: 'other', topic: '借贷关系', state: '仍是阿绫的债务人', status: 'active', visibility: 'public', knownBy: ['阿绫'] }] },
         { ...entry(2), postStateSnapshot: { characters: { 沈舟: { present: false } } } }];
     const chat = [...story(300), { is_user: false, mes: '多年后，沈舟推门而入。' }, { is_user: true, mes: '我看着他。' }];
     const scoped = assemble(m, chat, { scopedLedger: true, relationshipMemory: true });
-    assert.match(byKind(scoped, 'relationship'), /借走三十两/);
+    assert.match(byKind(scoped, 'relationship'), /仍是阿绫的债务人/);
     assert.match(byKind(scoped, 'reunion'), /第 2 轮/);
-    assert.match(byKind(scoped, 'ledger'), /只报出发时间/);
-    assert.doesNotMatch(scoped.text, /私下决定疏远|不让阿绫知道|商人197/);
-    assert.match(scoped.sceneSummary, /2\/200/);
+    assert.doesNotMatch(scoped.text, /借走三十两|只报出发时间|私下决定疏远|不让阿绫知道|商人197/);
+    assert.match(scoped.sceneSummary, /1\/200 人（阿绫/);
     const full = assemble(m, chat, { scopedLedger: false });
-    assert.match(full.text, /商人197/);
+    assert.doesNotMatch(full.text, /商人197|水壶|路引|私下决定疏远/);
+    const self = assemble(m, chat, { scopedLedger: false, relationshipMemory: true }, { roleplayNames: ['沈舟'] });
+    assert.match(byKind(self, 'ledger'), /私下决定疏远/);
     assert.equal(Object.keys(chars).length, 200);
-    assert.ok(byKind(scoped, 'ledger').length < byKind(full, 'ledger').length / 5);
+    assert.deepEqual(chars.商人197.inventory, ['水壶', '路引']);
 });

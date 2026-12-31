@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
     applyTodoChanges, isTodoActive, isTodoInvolved, isTodoKnown, mergeTodoList,
-    normalizeTodoList, pruneExpiredCompletedTodos, validateTodo, expireTodosByStoryTime,
+    normalizeTodoList, pruneExpiredCompletedTodos, validateTodo, expireTodosByStoryTime, isTodoOverdue,
 } from '../todo-memory.js';
 import {
     applyStateChanges, buildChatMessageFingerprint, buildInjectedMemoryPrompt, buildNarrativeStoryView,
@@ -13,7 +13,7 @@ import { createMemoryBackup, parseMemoryBackup } from '../memory-backup.js';
 
 const joint = {
     id: 'gate', text: '城门会合', ownerId: '甲', participantIds: ['乙'], awareIds: ['丙'],
-    counterparty: '丁', due: '明日辰时', source: '甲乙约定', sourceRound: 2,
+    counterparty: '丁', due: '明日辰时', sourceRound: 2,
 };
 
 test('旧字符串与文本别名保留原完成语义，无归属不默认分配给玩家', () => {
@@ -32,7 +32,7 @@ test('旧字符串与文本别名保留原完成语义，无归属不默认分�
 });
 
 test('共同约定共用一个 ID，只有明确参与者与额外知情人知道', () => {
-    const [todo] = normalizeTodoList([{ ...joint, participantIds: ['乙', ' 乙 '], awareIds: ['丙', '丙'] }]);
+    const [todo] = normalizeTodoList([{ ...joint, source: '旧版引文', participantIds: ['乙', ' 乙 '], awareIds: ['丙', '丙'] }]);
     assert.deepEqual(todo, { ...joint, completed: false, completedBy: '', completedRound: 0 });
     for (const id of ['甲', '乙']) {
         assert.equal(isTodoInvolved(todo, id), true);
@@ -89,22 +89,22 @@ test('原文歧义时增量与全量均不完成，指定 ID 只完成对应主�
     assert.deepEqual(marked[0], { ...todos[0], completed: true, completedBy: 'model', completedRound: 3 });
     assert.deepEqual(marked[1], todos[1]);
     assert.deepEqual(mergeTodoList(marked, [], 3), marked);
-    assert.deepEqual(applyTodoChanges(marked, { todosComplete: [joint.id] }, 4), [todos[1]]);
+    assert.deepEqual(applyTodoChanges(marked, { todosComplete: [joint.id] }, 4), marked);
 });
 
-test('唯一原文完成和手动完成当轮保留，次轮清理且不刷新玩家记录', () => {
+test('唯一原文完成和手动完成跨轮保留，重算不刷新玩家记录', () => {
     const previous = [joint, { id: 'manual', text: '还书', completed: true, completedBy: 'player', completedRound: 3 }];
     const done = applyTodoChanges(previous, { todosComplete: ['manual', joint.text] }, 3);
     assert.deepEqual(done.map(todo => todo.completedBy), ['model', 'player']);
     assert.deepEqual(mergeTodoList(done, [joint, '还书'], 3), done);
     assert.deepEqual(pruneExpiredCompletedTodos(done, 0), done);
-    assert.deepEqual(mergeTodoList(done, [], 4), []);
-    assert.deepEqual(mergeTodoList(done, done, 4), []);
+    assert.deepEqual(mergeTodoList(done, [], 4), done);
+    assert.deepEqual(mergeTodoList(done, done, 4), done);
     const full = mergeTodoList([joint], [{ id: joint.id, text: joint.text, completed: true }], 3);
     assert.deepEqual(full, done.slice(0, 1));
     const fresh = mergeTodoList([], [{ text: '本轮借还', completed: true }], 3);
     assert.equal(fresh[0].completedRound, 3);
-    assert.deepEqual(mergeTodoList(fresh, undefined, 4), []);
+    assert.deepEqual(mergeTodoList(fresh, undefined, 4), fresh);
 });
 
 test('增量兼容旧字符串及别名，按原有规则去重并记录新增轮次', () => {
@@ -140,10 +140,10 @@ test('未知 ID 和无主责同文不能覆盖、完成或扩散原约定', () =
     assert.ok(separate.some(todo => todo.ownerId === '丁' && todo.id !== joint.id));
 });
 
-test('取消与失效只认 ID，保留非活动状态且不会被同文更新重新激活', () => {
+test('取消与失约只认 ID，保留非活动状态且不会被同文更新重新激活', () => {
     const previous = [joint, { id: 'mail', text: 'deliver' }];
     const closed = applyTodoChanges(previous, { todosCancel: ['gate'], todosExpire: ['mail'] }, 3);
-    assert.deepEqual(closed.map(todo => todo.status), ['cancelled', 'expired']);
+    assert.deepEqual(closed.map(todo => todo.status), ['cancelled', 'missed']);
     assert.ok(closed.every(todo => !isTodoActive(todo) && !todo.completed && validateTodo(todo)));
     assert.deepEqual(mergeTodoList(closed, previous, 4), closed);
     assert.deepEqual(applyTodoChanges(closed, { todosComplete: ['gate', 'mail'] }, 4), closed);
@@ -175,7 +175,7 @@ test('模型补丁严格验证整个批次，非法条目或互斥操作不会�
     }
 });
 
-test('只有可比较的明确故事时间越过期限才自动失效', () => {
+test('只有可比较的明确故事时间越过期限才提示核实，旧档自动过期不等同失约', () => {
     const items = normalizeTodoList([
         { id: 'past', text: '送信', due: '第3天' },
         { id: 'same', text: '会合', due: '第4天' },
@@ -183,10 +183,9 @@ test('只有可比较的明确故事时间越过期限才自动失效', () => {
         { id: 'other-calendar', text: '取物', due: '2026-05-01' },
     ]);
     const expired = expireTodosByStoryTime(items, '第4天');
-    assert.equal(expired.find(todo => todo.id === 'past').status, 'expired');
-    assert.equal(expired.find(todo => todo.id === 'same').status, undefined);
-    assert.equal(expired.find(todo => todo.id === 'relative').status, undefined);
-    assert.equal(expired.find(todo => todo.id === 'other-calendar').status, undefined);
+    assert.deepEqual(expired, items);
+    assert.deepEqual(expired.filter(item => isTodoOverdue(item, '第4天')).map(item => item.id), ['past']);
+    assert.deepEqual(normalizeTodoList([{ ...items[0], status: 'expired' }]), [items[0]]);
     assert.deepEqual(expireTodosByStoryTime(items, '未知时间'), items);
 });
 
@@ -205,10 +204,11 @@ function roundTrip(memory) {
     return restored.memory;
 }
 
-test('引擎全量和增量按稳定人物键合并，省略与空占位保留原参与、知情和依据', () => {
+test('引擎全量和增量按稳定人物键合并，省略与空占位保留参与和知情且不保存引文', () => {
+    const ongoing = { importance: 'supporting', importanceReason: '承担后续护送委托' };
     const ledger = mergeStateLedger(createEmptyMemoryData().stateLedger, {
-        characters: { 林禾: { aliases: ['小禾'] }, 陆青: { aliases: ['青姐'] }, 沈秋: { aliases: ['阿秋'] } },
-        todosAndPromises: [{ ...joint, ownerId: '小禾', participantIds: ['青姐'], awareIds: ['阿秋'] }],
+        characters: { 林禾: { ...ongoing, aliases: ['小禾'] }, 陆青: { ...ongoing, aliases: ['青姐'] }, 沈秋: { ...ongoing, aliases: ['阿秋'] } },
+        todosAndPromises: [{ ...joint, ownerId: '小禾', participantIds: ['青姐'], awareIds: ['阿秋'], source: '旧版依据' }],
     }, 2);
     const [initial] = ledger.todosAndPromises;
     assert.deepEqual(initial, { ...joint, ownerId: '林禾', participantIds: ['陆青'], awareIds: ['沈秋'],
@@ -225,7 +225,7 @@ test('引擎全量和增量按稳定人物键合并，省略与空占位保留�
     }
 });
 
-test('同文不同主责的指定 ID 不可串改，清理已完成项时也不把歧义原文转给另一人', () => {
+test('同文不同主责的指定 ID 不可串改，跨轮保留已完成项时也不把歧义原文转给另一人', () => {
     const other = { id: 'other', ownerId: '丁', text: joint.text, awareIds: ['戊'] };
     const ledger = change(createEmptyMemoryData().stateLedger, { todosAdd: [joint, other] }, 2);
     const collision = { ...joint, ownerId: other.ownerId };
@@ -234,7 +234,7 @@ test('同文不同主责的指定 ID 不可串改，清理已完成项时也不�
     assert.deepEqual(marked.todosAndPromises[1], ledger.todosAndPromises[1]);
     for (const next of [change(marked, { todosComplete: [joint.text] }, 4),
         mergeStateLedger(marked, { todosAndPromises: [{ text: joint.text, completed: true }] }, 4)]) {
-        assert.deepEqual(next.todosAndPromises, ledger.todosAndPromises.slice(1));
+        assert.deepEqual(next.todosAndPromises, marked.todosAndPromises);
     }
 });
 
@@ -242,14 +242,14 @@ test('次轮重放已完成事项时，原 ID、缺 ID、换 ID、旧字符串�
     const ledger = change(createEmptyMemoryData().stateLedger, { todosAdd: [joint] }, 2);
     const marked = change(ledger, { todosComplete: [joint.id] }, 3);
     for (const echo of [joint, { ...joint, id: '' }, { ...joint, id: 'different' }, joint.text]) {
-        for (const next of bothUpdates(marked, [echo], 4)) assert.deepEqual(next.todosAndPromises, []);
+        for (const next of bothUpdates(marked, [echo], 4)) assert.deepEqual(next.todosAndPromises, marked.todosAndPromises);
     }
-    assert.deepEqual(mergeStateLedger(marked, { todosAndPromises: [{ text: joint.text, done: true }] }, 4).todosAndPromises, []);
+    assert.deepEqual(mergeStateLedger(marked, { todosAndPromises: [{ text: joint.text, done: true }] }, 4).todosAndPromises, marked.todosAndPromises);
 });
 
-test('取消与失效只允许指定已有 ID，换 ID 或省略归属的旧文案不会回显', () => {
+test('取消与失约只允许指定已有 ID，换 ID 或省略归属的旧文案不会回显', () => {
     const ledger = change(createEmptyMemoryData().stateLedger, { todosAdd: [joint] }, 2);
-    for (const status of ['cancelled', 'expired']) {
+    for (const status of ['cancelled', 'missed']) {
         const closed = mergeStateLedger(ledger, { todosAndPromises: [{ id: joint.id, text: joint.text, status }] }, 3);
         assert.deepEqual(closed.todosAndPromises, [{ ...ledger.todosAndPromises[0], status }]);
         for (const echo of [joint.text, { ...joint, id: 'wrong' }, { ...joint, id: '', ownerId: '' }]) {
@@ -278,7 +278,7 @@ test('未知 ID 的结算不生成幽灵记录，也不通过原文完成其他�
     assert.deepEqual(next.todosAndPromises, ledger.todosAndPromises);
 });
 
-test('合成三轮状态备份往返，逐次删尾轮恢复完成、取消、失效和知情范围', () => {
+test('合成三轮状态备份往返，逐次删尾轮恢复完成、取消、失约和知情范围', () => {
     const memory = createEmptyMemoryData(), chat = [], states = [];
     const changes = [
         { todosAdd: [joint, { id: 'boat', text: '明日摆渡', ownerId: '乙' }, { id: 'letter', text: '送信', ownerId: '丙' }] },
@@ -292,9 +292,9 @@ test('合成三轮状态备份往返，逐次删尾轮恢复完成、取消、�
         assert.equal(recordStateLedger(memory, { roundNumber: round, endMessageId: chat.length - 1 }, ledger), true);
         states.push(structuredClone(ledger.todosAndPromises));
     }
-    assert.deepEqual(states[1].map(todo => todo.status || todo.completedBy), ['model', 'cancelled', 'expired']);
+    assert.deepEqual(states[1].map(todo => todo.status || todo.completedBy), ['model', 'cancelled', 'missed']);
     assert.deepEqual(states[1][0].awareIds, ['丙', '戊']);
-    assert.deepEqual(states[2].map(todo => todo.id), ['boat', 'letter', 'return']);
+    assert.deepEqual(states[2].map(todo => todo.id), ['gate', 'boat', 'letter', 'return']);
     const restored = roundTrip(memory);
     for (let round = 3; round >= 1; round--) {
         assert.deepEqual(restored.stateLedger.todosAndPromises, states[round - 1]);

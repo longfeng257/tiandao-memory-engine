@@ -3,13 +3,15 @@ import {
     formatRemovedItem, formatWearText, normalizeCharacterItems, parseRoundRange, resolveStateLedgerAfterEntry,
 } from './memory-engine.js';
 import { normalizeGrowth, normalizeGrowthRemovals } from './character-memory.js';
-import { validateTodo } from './todo-memory.js';
+import { containsEvidence } from './evidence-view.js';
+import { filterDeletedTodos, TODO_KINDS, TODO_STATES, todoKind, todoStatus, validateTodo } from './todo-memory.js';
 
 const lists = ['inventory', 'placedItems'];
 const commands = lists.flatMap(field => [field + 'Add', field + 'Remove']);
 const statusFields = ['location', 'addressing', 'bodyStatus', 'statusAndAction', 'wear', 'present', 'viewTarget', 'viewTargetVisible'];
 const todoCommands = ['todosAdd', 'todosComplete', 'todosCancel', 'todosExpire'];
-const todoFields = ['id', 'text', 'ownerId', 'participantIds', 'awareIds', 'counterparty', 'due', 'source'];
+const todoFields = ['id', 'kind', 'text', 'ownerId', 'participantIds', 'awareIds', 'statusAwareIds', 'counterparty',
+    'time', 'due', 'permanent', 'routine', 'completedAt'];
 const labels = { inventory: '随身', placedItems: '放置', location: '地点', addressing: '称呼', bodyStatus: '身体状态',
     statusAndAction: '行动', wear: '穿戴', present: '在场', viewTarget: '视线', viewTargetVisible: '视线可见' };
 const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
@@ -128,20 +130,20 @@ export function scanLedgerCleanup(memory, scopes, rows, warnings) {
 export function ledgerCleanupRequest(memory, scopes) {
     const context = {};
     const rules = [
-        '返回 {"edits":[{"evidence":"本段原文的连续短摘录","changes":{}}]}，无修正返回 {"edits":[]}。每组只处理一件事，不能漏掉关联方。',
-        '按时间顺序核对同一事项，采用本段末次明确结果。只报有证据的遗漏、矛盾或重复；不改写同义描述，不把计划、猜测、回忆当成已经发生。evidence 必须逐字摘自本段原文，不拼接、不引用账本。',
+        '返回 {"edits":[{"changes":{}}]}，无修正返回 {"edits":[]}。每组只处理一件事，不能漏掉关联方。',
+        '按时间顺序逐人核对同一事项，采用本段末次明确结果。只报明确的遗漏、矛盾或重复，不改写同义描述。按本人当时所知简述，不附引文或对话。计划、猜测、回忆均不算已经发生。',
         '参考是当前账本。只根据本段明确事实校正仍有效的当前记录，不重放早期过程，不因未提及而删除。人物仅用已有账本键，禁止修改身份、时间、轮次或未列字段。',
     ];
     if (['characters', 'items', 'growth', 'todos'].some(k => scopes.has(k))) {
         const fields = ['canonicalName', 'aliases'];
         if (scopes.has('items')) fields.push(...lists, 'removedItemsLock');
-        if (scopes.has('characters')) fields.push(...statusFields, 'locationEvidence', 'addressingEvidence');
+        if (scopes.has('characters')) fields.push(...statusFields);
         context.characters = Object.fromEntries(Object.entries(memory.stateLedger.characters).map(([name, info]) => {
             const current = pick(info, fields);
             if (typeof current.wear === 'string') current.wear = formatWearText(current.wear);
             if (Array.isArray(current.removedItemsLock)) current.removedItemsLock = current.removedItemsLock.map(formatRemovedItem);
             if (scopes.has('growth')) current.growth = (info.growth || []).filter(g => g.dimension !== 'relationship')
-                .map(g => pick(g, ['dimension', 'key', 'target', 'state', 'evidence', 'time', 'trigger']));
+                .map(g => pick(g, ['dimension', 'key', 'state', 'time', 'trigger']));
             return [name, current];
         }));
     }
@@ -149,24 +151,23 @@ export function ledgerCleanupRequest(memory, scopes) {
     if (scopes.has('items')) rules.push(`changes.characters[人物键] 仅用 ${commands.join('、')} 字符串数组操作物品，每组一件。沿用含颜色、编号、所有者的稳定名称，冒号后写现状。转交、放下、取回须同组写出来源 Remove 与目标 Add。同物异名须有明确同一实物证据，Remove 旧名并 Add 保留项。穿戴中或已脱下的衣物不得新增到随身或放置物品。不得操作卸装锁。`);
     if (scopes.has('growth')) rules.push('changes.characters[人物键].growth 用 [{dimension,key,state}]，可附 trigger、time；growthRemove 用 [{dimension,key}] 精确删除。dimension 仅 lifeStage、nature、cognition、personality、values，前两者以维度名为 key。不要返回历史或关系。');
     if (scopes.has('todos')) {
-        context.todosAndPromises = (memory.stateLedger.todosAndPromises || []).map(t => typeof t === 'string' ? { text: t }
-            : pick(t, [...todoFields, 'completed', 'status']));
-        rules.push(`changes.todosAdd 使用 [{${todoFields.join(',')}}]，新增省略 id，修改沿用唯一原 id，参与和知情者为人物键数组。todosComplete、todosCancel、todosExpire 只用已有未结事项的 id 数组。保留已完成及共享约定的身份。`);
+        context.todosAndPromises = (memory.stateLedger.todosAndPromises || []).filter(t => isTodoActive(t) || t.inferred)
+            .map(t => typeof t === 'string' ? { text: t } : pick(t, [...todoFields, 'completed', 'inferred']));
+        rules.push(`changes.todosAdd 使用 [{${todoFields.join(',')}}]，只收明确要跨轮跟进的事项。新增省略 id，改期沿用唯一原 id。kind 用 task 记工作事件，promise 记已说定的生活约定。time 是执行时间，due 是最后期限。仅永久约定设 permanent=true，只有无决策的例行安排设 routine=true。参与者和知情者为人物键数组，旁听者只列 awareIds。明确完成用 todosComplete，明确取消用 todosCancel，明确失约用 todosExpire，只用已有事项的 id 数组。可纠正 inferred 跳时推断，逾期不得自动判失约。`);
     }
     return { instruction: rules.join('\n'), context: deepClone(context) };
 }
 
 // An edit is a transaction. Each part observes and writes only the selected slot.
 // Re-check every observation before touching the draft, including both sides of transfers.
-function statusPart(ledger, name, key, value, round, evidence, visible) {
+function statusPart(ledger, name, key, value, round, visible) {
     const info = character(ledger, name);
     const fields = [key];
     const patch = { [key]: value };
     let stamp;
     if (key === 'location' || key === 'addressing') {
         stamp = key + 'Round';
-        patch[key + 'Evidence'] = evidence;
-        fields.push(key + 'Evidence', stamp);
+        fields.push(stamp);
     } else if (key === 'viewTarget' || key === 'viewTargetVisible') {
         stamp = 'viewSeenRound';
         if (visible !== undefined) patch.viewTargetVisible = visible;
@@ -192,7 +193,11 @@ function statusPart(ledger, name, key, value, round, evidence, visible) {
     const view = key === 'viewTarget' && visible !== undefined;
     const show = person => key === 'wear' ? formatWearText(person.wear) : view ? `${person[key]}（${person.viewTargetVisible ? '可见' : '不可见'}）` : person[key];
     return { slots: [[name, fields[0]]], read, label: `${name} · ${labels[key]}`, before: show(info), after: show(next),
-        write(state) { Object.assign(state.characters[name], pick(next, fields)); } };
+        write(state) {
+            const person = state.characters[name];
+            Object.assign(person, pick(next, fields));
+            if (key === 'location' || key === 'addressing') delete person[key + 'Evidence'];
+        } };
 }
 
 function changeCharacter(name, info, patch, round) {
@@ -204,11 +209,11 @@ function changeCharacter(name, info, patch, round) {
     return next;
 }
 
-function growthPart(ledger, name, op, raw, round, evidence) {
+function growthPart(ledger, name, op, raw, round) {
     const remove = op === 'growthRemove';
     only(raw, ['dimension', 'key', 'target', ...(remove ? [] : ['state', 'before', 'trigger', 'time', 'evidence'])]);
-    check(raw.dimension !== 'relationship' && !raw.target && (!raw.evidence || raw.evidence === evidence), '不允许变更关系成长或伪造依据');
-    const [entry] = remove ? normalizeGrowthRemovals([raw], { strict: true }) : normalizeGrowth([{ ...raw, evidence }], { strict: true });
+    check(raw.dimension !== 'relationship' && !raw.target, '不允许变更关系成长');
+    const [entry] = remove ? normalizeGrowthRemovals([raw], { strict: true }) : normalizeGrowth([raw], { strict: true });
     check(entry.key === raw.key, '成长键不准确');
     const matches = g => g.dimension === entry.dimension && g.key === entry.key;
     const read = state => (character(state, name)?.growth || []).filter(matches);
@@ -235,30 +240,33 @@ function todoPart(ledger, op, raw, round) {
     const id = add ? raw?.id : raw;
     if (add) {
         only(raw, todoFields);
-        for (const field of ['participantIds', 'awareIds']) check(raw[field] === undefined || Array.isArray(raw[field]), '待办参与者格式无效');
-        for (const name of [raw.ownerId, ...(raw.participantIds || []), ...(raw.awareIds || [])]) {
+        for (const field of ['participantIds', 'awareIds', 'statusAwareIds']) check(raw[field] === undefined || Array.isArray(raw[field]), '待办参与者格式无效');
+        for (const name of [raw.ownerId, ...(raw.participantIds || []), ...(raw.awareIds || []), ...(raw.statusAwareIds || [])]) {
             check(name === undefined || name === '' || (text(name) && character(ledger, name)), '待办人员须为已有人物键');
         }
     } else check(text(id), '待办结算需要原 ID');
     const byId = list.filter(t => t.id === id && id);
     const old = byId[0];
-    check(!id || (byId.length === 1 && isTodoActive(old) && !(old.sourceRound > round)), '待办 ID 不唯一、不存在、已结算或已有后续变化');
+    check(!id || (byId.length === 1 && (isTodoActive(old) || old.inferred) && !(old.sourceRound > round)), '待办 ID 不唯一、不存在、已结算或已有后续变化');
     const key = value => String(value || '').replace(/\s/g, '').toLowerCase();
     const matchesText = t => key(t.text ?? t) === key(raw.text);
     if (add) {
         validateTodo({ text: old?.text, ...raw });
+        check(old || raw.ownerId || raw.participantIds?.length, '新增待办需要明确的参与人');
+        check(filterDeletedTodos(ledger, [raw], round).length, '已手动删除的事项不重复补录');
         check(!raw.text || !list.some(t => t !== old && matchesText(t)), '同文待办可能共享其他 ID，请核对归属');
     }
-    // Isolate the selected record: the regular state updater prunes older completed todos.
+    // 只给引擎传本条，确保更改不会连带重新计算其他事项。
     const result = applyStateChanges({ characters: ledger.characters, todosAndPromises: old ? [old] : [] }, {
         version: 1, baseRound: round, changes: { [op]: [raw] },
     }, round).todosAndPromises;
     const next = result[0];
     check(result.length === 1 && (old ? next.id === id : !list.some(t => t.id === next.id)), '待办共享 ID 冲突');
     const read = state => (state.todosAndPromises || []).filter(t => t.id === next.id || (add && raw.text && matchesText(t)));
-    const show = t => t && [t.text, t.completed ? '完成' : t.status === 'expired' ? '失效' : t.status === 'cancelled' ? '取消' : '待办',
+    const show = t => t && [TODO_KINDS[todoKind(t)], t.text, TODO_STATES[todoStatus(t)], t.inferred && '跳时推断',
         t.ownerId && `主责 ${t.ownerId}`, t.participantIds?.length && `参与 ${t.participantIds.join('、')}`,
-        t.awareIds?.length && `知情 ${t.awareIds.join('、')}`, t.counterparty, t.due, t.source].filter(Boolean).join(' · ');
+        t.awareIds?.length && `知情 ${t.awareIds.join('、')}`, t.counterparty, t.time, t.permanent ? '永久' : t.due,
+        t.routine && '例行安排', t.completedAt, t.statusAwareIds && `知晓结果 ${t.statusAwareIds.join('、') || '暂无'}`].filter(Boolean).join(' · ');
     return { slots: [['todo', next.id]], read, label: `待办 · ${next.id}`,
         before: show(old), after: show(next),
         write(state) {
@@ -325,9 +333,14 @@ function itemPart(ledger, ops, round) {
 
 function compileEdit(ledger, scopes, source, edit) {
     only(edit, ['evidence', 'changes']);
-    const { changes, evidence } = edit;
+    const { changes } = edit;
     const { round, sourceText } = source;
-    check(text(evidence) && evidence.length <= 500 && sourceText.includes(evidence), '依据未在该段原文中找到');
+    // Current summaries need no quote. Reject a spurious legacy quotation
+    // before the edit can claim a slot or overwrite a valid earlier change.
+    const validateQuote = quote => {
+        if (quote !== undefined) check(text(quote) && quote.length <= 500 && containsEvidence(sourceText, quote), '旧版引文未在该段原文中找到');
+    };
+    validateQuote(edit.evidence);
     only(changes, ['characters', ...(scopes.has('todos') ? todoCommands : [])]);
     const allowed = [...(scopes.has('characters') ? statusFields : []), ...(scopes.has('items') ? commands : []),
         ...(scopes.has('growth') ? ['growth', 'growthRemove'] : [])];
@@ -339,7 +352,7 @@ function compileEdit(ledger, scopes, source, edit) {
         for (const [key, value] of Object.entries(patch)) {
             if (statusFields.includes(key)) {
                 if (key === 'viewTargetVisible' && 'viewTarget' in patch) continue;
-                parts.push(statusPart(ledger, name, key, value, round, evidence, patch.viewTargetVisible));
+                parts.push(statusPart(ledger, name, key, value, round, patch.viewTargetVisible));
                 continue;
             }
             check(Array.isArray(value) && value.length <= 100, '物品或成长变更须为有效数组');
@@ -348,13 +361,17 @@ function compileEdit(ledger, scopes, source, edit) {
                     check(text(raw) && raw.length <= 500, '物品须为有效名称');
                     items.push({ name, field: lists.find(k => key.startsWith(k)), command: key,
                         add: key.endsWith('Add'), ...itemInfo(raw.trim()) });
-                } else parts.push(growthPart(ledger, name, key, raw, round, evidence));
+                } else {
+                    validateQuote(raw?.evidence);
+                    parts.push(growthPart(ledger, name, key, raw, round));
+                }
             }
         }
     }
     if (items.length) {
         check(!parts.length, '物品转交与人物状态须分组');
-        if (items.length === 1 && /交给|递给|转交|送给|归还给|交还|转赠|交到|递到/.test(evidence)) {
+        if (items.length === 1 && sourceText.split(/[。！？\n]/u).some(line => line.includes(items[0].base)
+            && /交给|递给|转交|送给|归还给|交还|转赠|交到|递到/.test(line))) {
             throw Error('转交需同组核对原持有人与接收人');
         }
         parts.push(itemPart(ledger, items, round));
@@ -366,7 +383,7 @@ function compileEdit(ledger, scopes, source, edit) {
     check(parts.length, '没有有效变更');
     const slots = parts.flatMap(p => p.slots.map(s => JSON.stringify(s)));
     check(new Set(slots).size === slots.length, '同组重复操作一个字段或共享 ID');
-    return { parts, slots, evidence };
+    return { parts, slots };
 }
 
 function suggestion(ledger, edit, round) {
@@ -375,7 +392,7 @@ function suggestion(ledger, edit, round) {
     const title = changed.map(p => p.label).join('、');
     const format = key => changed.map(p => String(p[key] ?? '') || '（无）').join('；');
     const expected = deepClone(edit.parts.map(p => p.read(ledger)));
-    return { title, before: format('before'), after: format('after'), evidence: `第 ${round} 轮：${edit.evidence}`, safe: false,
+    return { title, before: format('before'), after: format('after'), evidence: `第 ${round} 轮`, safe: false,
         apply(draft) {
             const state = draft.stateLedger;
             check(edit.parts.every((p, i) => same(p.read(state), expected[i])

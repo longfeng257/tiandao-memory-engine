@@ -1,5 +1,6 @@
 // Archive projection with optional actions supplied by the widget. No prompt construction, DOM state or cross-chat cache.
 import { paginateArchive } from './archive-view-ui.js';
+import { renderFactionEmpty } from './faction-empty.js';
 import { currentNarrativeRecord, narrativeGroups } from './narrative-memory.js';
 import { consequenceTitle, consequenceAvailable } from './story-consequences.js';
 import { compareStoryTime } from './story-clock.js';
@@ -243,7 +244,7 @@ const emptyStates = {
 };
 
 export function renderNarrativeView(memory, { query = '', category = 'clue', enabled = false, person = '', scene, actions,
-    allowedCategories = Object.keys(categories), idPrefix = 'td-narrative' } = {}) {
+    allowedCategories = Object.keys(categories), idPrefix = 'td-narrative', theme = 'rose' } = {}) {
     const [key, pageNumber] = String(category).split(':');
     const archivePool = Array.isArray(memory?.archivePool) ? memory.archivePool : [];
     const legacy = archivePool.filter(entry => !entry.stateArchiveSource && entry.narrativeNotes?.length);
@@ -260,6 +261,10 @@ export function renderNarrativeView(memory, { query = '', category = 'clue', ena
         : kind === 'legacy' ? { cards: ['clue', 'chapter', 'faction', 'experience', 'consequence'].flatMap(key => narrativeCards(legacy, key).cards) }
         : narrativeCards(current, kind, data.stateLedger?.characters, person, data.stateLedger?.time);
     const search = fold(query);
+    // 只替换独立势力页的初始状态。搜索无结果和多分类视图仍需保留工具栏。
+    if (kind === 'faction' && allowed.length === 1 && !search && !projection.cards.length) {
+        return renderFactionEmpty(theme, enabled);
+    }
     const { count, segments } = segmentsFor(projection.cards, search, kind);
     const { items, page, pages } = paginateArchive(segments, Number(pageNumber) - 1);
     const hint = hints[kind];

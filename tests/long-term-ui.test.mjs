@@ -4,6 +4,10 @@ import vm from 'node:vm';
 import { readFileSync } from 'node:fs';
 import * as engine from '../memory-engine.js';
 import { buildLedgerOverview } from '../ledger-overview.js';
+import { characterExperiences } from '../character-events.js';
+import { characterKnowledge } from '../character-memory.js';
+import { buildCharacterPlans } from '../character-plans.js';
+import { canCheckTodo, setTodoCompletion, todoForViewer, todoStatus } from '../todo-memory.js';
 import * as characterArchiveView from '../character-archive.js';
 import * as facts from '../long-term-memory.js';
 import * as places from '../place-memory.js';
@@ -46,7 +50,8 @@ function harness(count = 2) {
         autoHideOldMessages: false, vectorRawMemory: false, useEmbeddingApi: false, embeddingModel: 'mock' };
     const nodes = new Map();
     const scope = vm.createContext({ ...engine, ...facts, ...places, ...relationships, ...world, ...vectors, ...history, ...recovery, ...persistence, ...roleplayContext, ...archiveIndexCache, ...archiveRecords, ...liveArchive, ...evidence, paginateArchive,
-        renderNarrativeView, normalizeNarrativeNotes, buildLedgerOverview, ...characterArchiveView, ...placeArchiveView,
+        renderNarrativeView, normalizeNarrativeNotes, buildLedgerOverview, ...characterArchiveView, characterExperiences, characterKnowledge, buildCharacterPlans,
+        canCheckTodo, setTodoCompletion, todoForViewer, todoStatus, ...placeArchiveView,
         createSummaryTaskGate, createDebouncedTask, createPromptTextReader, isSubstantiveStoryText, AbortController, structuredClone, setTimeout, clearTimeout, console,
         document: { getElementById: id => nodes.get(id) }, window: {}, SillyTavern: { getContext: () => current },
         confirm: text => { confirmations.push(text); return true; },
@@ -142,10 +147,10 @@ test('人物目录和详情标明在途目的地与同行者，隐藏轮次，�
     };
     const road = update(1, '旅人和舟子一起赶往渡口。');
     assert.match(road, /data-place="在途，前往渡口，尚未确认抵达 · 同行 舟子"/);
-    assert.match(road, /当前行程.*在途.*同行 舟子/);
+    assert.match(road, /class="sw-cast-place".*在途.*同行 舟子/);
     const arrival = update(2, '旅人和舟子一起抵达渡口。');
     assert.doesNotMatch(arrival, /尚未确认抵达/);
-    assert.match(arrival, /当前行程.*在渡口 · 同行 舟子/);
+    assert.match(arrival, /class="sw-cast-place".*在渡口 · 同行 舟子/);
 });
 
 test('伏笔间隔可设为仅首次或按剧情日重复，输入截断到范围内并在本地保存', () => {
@@ -228,7 +233,8 @@ test('人物数值保留零与布尔值，总览只列变化的子键且转义�
     engine.recordStateLedger(memory, { endMessageId: 3, roundNumber: 2 }, ledger(0));
     const card = h.api.buildLedgerHtml(memory, undefined, { view: 'characters' });
     assert.match(card, /状态数值[\s\S]*体力<\/span><code>0<\/code>/);
-    assert.match(card, /data-ledger-jump="林舟"[\s\S]*信任<\/span><code>0<\/code>[\s\S]*同盟<\/span><code>false<\/code>/);
+    assert.match(card, /data-ledger-jump="林舟"[\s\S]*信任<\/span><code>0<\/code>[\s\S]*同盟<\/span><code>否<\/code>/);
+    assert.equal(memory.stateLedger.characters.旅人.variables.relationships.林舟.同盟, false);
     assert.doesNotMatch(card, /<img src=x>|<b>0<\/b>/);
     const overview = h.api.buildLedgerHtml(memory, undefined, { view: 'overview' });
     assert.match(overview, /状态变量 · relationships › 林舟 › 信任[\s\S]*<s>10<\/s><\/span>\s*<span class="sw-change-arrow">→<\/span>\s*<span>0<\/span>/);
@@ -239,10 +245,12 @@ test('人物数值保留零与布尔值，总览只列变化的子键且转义�
 test('人物档案在同一张人物卡中同时保留经历、时间线、关系和待办分区', () => {
     const h = harness(2), memory = h.current().chatMetadata.tiandao_memory;
     const ledger = structuredClone(memory.stateLedger);
-    ledger.characters = { 旅人: { variables: { 风险: '中等' }, inventory: [], placedItems: [] } };
+    ledger.characters = { 旅人: { variables: { 风险: '中等' }, inventory: [], placedItems: [],
+        experiences: [{ id: 'pass', body: '失去通行证' }], knowledge: [{ id: 'ferry', body: '听说渡口已开放' }] } };
+    ledger.todosAndPromises = [{ id: 'apply', ownerId: '旅人', text: '补办通行证' }];
     engine.recordStateLedger(memory, { endMessageId: 1, roundNumber: 1 }, ledger);
     const card = h.api.buildLedgerHtml(memory, undefined, { view: 'characters' });
-    for (const heading of ['个人经历与知情范围', '个人时间线', '人物关系', '人物待办', '当前穿着', '随身记录']) {
+    for (const heading of ['个人经历', '失去通行证', '知情范围', '听说渡口已开放', '个人时间线', '人物关系', '人物待办', '当前穿着', '随身道具']) {
         assert.match(card, new RegExp(heading));
     }
     assert.doesNotMatch(card, /tiandao_character_view|人物视图|衣物与随身记录/);
@@ -769,12 +777,13 @@ test('character cards show projected relationship state without original evidenc
     const html = h.api.buildLedgerHtml(data, undefined, { view: 'characters', relations: index, characterQuery: '' });
     assert.match(html, /人物关系/);
     assert.match(html, /沈舟/);
-    assert.match(html, /信任：<strong>仍然信任/);
+    assert.match(html, /公开关系[\s\S]*?信任\s+仍然信任/);
     assert.match(html, /关系历程 · 1 条/);
     assert.match(html, /私下关系/);
-    assert.match(html, /戒备：<strong>已不再戒备<\/strong>/);
+    assert.match(html, /戒备\s+已不再戒备/);
     assert.match(html, /· 已结束/);
-    assert.match(html, /知情：阿绫/);
+    assert.match(html, /阿绫的视角/);
+    assert.doesNotMatch(html, /data-ledger-jump="沈舟"/);
     assert.doesNotMatch(html, /阿绫当众信任沈舟|私下戒备沈舟|触发依据|约定以铜印为凭/);
     assert.doesNotMatch(html, /约定以铜印为凭/);
 });
@@ -806,6 +815,9 @@ test('真实归档入口保留超过 200 人的账本，按需加载与备份不
     const restored = parseMemoryBackup(JSON.stringify(createMemoryBackup(memory, 'cast', 123)), 'cast').memory;
     assert.equal(Object.keys(restored.stateLedger.characters).length, 220);
     assert.deepEqual(restored.stateLedger.characters.旧友219.inventory, ['凭证219']);
+    const outsider = await h.api.refreshPromptInjection('旧友219');
+    assert.doesNotMatch(outsider.text, /凭证219/);
+    h.current().characters[0].name = '旧友219';
     const plan = await h.api.refreshPromptInjection('旧友219');
     assert.match(plan.text, /凭证219/);
     assert.doesNotMatch(plan.text, /凭证218/);

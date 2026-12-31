@@ -4,6 +4,7 @@ import { mergeStateLedger, normalizeMemoryData, createEmptyMemoryData, normalize
     sanitizeSummaryFlourish, buildInjectedMemoryPrompt, resolveStateLedgerAfterEntry, summarizeSingleTurn, extractStateChanges, backfillExistingChatHistory, DEFAULT_SETTINGS } from '../memory-engine.js';
 
 const SETTINGS = { ...DEFAULT_SETTINGS, apiUrl: 'https://example.invalid/v1', apiKey: 'test-key', model: 'test-model', mergeChunkSize: 20, useEmbeddingApi: false };
+const companion = { importance: 'supporting', importanceReason: '保管队伍装备，继续参与后续行动' };
 const oldCoat = '黑色毛呢外袍（已脱下搭于门边衣架，当前未穿戴）';
 const latestCoat = '黑色毛呢外袍（已脱下，先搭于门边衣架，现由阿斯塔取下捧在手中，维安诺当前未穿戴）';
 
@@ -246,7 +247,7 @@ for (const placement of ['拎在手里', '拿在手里', '捧在手中', '握在
         for (const variant of variants) assert.equal(ledgerItemIdentity(variant), ledgerItemIdentity(original));
         assert.notEqual(ledgerItemIdentity(`眼镜（编号2${placement}）`), ledgerItemIdentity(original));
 
-        let ledger = mergeStateLedger({}, { characters: { 甲: {
+        let ledger = mergeStateLedger({}, { characters: { 甲: { ...companion,
             named: true, wear: '白衬衫', inventory: [original], removedItemsLock: [],
         } } }, 1);
         for (const [index, variant] of variants.entries()) {
@@ -285,7 +286,7 @@ test('organization-like identity words and state-prefix boundaries remain distin
     assert.notEqual(ledgerItemIdentity('徽章（归真会，所有者甲，仪式专用）'), ledgerItemIdentity('徽章（归真会，所有者甲，日常佩戴）'));
     assert.notEqual(ledgerItemIdentity('徽章（编号1，红色）'), ledgerItemIdentity('徽章（编号10，深红色）'));
 
-    let ledger = mergeStateLedger({}, { characters: { 甲: {
+    let ledger = mergeStateLedger({}, { characters: { 甲: { ...companion,
         named: true, wear: '白衬衫', removedItemsLock: [],
         inventory: organizations.map(name => `徽章（${name}）`),
     } } }, 1);
@@ -304,7 +305,7 @@ test('identity text containing 由 or 被 keeps numbered objects separate throug
     for (const item of items) assert.equal(ledgerItemIdentity(item), item.replace('（', '(').replace('）', ')'));
     assert.equal(ledgerItemIdentity('徽章（编号1由甲保管）'), ledgerItemIdentity('徽章（编号1）'));
     assert.equal(ledgerItemIdentity('徽章（编号1被甲取下）'), ledgerItemIdentity('徽章（编号1）'));
-    let ledger = mergeStateLedger({}, { characters: { 甲: {
+    let ledger = mergeStateLedger({}, { characters: { 甲: { ...companion,
         named: true, wear: '白衬衫', inventory: items, removedItemsLock: [],
     } } }, 1);
     assert.deepEqual(ledger.characters.甲.inventory, items);
@@ -334,7 +335,7 @@ test('state-side color, organization and temporary holder do not become item ide
     assert.equal(ledgerItemIdentity('徽章（编号1放在长裤口袋）'), ledgerItemIdentity('徽章（编号1放在客厅桌面）'));
     assert.equal(ledgerItemIdentity('徽章（已摘下的编号1）'), ledgerItemIdentity('徽章（编号1，已摘下）'));
 
-    let ledger = mergeStateLedger({}, { characters: { 甲: {
+    let ledger = mergeStateLedger({}, { characters: { 甲: { ...companion,
         named: true, wear: '白衬衫', inventory: [original], removedItemsLock: [],
     } } }, 1);
     ledger = applyStateChanges(ledger, { version: 1, baseRound: 1, changes: { characters: {
@@ -353,7 +354,7 @@ test('state-side color, organization and temporary holder do not become item ide
 });
 
 test('item identifiers re-wear only on exact number and color, then remain separate through reload', () => {
-    let ledger = mergeStateLedger({}, { characters: { 甲: {
+    let ledger = mergeStateLedger({}, { characters: { 甲: { ...companion,
         named: true, wear: '白衬衫', inventory: [],
         removedItemsLock: ['徽章（编号1，已摘下）', '徽章（编号10，已摘下）', '戒指（红色，已摘下）', '戒指（深红色，已摘下）'],
     } } }, 1);
@@ -487,7 +488,7 @@ test('large item lists retain every distinct object while updating duplicates', 
     assert.deepEqual(merged.characters.甲.inventory, inventory);
     assert.equal(merged.characters.甲.removedItemsLock.length, 180);
     assert.ok(merged.characters.甲.removedItemsLock.includes(updated));
-    const prompt = buildInjectedMemoryPrompt({ stateLedger: merged }, [], '', { ledgerOnly: true });
+    const prompt = buildInjectedMemoryPrompt({ stateLedger: merged }, [], '', { ledgerOnly: true, roleplayNames: ['甲'] });
     for (const item of inventory) assert.ok(prompt.includes(item), item);
     const expected = locks.slice(1).map((_, i) => `外套编号${i + 1}：已脱下`);
     assert.ok(prompt.includes([...expected, '外套编号0：已脱下放于桌上'].join('; ')));
@@ -536,7 +537,7 @@ test('summary generation preserves large inventories without asking the model to
     t.mock.method(globalThis, 'fetch', async (_url, options) => {
         body = JSON.parse(options.body);
         return new Response(JSON.stringify({ choices: [{ message: { content: JSON.stringify({
-            l0_summary: '甲清点全部物品。', keywords: [], stateLedger: { characters: { 甲: { inventory: [...inventory, inventory[0]], removedItemsLock: [locks[0]] } } },
+            l0_summary: '甲清点全部物品。', keywords: [], stateLedger: { characters: { 甲: { ...companion, inventory: [...inventory, inventory[0]], removedItemsLock: [locks[0]] } } },
         }) } }] }), { headers: { 'Content-Type': 'application/json' } });
     });
     await summarizeSingleTurn(SETTINGS, memory, { roundNumber: 1, startMessageId: 0, endMessageId: 1, dialogueText: '甲清点物品。', shouldCommit: () => true });
@@ -1002,12 +1003,12 @@ test('host background context injects bounded persona, card and activated world 
     });
     assert.equal(requests.length, 1);
     const [systemMsg, userMsg] = requests[0];
-    assert.match(systemMsg.content, /将该用户角色纳入 characters 账本/);
-    assert.match(systemMsg.content, /严禁写成“称主角为……”/);
+    assert.match(systemMsg.content, /用户以具体角色参与剧情互动且对后续有持续作用时，也应纳入 characters 账本/);
+    assert.match(systemMsg.content, /禁止写出“称主角为……”/);
     assert.match(systemMsg.content, /严格依照背景设定或剧情原文明示的性别/);
     assert.match(userMsg.content, /维安诺是男性异端审判官/);
     assert.match(userMsg.content, /一律以账本和剧情原文为准/);
-    assert.match(buildStateUpdateInstruction(1), /须追踪该用户角色/);
+    assert.match(buildStateUpdateInstruction(1), /实际参与并有持续作用的玩家角色也要收录/);
     assert.match(buildStateUpdateInstruction(1), /严禁使用“主角”“玩家”“对方”“他\/她”/);
 
     await extractStateChanges(SETTINGS, memory.stateLedger, {

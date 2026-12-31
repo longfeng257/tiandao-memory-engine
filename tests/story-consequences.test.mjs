@@ -10,6 +10,7 @@ import { createMemoryBackup, parseMemoryBackup } from '../memory-backup.js';
 import { archiveRecordKey, changeArchiveRecord, playerArchiveView, roundArchiveChanges } from '../archive-records.js';
 import { readMainResponseState } from '../state-protocol.js';
 import { buildArchiveEventIndex } from '../archive-events.js';
+import { isTodoActive, isTodoOverdue, todoStatus } from '../todo-memory.js';
 
 const characters = { 阿青: { present: true }, 阿舟: { present: true }, 林七: { present: false } };
 const settings = { ...DEFAULT_SETTINGS, narrativeMemory: true, sceneMemory: true, enableRetrieval: false,
@@ -200,14 +201,15 @@ const injected = (plan, kind = 'narrative') => plan.injections.filter(row => row
 const view = (memory, category, options = {}) => renderNarrativeView({ ...memory,
     archivePool: playerArchiveView(memory, [], { includeLegacyNarrative: true }) }, { category, ...options });
 
-test('期限只能结束原待办，逾期本身不代写后果，已知欠款保留到正文确认结清', () => {
+test('逾期只提示核实，不代写失约或后果，已知欠款保留到正文确认结清', () => {
     const memory = fixture();
     const full = mergeStateLedger(memory.stateLedger, { time: '第5天', characters: {} }, 1, '现在是第5天。');
-    assert.equal(full.todosAndPromises[0].status, 'expired');
+    assert.ok(isTodoActive(full.todosAndPromises[0]));
+    assert.ok(isTodoOverdue(full.todosAndPromises[0], full.time));
     advance(memory, 1, [], { time: '第5天' }, '现在是第5天。');
-    assert.equal(memory.stateLedger.todosAndPromises[0].status, 'expired');
+    assert.ok(isTodoActive(memory.stateLedger.todosAndPromises[0]));
     assert.equal(injected(assemble(memory)), '');
-    assert.doesNotMatch(injected(assemble(memory), 'ledger'), /归还船款/);
+    assert.match(injected(assemble(memory, '船款'), 'ledger'), /归还船款.*核实/);
     advance(memory, 2, [owed, sore, trust]);
     advance(memory, 3, [], { time: '第35天' }, '现在是第35天，二人继续赶路。');
     const before = structuredClone(memory);
@@ -221,7 +223,8 @@ test('期限只能结束原待办，逾期本身不代写后果，已知欠款�
     assert.deepEqual(memory, before);
     advance(memory, 4, [partial]);
     advance(memory, 5, [paid], { todosComplete: ['due'] });
-    assert.equal(memory.stateLedger.todosAndPromises[0].status, 'expired');
+    assert.equal(todoStatus(memory.stateLedger.todosAndPromises[0]), 'completed');
+    assert.doesNotMatch(injected(assemble(memory), 'ledger'), /归还船款/);
     assert.match(injected(assemble(memory)), /不满/);
     assert.doesNotMatch(injected(assemble(memory)), /仍欠|只还了|还清/);
     assert.match(injected(assemble(memory, '船款')), /已结清/);
@@ -244,12 +247,13 @@ test('期限只能结束原待办，逾期本身不代写后果，已知欠款�
     assert.deepEqual(saved.stateLedger.characters, before.stateLedger.characters);
 });
 
-test('原约定已完成且被清理，仍可独立保留不满，删证据后按剩余记录重算', () => {
+test('已完成的约定跨轮保留，不满仍可独立保留，删证据后按剩余记录重算', () => {
     const memory = fixture();
     advance(memory, 1, [owed, sore]);
     advance(memory, 2, [paid], { todosComplete: ['due'] });
     advance(memory, 3, []);
-    assert.deepEqual(memory.stateLedger.todosAndPromises, []);
+    const history = structuredClone(memory.stateLedger.todosAndPromises);
+    assert.deepEqual(history.map(todo => [todo.id, todoStatus(todo), todo.completedRound]), [['due', 'completed', 2]]);
     assert.match(injected(assemble(memory)), /不满/);
     assert.doesNotMatch(injected(assemble(memory)), /仍欠/);
     const group = narrativeGroups(getArchiveReadView(memory), Infinity, characters, { includeRecords: true })
@@ -260,7 +264,7 @@ test('原约定已完成且被清理，仍可独立保留不满，删证据后�
     changeArchiveRecord(memory, 'story', 'narrativeNotes', key, null);
     assert.match(injected(assemble(memory)), /仍欠/);
     assert.throws(() => changeArchiveRecord(memory, 'story', 'narrativeNotes', key, null), /变更/);
-    assert.deepEqual(memory.stateLedger.todosAndPromises, []);
+    assert.deepEqual(memory.stateLedger.todosAndPromises, history);
 });
 
 test('行为后果卡片、个人时间线、焦点、搜索、编辑和当轮记录共用来源', () => {

@@ -26,8 +26,8 @@ const place = evidence => ({ name: '旧渡口', region: '南岸', aliases: ['老
     thread: '', evidence, visibility: 'public' });
 const narrative = state => ({ kind: 'clue', name: '铜印', topic: '去向', state, status: 'active', people: ['沈舟'],
     places: ['旧渡口'], tags: [], evidence: '沈舟在旧渡口找到铜印。', visibility: 'public' });
-const relation = topic => ({ from: '阿绫', to: '沈舟', kind: 'promise', topic, status: 'active', visibility: 'public',
-    knownBy: [], evidence: '阿绫向沈舟许诺。' });
+const relation = topic => ({ from: '阿绫', to: '沈舟', kind: 'attitude', topic, status: 'active', visibility: 'public',
+    knownBy: [], state: '愿意合作' });
 const world = (id, activity) => ({ id, actor: '阿绫', thread: '修桥', activity, location: '旧渡口', time: '第1天',
     stage: 'active', kind: 'proposed', impact: 'routine', visibility: 'observable', observable: activity,
     evidence: '一天过去了。', decision: 'pending', effects: { potential: '更方便通行' } });

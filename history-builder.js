@@ -13,7 +13,7 @@ import { clueReminderSchedule } from './clue-reminders.js';
 import { buildSourceProvenance } from './source-provenance.js';
 import { getArchiveReadView } from './live-archive.js';
 import { playerArchiveView } from './archive-records.js';
-import { ledgerItemIdentity, sanitizeSummaryFlourish, buildInjectedMemoryPrompt, buildRoundMessageIndex, computeHiddenMessageCutoff, estimatePromptTokens, numOr, parseRoundRange, getL0CoverageRanges, hasSummaryFacts, isRoundRangeCovered, getStateLedgerAtMessage, resolveStateUpdateMode } from "./memory-engine.js";
+import { ledgerItemIdentity, sanitizeSummaryFlourish, buildInjectedMemoryPrompt, roleplayViewers, buildRoundMessageIndex, computeHiddenMessageCutoff, estimatePromptTokens, numOr, parseRoundRange, getL0CoverageRanges, hasSummaryFacts, isRoundRangeCovered, getStateLedgerAtMessage, resolveStateUpdateMode } from "./memory-engine.js";
 
 const hasHistoricalFacts = hasSummaryFacts;
 
@@ -318,6 +318,7 @@ export function buildChatHistoryReplacement(memory, fullChat, coreChat, settings
     const narrativeEnd = generationEnd - (preservesAssistantTail ? 1 : 0);
     const ledgerSource = getStateLedgerAtMessage(memory, narrativeEnd);
     const ledger = ledgerSource.ledger;
+    const viewers = roleplayViewers(ledger?.characters || {}, primaryName, options.roleplayNames);
     const sceneEnabled = settings.sceneMemory === true && !options.explicitQuery;
     const query = options.sceneQuery ?? (options.relationshipQuery || options.placeQuery || '');
     const sceneMessages = raw.filter(item => Number.isInteger(item.sourceIndex) && item.sourceIndex <= narrativeEnd)
@@ -336,7 +337,8 @@ export function buildChatHistoryReplacement(memory, fullChat, coreChat, settings
     const lastReply = roundIndex.aiTurns.findLast(turn => turn.idx <= narrativeEnd);
     const playerArchive = playerArchiveView(memory, playerNamesThrough(fullChat, primaryName, narrativeEnd), { archive: archiveReadView });
     const narrativeHits = settings.narrativeMemory === true ? cachedRecallNarrative(archiveReadView, {
-        generationEnd: narrativeEnd, cacheOwner: memory.archivePool, primaryName, roleplayNames: options.roleplayNames, characters: ledger?.characters || {}, scene: sceneEnabled
+        generationEnd: narrativeEnd, cacheOwner: memory.archivePool, primaryName, includeSourceNote: true,
+        roleplayNames: viewers, characters: ledger?.characters || {}, scene: sceneEnabled
             ? { ...scene, storyTime: ledger?.time, loaded: participants, presentPeople: participants,
                 reminderSlot: ['impersonate', 'quiet'].includes(options.generationType) ? () => null
                     : clueReminderSchedule(memory, ledgerSource, lastReply?.idx, settings, primaryName, scene, sceneInventory),
@@ -344,6 +346,8 @@ export function buildChatHistoryReplacement(memory, fullChat, coreChat, settings
             : { query: query || scene.query, storyTime: ledger?.time },
     }) : [];
     for (const hit of narrativeHits) {
+        // Old personal rows are read once, with their owner's ledger below.
+        if (hit.sourceNote?.kind === 'experience') continue;
         events.push({ position: hit.endMessageId + 0.32, sequence: events.length,
             ...(hit.reminder ? { budget: { priority: 44 } } : {}),
             message: narrator(`【剧情脉络 · 第 ${hit.roundRange} 轮】\n${hit.text}`, 'narrative', hit.roundRange) });
@@ -354,11 +358,12 @@ export function buildChatHistoryReplacement(memory, fullChat, coreChat, settings
     }
     const relationshipCharacters = options.relationshipLedger?.characters || ledger?.characters || {};
     const relationshipHits = settings.relationshipMemory === true && relationshipQuery.trim()
-        ? recallRelationships(cachedBuildRelationshipIndex(archiveReadView, relationshipCharacters, { generationEnd: narrativeEnd }, memory.archivePool), relationshipQuery) : [];
+        ? recallRelationships(cachedBuildRelationshipIndex(archiveReadView, relationshipCharacters, { generationEnd: narrativeEnd }, memory.archivePool),
+            relationshipQuery, { viewerIds: viewers, storyTime: ledger?.time }) : [];
     for (const { note, roundRange, endMessageId } of relationshipHits) {
         const text = '【人物关系 · 第 ' + roundRange + ' 轮】\n' + note.from + ' → ' + note.to + ' · '
             + RELATION_KINDS[note.kind] + ' · ' + note.topic + ' · ' + (note.status === 'ended' ? '已结束' : '当时成立')
-            + (note.state ? ' · ' + note.state : duplicate(roundRange, note.evidence) ? '' : '\n' + note.evidence)
+            + ' · ' + [note.time, note.place, note.state].filter(Boolean).join(' · ')
             + '\n仅表示主体对对象的单向关系，不推断反向关系，也不默认对象或玩家知情。后续正文的关系变化优先。';
         events.push({ position: endMessageId + 0.35, sequence: events.length, message: narrator(text, 'relationship', roundRange) });
     }
@@ -440,21 +445,23 @@ export function buildChatHistoryReplacement(memory, fullChat, coreChat, settings
     let renderLedger, characterCosts = [];
     const hasLedger = ledger && (Object.keys(ledger.characters || {}).length || ledger.todosAndPromises?.some(item => !item.completed) || (ledger.time && !/^未知/.test(ledger.time)));
     if (hasLedger) {
-        const growthContext = sceneEnabled ? raw.filter(({ message, sourceIndex }) => Number.isInteger(sourceIndex)
+        const growthContext = raw.filter(({ message, sourceIndex }) => Number.isInteger(sourceIndex)
             && sourceIndex <= narrativeEnd && !message.is_system && !message.extra?.suwei_history
             && !message.extra?.tool_invocations && !message.extra?.tool_call_id
             && (message.visibility === undefined || message.visibility === 'public')).slice(-8)
-            .map(({ message }) => publicEvidenceText(message.mes, settings).slice(-1000)).join('\n') : '';
+            .map(({ message }) => publicEvidenceText(message.mes, settings).slice(-1000)).join('\n');
         const relatedCharacters = new Set(scene.people);
         renderLedger = (compactOffstage, costs) => buildInjectedMemoryPrompt({ stateLedger: ledger }, [], primaryName, {
             ledgerOnly: true, snapshotRound: ledgerRound, includeGrowthIdentity: expectsStateUpdate, worldSimulation: worldActive,
             characterCosts: costs, compactOffstage, relatedCharacters,
             currentRound: options.currentRound ?? lastReply?.round ?? 0,
             roleplayNames: options.roleplayNames,
+            relationshipMemory: settings.relationshipMemory === true,
+            experienceArchive: archiveReadView,
             loadedCharacters: settings.scopedLedger ? scene.loaded : undefined,
             sceneCharacters: sceneEnabled ? participants : undefined,
             sceneState: sceneEnabled ? scene.sceneState : undefined,
-            contextText: growthContext });
+            contextText: [query, growthContext].filter(Boolean).join('\n') });
         const text = renderLedger(false, characterCosts);
         // A snapshot is inserted after its source round and before newer raw dialogue.
         const position = ledgerEnd >= 0 ? ledgerEnd + 0.5 : -0.5;

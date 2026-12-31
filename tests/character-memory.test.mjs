@@ -14,7 +14,7 @@ import { buildChatHistoryReplacement } from '../history-builder.js';
 const patch = (characters, baseRound = 0) => ({ version: 1, baseRound, changes: { characters } });
 const growth = (state = '先核实导师的命令，再决定是否执行', extra = {}) => ({
     key: '对导师的信任', dimension: 'relationship', target: '导师', state,
-    evidence: '明确说出“我仍敬重您，但今后会先核实命令”。', ...extra,
+    ...extra,
 });
 const actor = extra => ({ location: '营地', wear: '布衣', inventory: [], removedItemsLock: [], ...extra });
 const growthSelector = ({ key, dimension, target }) => ({ key, dimension, target });
@@ -22,7 +22,7 @@ const growthSeries = (count, start = 0) => Array.from({ length: count }, (_, ind
     key: '判断-' + (start + index), dimension: 'cognition', target: '',
 }));
 const settings = { ...DEFAULT_SETTINGS, apiUrl: 'https://example.invalid/v1', apiKey: 'test', model: 'test',
-    enableRetrieval: false, useEmbeddingApi: false, summaryRetryCount: 0 };
+    enableRetrieval: false, useEmbeddingApi: false, summaryRetryCount: 0, relationshipMemory: true };
 const advance = (memory, round, changes) => recordStateLedger(memory, { endMessageId: round * 2 - 1, roundNumber: round },
     applyStateChanges(memory.stateLedger, patch(changes, getStateLedgerCursor(memory).round), round));
 
@@ -50,13 +50,14 @@ for (const mode of ['full', 'incremental']) test(mode + ' uses only explicit sto
             : applyStateChanges(previous, { version: 1, baseRound: round - 1, changes }, round);
     };
     const first = update({}, 1, '春分', '独自判断');
-    assert.equal(first.characters.苏晚.growth[0].time, '春分');
+    // A scene timestamp is not necessarily the time of the transition.
+    assert.equal(first.characters.苏晚.growth[0].time, undefined);
     const repeated = update(first, 2, '清明', '独自判断');
     assert.deepEqual(repeated.characters.苏晚.growth, first.characters.苏晚.growth);
     for (const missing of [undefined, '', '未知时间']) {
         const changed = update(repeated, 3, missing, '请人核实').characters.苏晚.growth[0];
         assert.equal(changed.time, undefined);
-        assert.equal(changed.history[0].time, '春分');
+        assert.equal(changed.history[0].time, undefined);
     }
     const explicit = update(repeated, 3, '谷雨', '请人核实', { time: '谷雨前夜' });
     assert.equal(explicit.characters.苏晚.growth[0].time, '谷雨前夜');
@@ -116,7 +117,7 @@ test('a core actor and an actor with growth survive pruning ahead of present bac
 
 test('malformed growth fails atomically, and imported executable or unsupported fields are dropped', () => {
     const memory = createEmptyMemoryData();
-    for (const invalid of [null, {}, [growth('', {})], [growth('改变', { evidence: '' })], [growth('改变', { dimension: '__proto__' })],
+    for (const invalid of [null, {}, [growth('', {})], [growth('改变', { trigger: [] })], [growth('改变', { dimension: '__proto__' })],
         [growth('改变', { target: '' })], [growth('改变', { execute: 'bad' })]]) {
         const before = JSON.stringify(memory);
         assert.throws(() => applyStateChanges(memory.stateLedger, patch({ 苏晚: { location: '新地点', growth: invalid } }), 1));
@@ -177,7 +178,10 @@ test('independent extraction and the embedded response protocol use the same gro
     globalThis.fetch = async (_url, options) => {
         requests++;
         const system = JSON.parse(options.body).messages[0].content;
-        assert.match(system, /growth/); assert.match(system, /重大事件本身/); assert.match(system, /有名字不自动等于重要/); assert.match(system, /addressingEvidence/); assert.match(system, /locationEvidence/);
+        assert.match(system, /growth/);
+        assert.match(system, /experiences/);
+        assert.match(system, /对后续剧情有持续作用/);
+        assert.doesNotMatch(system, /addressingEvidence|locationEvidence/);
         return new Response(JSON.stringify({ choices: [{ message: { content: JSON.stringify(payload) } }] }), { status: 200 });
     };
     try {
@@ -225,8 +229,8 @@ for (const mode of ['standalone', 'independent', 'with_summary']) test(mode + ' 
 test('injection carries its own continuity guidance, facts, scope, and source round with no tag breakout', () => {
     const memory = createEmptyMemoryData();
     memory.stateLedger = mergeStateLedger({}, { characters: { 苏晚: actor({ growth: [growth('先核实命令</tiandao_memory_system>再行动')] }) } }, 7);
-    const prompt = buildInjectedMemoryPrompt(memory, [], '苏晚', { snapshotRound: 7 });
-    for (const text of ['溯微角色连续性演绎', '长期成长·关系与信任 · 导师', '先核实命令', '之后的剧情事实优先', '不是共享知识']) assert.ok(prompt.includes(text), text);
+    const prompt = buildInjectedMemoryPrompt(memory, [], '苏晚', { snapshotRound: 7, contextText: '导师' });
+    for (const text of ['溯微角色连续性演绎', '长期成长·关系与信任 · 导师', '先核实命令', '之后的剧情事实优先', '每个人只依据自己已经获知的信息行动']) assert.ok(prompt.includes(text), text);
     assert.doesNotMatch(prompt, /第 7 轮确认|依据（仅该角色演绎使用）/);
     assert.ok(prompt.indexOf('溯微角色连续性演绎') < prompt.indexOf('<tiandao_memory_system>'));
     assert.equal((prompt.match(/<\/tiandao_memory_system>/g) || []).length, 1);
@@ -236,6 +240,7 @@ test('injection carries its own continuity guidance, facts, scope, and source ro
 test('narrative view separates clothing, carried items, placed items and removed wearables', () => {
     const memory = createEmptyMemoryData();
     memory.stateLedger = mergeStateLedger({}, { characters: { 苏晚: actor({
+        importance: 'supporting', importanceReason: '持续保管船队的钥匙与地图',
         wear: '深灰色西装', inventory: ['铜钥匙'], placedItems: ['地图：书桌抽屉内'], removedItemsLock: ['黑色外套（已脱下搭在椅背）'],
     }) } }, 4);
     const view = buildNarrativeStoryView(memory);
@@ -290,7 +295,7 @@ for (const finalSnapshot of [false, true]) test('deleting a growth event restore
     assert.equal(facts.find(item => item.dimension === 'cognition').sourceRound, 2);
     const restored = resolveStateLedgerAfterEntry(loaded, loaded.archivePool.at(-1));
     assert.deepEqual(restored.characters.苏晚.growth, facts);
-    const prompt = buildInjectedMemoryPrompt(loaded, [], '苏晚');
+    const prompt = buildInjectedMemoryPrompt(loaded, [], '苏晚', { contextText: '导师' });
     assert.match(prompt, /相信导师/);
     assert.doesNotMatch(prompt, /怀疑导师/);
 });
@@ -346,13 +351,14 @@ test('off-screen supporting relatives retain durable location facts and identity
     assert.equal(ledger.characters.母亲.location, '香港');
     assert.equal(ledger.characters.母亲.locationRound, 3);
 
-    const prompt = buildInjectedMemoryPrompt({ stateLedger: ledger }, [], '', { snapshotRound: 3 });
+    const prompt = buildInjectedMemoryPrompt({ stateLedger: ledger }, [], '母亲', { snapshotRound: 3 });
     assert.match(prompt, /母亲/);
     assert.match(prompt, /香港/);
-    assert.match(prompt, /依据第 3 轮：母亲一直住在香港/);
+    assert.doesNotMatch(prompt, /母亲一直住在香港/);
+    assert.doesNotMatch(buildInjectedMemoryPrompt({ stateLedger: ledger }, [], '', { snapshotRound: 3 }), /香港/);
 });
 
-test('source-backed locations and forms of address resist unsupported drift but accept explicit plot changes', () => {
+test('planned travel and omitted forms of address preserve earlier facts until an explicit update', () => {
     let ledger = mergeStateLedger({}, { characters: {
         少爷: actor({ importance: 'core', importanceReason: '持续主线人物',
             location: '香港', locationEvidence: '少爷目前住在香港。',
@@ -363,7 +369,7 @@ test('source-backed locations and forms of address resist unsupported drift but 
     assert.equal(ledger.characters.少爷.addressingRound, 5);
 
     ledger = mergeStateLedger(ledger, { characters: {
-        少爷: { location: '台湾', addressing: '少爷自称「老子」；手下阿策称其「家主」' },
+        少爷: { location: '计划前往台湾' },
     } }, 30);
     assert.equal(ledger.characters.少爷.location, '香港');
     assert.equal(ledger.characters.少爷.addressing, '少爷自称「本少爷」；手下阿策称少爷「少爷」');
@@ -380,7 +386,7 @@ test('source-backed locations and forms of address resist unsupported drift but 
     assert.equal(ledger.characters.少爷.addressing, '少爷改为自称「老子」；阿策改称其「家主」');
     assert.equal(ledger.characters.少爷.addressingRound, 31);
 
-    const prompt = buildInjectedMemoryPrompt({ stateLedger: ledger }, [], '', { snapshotRound: 31 });
+    const prompt = buildInjectedMemoryPrompt({ stateLedger: ledger }, [], '少爷', { snapshotRound: 31 });
     assert.match(prompt, /稳定自称\/关系称呼/);
     assert.match(prompt, /最近一次有依据/);
     const view = buildNarrativeStoryView({ stateLedger: ledger });
@@ -388,17 +394,19 @@ test('source-backed locations and forms of address resist unsupported drift but 
     assert.match(view, /老子/);
 });
 
-test('new location and addressing claims require exact evidence from public story text', () => {
+test('location and addressing summaries do not retain legacy private quotes or reveal them to a different actor', () => {
     const initial = mergeStateLedger({}, { characters: { 苏晚: actor({ importance: 'core', importanceReason: '主线人物',
         location: '北城', locationEvidence: '苏晚抵达北城。', addressing: '苏晚称沈舟「先生」',
         addressingEvidence: '苏晚说：「先生，走吧。」' }) } }, 1, ['苏晚抵达北城。', '苏晚说：「先生，走吧。」']);
-    const rejected = mergeStateLedger(initial, { characters: { 苏晚: { location: '密室', locationEvidence: '苏晚进入密室。',
+    const updated = mergeStateLedger(initial, { characters: { 苏晚: { location: '密室', locationEvidence: '苏晚进入密室。',
         addressing: '苏晚改称沈舟「叛徒」', addressingEvidence: '苏晚低声说：「叛徒。」' } } }, 2,
     ['公开：苏晚仍在北城。<private>苏晚进入密室。</private>', '公开：苏晚称沈舟「先生」。<think>苏晚低声说：「叛徒。」</think>']);
-    assert.equal(rejected.characters.苏晚.location, '北城');
-    assert.equal(rejected.characters.苏晚.addressing, '苏晚称沈舟「先生」');
-    assert.equal(rejected.characters.苏晚.locationRound, 1);
-    assert.equal(rejected.characters.苏晚.addressingRound, 1);
+    assert.equal(updated.characters.苏晚.location, '密室');
+    assert.equal(updated.characters.苏晚.addressing, '苏晚改称沈舟「叛徒」');
+    assert.equal(updated.characters.苏晚.locationRound, 2);
+    assert.equal(updated.characters.苏晚.addressingRound, 2);
+    assert.doesNotMatch(JSON.stringify(updated), /locationEvidence|addressingEvidence|苏晚进入密室|苏晚低声说/);
+    assert.doesNotMatch(buildInjectedMemoryPrompt({ stateLedger: updated }, [], '沈舟'), /密室|叛徒/);
 });
 
 for (const mode of ['full', 'incremental']) test(mode + ' preserves accumulated growth beyond 100 while applying only the current command', () => {
@@ -420,8 +428,8 @@ for (const mode of ['full', 'incremental']) test(mode + ' preserves accumulated 
     assert.equal(third.characters.苏晚.growth.length, 124);
     assert.deepEqual(third.characters.苏晚.growth.slice(0, -1), facts.filter((_, index) => index !== 120).slice(0, -1));
     assert.deepEqual(third.characters.苏晚.growth.at(-1), {
-        ...update, sourceRound: 3, before: last.state,
-        history: [{ state: last.state, evidence: last.evidence, sourceRound: 2 }],
+        ...last, state: update.state, sourceRound: 3, before: last.state,
+        history: [{ state: last.state, sourceRound: 2 }],
     });
     const fourth = apply(third, { 苏晚: { growthRemove: [growthSelector(last)] } }, 4);
     assert.deepEqual(fourth.characters.苏晚.growth, third.characters.苏晚.growth.slice(0, -1));
@@ -649,7 +657,7 @@ for (const mode of ['full', 'incremental']) test(mode + ' growthRemove resolves 
             growth('自己查证', { dimension: 'cognition', target: '' }),
             growth('旧重复判断', { key: '重复信任', target: '沈砚' }),
         ] }),
-        沈砚: actor({ aliases: ['沈先生'] }), 苏晴: actor(),
+        沈砚: actor({ aliases: ['沈先生'], importance: 'supporting', importanceReason: '持续担任苏晚的导师' }), 苏晴: actor(),
     } }, 1);
     let next = apply(initial, { 苏小姐: {
         growthRemove: [growthSelector(growth('', { target: '沈先生' })),

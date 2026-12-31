@@ -1,12 +1,16 @@
-import { compareStoryTime } from './story-clock.js';
+import { compareParsedStoryTime, parseStoryTime } from './story-clock.js';
 
 // 待办以账本键记录参与和知情范围。人物别名在调用方解析，正文和约定对象都不授予知情权。
 const TEXT_FIELDS = ['text', 'title', 'content', 'task'];
-const PEOPLE = ['participantIds', 'awareIds'];
-const DETAILS = ['counterparty', 'due', 'source'];
+const PEOPLE = ['participantIds', 'awareIds', 'statusAwareIds'];
+const DETAILS = ['counterparty', 'time', 'due', 'completedAt', 'timeBase'];
+const FLAGS = ['routine', 'permanent', 'inferred', 'manual'];
 const FIELDS = new Set(['id', ...TEXT_FIELDS, 'completed', 'done', 'completedRound', 'completedBy',
-    'ownerId', ...PEOPLE, ...DETAILS, 'sourceRound', 'status']);
-const CLOSED = new Set(['cancelled', 'expired']);
+    'ownerId', ...PEOPLE, ...DETAILS, ...FLAGS, 'source', 'sourceRound', 'status', 'kind']);
+// 旧版 expired 由期限自动生成，无法证明当事人真的失约。读档时恢复为待核实。
+const CLOSED = new Set(['cancelled', 'missed']);
+export const TODO_KINDS = Object.freeze({ task: '待办', promise: '约定' });
+export const TODO_STATES = Object.freeze({ pending: '未完成', completed: '已完成', missed: '失约', cancelled: '已取消' });
 const PATCH_FIELDS = new Set(['time', 'characters', 'todosAdd', 'todosComplete', 'todosCancel', 'todosExpire']);
 const UNSAFE = new Set(['__proto__', 'prototype', 'constructor']);
 const record = value => value !== null && typeof value === 'object'
@@ -19,8 +23,21 @@ const roundOf = value => validRound(Number(value)) ? Number(value) : 0;
 const textOf = item => item.text ?? item.title ?? item.content ?? item.task;
 const textKey = text => text.toLowerCase().replace(/\s+/g, '');
 
+export function todoStatus(todo) {
+    if (CLOSED.has(todo?.status)) return todo.status;
+    return todo?.completed || todo?.done || todo?.status === 'completed' ? 'completed' : 'pending';
+}
+
+export function todoKind(todo) {
+    return todo.kind === 'promise' || todo.permanent || todo.due === '永久' ? 'promise' : 'task';
+}
+
 export function isTodoActive(todo) {
-    return Boolean(todo) && !todo.completed && !todo.done && todo.status !== 'completed' && !CLOSED.has(todo.status);
+    return Boolean(todo) && todoStatus(todo) === 'pending';
+}
+
+export function canCheckTodo(todo) {
+    return Boolean(todo) && !todo.permanent && todo.due !== '永久' && !CLOSED.has(todo.status);
 }
 
 export function isTodoInvolved(todo, id) {
@@ -29,6 +46,18 @@ export function isTodoInvolved(todo, id) {
 
 export function isTodoKnown(todo, id) {
     return isTodoInvolved(todo, id) || (person(id) && Array.isArray(todo?.awareIds) && todo.awareIds.includes(id));
+}
+
+// 共用一个事项 ID。收到结算消息前仍按原安排处理，不能从时间或推断标记猜到结果。
+// 只读视图不携带真实结果或可序列化的提示，防止误将它当作原记录写回。
+const pendingViews = new WeakSet();
+export function todoForViewer(todo, id) {
+    if (!isTodoKnown(todo, id)) return null;
+    if (isTodoActive(todo) || !Array.isArray(todo.statusAwareIds) || todo.statusAwareIds.includes(id)) return todo;
+    const { status, done, completedAt, inferred, manual, statusAwareIds, ...known } = todo;
+    const pending = { ...known, completed: false, completedRound: 0, completedBy: '' };
+    pendingViews.add(pending);
+    return pending;
 }
 
 function requireValid(condition, field) {
@@ -51,20 +80,22 @@ export function validateTodo(todo) {
         requireValid(Array.isArray(item[key]), key);
         for (const id of item[key]) requireValid(person(id), key);
     }
-    for (const key of DETAILS) {
+    for (const key of [...DETAILS, 'source']) {
         if (Object.hasOwn(item, key)) requireValid(typeof item[key] === 'string', key);
     }
     for (const key of ['sourceRound', 'completedRound']) {
         if (Object.hasOwn(item, key)) requireValid(validRound(item[key]), key);
     }
-    for (const key of ['completed', 'done']) {
+    for (const key of ['completed', 'done', ...FLAGS]) {
         if (Object.hasOwn(item, key)) requireValid(typeof item[key] === 'boolean', key);
     }
-    if (Object.hasOwn(item, 'status')) requireValid(CLOSED.has(item.status) || item.status === 'completed', 'status');
+    if (Object.hasOwn(item, 'kind')) requireValid(Object.hasOwn(TODO_KINDS, item.kind), 'kind');
+    if (Object.hasOwn(item, 'status')) requireValid(item.status === 'expired' || Object.hasOwn(TODO_STATES, item.status), 'status');
+    if (item.permanent || item.due === '永久') requireValid(item.kind !== 'task' && (!item.due || item.due === '永久'), 'permanent');
     if (Object.hasOwn(item, 'completedBy')) requireValid(['', 'player', 'model'].includes(item.completedBy), 'completedBy');
     const done = item.completed || item.done || item.status === 'completed';
-    if (done) requireValid(!CLOSED.has(item.status) && item.completed !== false && item.done !== false, 'completed');
-    else requireValid(!item.completedRound && !item.completedBy, 'completedRound/completedBy');
+    if (done) requireValid((!item.status || item.status === 'completed') && item.completed !== false && item.done !== false, 'completed');
+    else requireValid(!item.completedRound && !item.completedBy && !item.inferred, 'completedRound/completedBy');
     return true;
 }
 
@@ -96,7 +127,7 @@ function normalizeItem(value) {
     if (!text) return null;
     const id = trim(item.id);
     const status = trim(item.status).toLowerCase();
-    const completed = !CLOSED.has(status) && (item.completed === true || item.done === true
+    const completed = status !== 'expired' && !CLOSED.has(status) && (item.completed === true || item.done === true
         || trim(item.completed).toLowerCase() === 'true' || status === 'completed');
     const todo = {
         id: validId(id) ? id : '', text, completed,
@@ -104,11 +135,20 @@ function normalizeItem(value) {
         completedBy: completed && ['player', 'model'].includes(item.completedBy) ? item.completedBy : '',
     };
     if (CLOSED.has(status)) todo.status = status;
+    if (Object.hasOwn(TODO_KINDS, item.kind)) todo.kind = item.kind;
+    if (typeof item.routine === 'boolean') todo.routine = item.routine;
+    if (item.manual === true) todo.manual = true;
+    if (completed && item.inferred === true) todo.inferred = true;
     if (person(item.ownerId)) todo.ownerId = item.ownerId.trim();
     for (const key of PEOPLE) {
         if (Array.isArray(item[key])) todo[key] = [...new Set(item[key].filter(person).map(trim))];
     }
     for (const key of DETAILS) if (trim(item[key])) todo[key] = item[key].trim();
+    if (item.permanent === true || todo.due === '永久') {
+        todo.kind = 'promise';
+        todo.permanent = true;
+        delete todo.due;
+    }
     if (validRound(item.sourceRound)) todo.sourceRound = item.sourceRound;
     return todo;
 }
@@ -132,42 +172,188 @@ export function normalizeTodoList(value, limit = Infinity) {
     return todos;
 }
 
-function retainCurrentTodos(todos, round) {
-    return todos.filter(todo => !todo.completed || !round || todo.completedRound >= round);
+// 只存删除时的键和轮次，重算旧段不能复活旧事项。重新约定的事项仍可在后续轮次建立。
+function deletionKey(todo) {
+    return hashTodoText(JSON.stringify([todo.ownerId || '', textKey(todo.text), todo.time || '', todo.due || '',
+        todoKind(todo), [...(todo.participantIds || [])].sort()]));
 }
 
-export function expireTodosByStoryTime(value, storyTime) {
-    const todos = normalizeTodoList(value);
-    if (typeof storyTime !== 'string' || !storyTime.trim()) return todos;
-    return todos.map(todo => {
-        if (!isTodoActive(todo) || !todo.due) return todo;
-        // Only comparable, explicitly parseable story timestamps can expire a promise.
-        return compareStoryTime(storyTime, todo.due) === 'after' ? { ...todo, status: 'expired' } : todo;
+export function normalizeDeletedTodos(value) {
+    if (!Array.isArray(value)) return [];
+    return value.filter(item => record(item) && validId(item.id) && validId(item.key) && validRound(item.round))
+        .map(({ id, key, round }) => ({ id, key, round }));
+}
+
+export function rememberTodoDeletion(ledger, todo, round) {
+    const marker = { id: todo.id, key: deletionKey(todo), round: roundOf(round) };
+    ledger.deletedTodos = [...normalizeDeletedTodos(ledger.deletedTodos).filter(item => item.key !== marker.key), marker];
+}
+
+export function filterDeletedTodos(ledger, items, round) {
+    const markers = normalizeDeletedTodos(ledger?.deletedTodos).filter(item => item.round >= roundOf(round));
+    if (!markers.length || !Array.isArray(items)) return items;
+    return items.filter(raw => {
+        const todo = normalizeItem(raw);
+        return !markers.some(item => item.id === raw?.id || (todo && item.key === deletionKey(todo)));
     });
 }
 
-export function pruneExpiredCompletedTodos(value, roundNumber = 0) {
-    return retainCurrentTodos(normalizeTodoList(value), roundOf(roundNumber));
+function changeStatus(todo, status, round, author = 'model') {
+    delete todo.status;
+    delete todo.inferred;
+    delete todo.done;
+    todo.completed = status === 'completed';
+    todo.completedRound = todo.completed ? roundOf(round) : 0;
+    todo.completedBy = todo.completed ? author : '';
+    if (!todo.completed) delete todo.completedAt;
+    if (CLOSED.has(status)) todo.status = status;
+    if (author === 'player') {
+        todo.manual = true;
+        delete todo.statusAwareIds;
+    }
+    return todo;
 }
 
-function updateTodo(previous, item, round) {
+export function setTodoCompletion(todo, completed, round, viewer) {
+    if (pendingViews.has(todo) || (viewer && todoForViewer(todo, viewer) !== todo)) {
+        throw Error('无法修改该事项，请刷新后重试');
+    }
+    if (!canCheckTodo(todo)) throw Error('永久约定、失约和已取消的事项请通过编辑修改状态');
+    return changeStatus({ ...todo }, completed ? 'completed' : 'pending', round, 'player');
+}
+
+export function todoEditFields(todo) {
+    const people = [...new Set([todo.ownerId, ...(todo.participantIds || [])].filter(Boolean))];
+    return [
+        { name: 'kind', label: '分类', choices: TODO_KINDS, initial: todoKind(todo) },
+        { name: 'status', label: '状态', choices: TODO_STATES, initial: todoStatus(todo) },
+        { name: 'time', label: '时间', max: 120, initial: todo.time || '' },
+        { name: 'due', label: '期限', max: 120, initial: todo.permanent ? '' : todo.due || '' },
+        { name: 'people', label: '人物（用顿号分隔）', max: 1000, required: true, initial: people.join('、') },
+        { name: 'permanent', label: '有效期', choices: { no: '限时或未定', yes: '永久' }, initial: todo.permanent ? 'yes' : 'no' },
+        { name: 'text', label: '内容', max: 300, required: true, initial: todo.text },
+    ];
+}
+
+export function editTodo(todo, patch, round, resolvePerson = id => id, storyTime = '') {
+    const next = { ...todo };
+    for (const { name, required, max, choices } of todoEditFields(todo)) {
+        if (!Object.hasOwn(patch, name)) continue;
+        const value = trim(patch[name]);
+        if ((required && !value) || value.length > max || (choices && !Object.hasOwn(choices, value))
+            || /[<>\u0000-\u001f]/u.test(value)) throw Error('请检查人物和内容、时间或状态');
+        if (name === 'people') {
+            const ids = [...new Set(value.split(/[、,，;；]/u).map(trim).filter(Boolean).map(resolvePerson))];
+            if (!ids.length || !ids.every(person)) throw Error('请填写有效的人物');
+            next.ownerId = ids.includes(todo.ownerId) ? todo.ownerId : ids[0];
+            next.participantIds = ids.filter(id => id !== next.ownerId);
+        } else if (name === 'permanent') next.permanent = value === 'yes';
+        else if (name !== 'status') next[name] = value;
+    }
+    if (next.kind === 'task') delete next.permanent;
+    if (next.permanent) delete next.due;
+    else if (next.due === '永久') throw Error('请将约定的有效期选为永久');
+    if (patch.status && trim(patch.status) !== todoStatus(todo)) changeStatus(next, trim(patch.status), round, 'player');
+    if (relativeDate(next) !== relativeDate(todo)) {
+        delete next.timeBase;
+        if (relativeDate(next) && parseStoryTime(stamp(storyTime))) next.timeBase = storyTime;
+    }
+    delete next.inferred;
+    next.manual = true;
+    validateTodo(next);
+    return normalizeItem(next);
+}
+
+const stamp = value => trim(value).replace(/^(\d{4})\.(\d{1,2})\.(\d{1,2})/u, '$1-$2-$3');
+
+const tomorrow = /^(?:明日|明天|次日|翌日)(?:\s*([01]?\d|2[0-3]):([0-5]\d))?$/u;
+
+function relativeDate(todo) {
+    const time = stamp(todo.time), due = stamp(todo.due);
+    if (tomorrow.test(time)) return time;
+    return tomorrow.test(due) ? due : '';
+}
+
+function planTime(value, timeBase) {
+    const relative = stamp(value).match(tomorrow);
+    if (!relative) return parseStoryTime(stamp(value));
+    const base = parseStoryTime(stamp(timeBase));
+    if (!base) return null;
+    const minute = relative[1] ? Number(relative[1]) * 60 + Number(relative[2]) : null;
+    return { calendar: base.calendar, day: base.day + 1, minute };
+}
+
+export function isTodoOverdue(todo, storyTime) {
+    return isTodoActive(todo) && !todo.permanent
+        && compareParsedStoryTime(parseStoryTime(stamp(storyTime)), planTime(todo.due || todo.time, todo.timeBase)) === 'after';
+}
+
+function skippedRoutine(todo, previousTime, storyTime, round) {
+    if (!isTodoActive(todo) || todo.permanent || todo.manual || todo.routine === false || todoKind(todo) !== 'task') return false;
+    if (!todo.routine && !/(?:例会|晨会|早会|周会|例行巡查|例行巡逻)/u.test(todo.text)) return false;
+    if (/是否|决定|选择|退队|退出|签署|签约|合同|表决|投票|比赛|竞赛|承诺|取消|改期|缺席|延期|暂停/u.test(todo.text)) return false;
+    if (round && todo.sourceRound === round) return false;
+    const time = planTime(todo.time || todo.due, todo.timeBase);
+    return compareParsedStoryTime(parseStoryTime(stamp(previousTime)), time) === 'before'
+        && compareParsedStoryTime(parseStoryTime(stamp(storyTime)), time) === 'after';
+}
+
+// 保留旧的调用入口。过期绝不等于失约，只对真正跳过的日常执行时点作可撤销推断。
+export function expireTodosByStoryTime(value, storyTime, previousTime = '', round = 0, previousItems) {
+    const before = new Map(normalizeTodoList(previousItems).map(todo => [todo.id, todo]));
+    return normalizeTodoList(value).map(todo => {
+        // 改期保留原 ID 和创建轮，以改期当天为新参照日。照抄既有安排不会推迟“明日”。
+        const previous = before.get(todo.id);
+        const relative = relativeDate(todo);
+        const moved = previous && relativeDate(previous) !== relative;
+        if (relative && (!todo.timeBase || moved || (round && todo.sourceRound === round))) {
+            const base = moved || (round && todo.sourceRound === round) ? storyTime
+                : (!todo.sourceRound || todo.sourceRound + 1 === round) ? previousTime : '';
+            if (parseStoryTime(stamp(base))) todo.timeBase = base;
+        }
+        return skippedRoutine(todo, previousTime, storyTime, round)
+            ? { ...changeStatus(todo, 'completed', round), inferred: true } : todo;
+    });
+}
+
+// 旧调用方仍使用这个名字。所有状态都跨轮保留，展示和提示分别按需筛选。
+export function pruneExpiredCompletedTodos(value) {
+    return normalizeTodoList(value);
+}
+
+// 只通知部分人员时，结算消息里的文案、时间和期限不能改写所有人都能看到的原安排。
+function retainSharedPlan(previous, next) {
+    if (!previous?.text || !next.statusAwareIds || isTodoActive(next)) return;
+    const people = [next.ownerId, ...(next.participantIds || []), ...(next.awareIds || [])];
+    if (people.every(id => !id || next.statusAwareIds.includes(id))) return;
+    for (const key of ['text', 'time', 'due', 'timeBase', 'counterparty', 'kind', 'permanent', 'routine']) {
+        if (Object.hasOwn(previous, key)) next[key] = previous[key];
+        else delete next[key];
+    }
+}
+
+function updateTodo(previous, item, round, raw) {
     const next = { ...previous, ...item, id: previous.id };
     for (const key of PEOPLE) {
         if (previous[key] && item[key]) next[key] = [...new Set([...previous[key], ...item[key]])];
     }
     if (previous.sourceRound !== undefined) next.sourceRound = previous.sourceRound;
-    if (item.completed) {
-        next.completedRound = round || item.completedRound;
-        next.completedBy = item.completedBy || 'model';
+    if (raw.permanent === false || item.kind === 'task' || item.due) delete next.permanent;
+    if (next.permanent) delete next.due;
+    if (relativeDate(next) !== relativeDate(previous)) delete next.timeBase;
+    if (raw.status === 'pending' || item.completed || item.status || previous.inferred) {
+        changeStatus(next, todoStatus(item), round || item.completedRound, item.completedBy || 'model');
+        retainSharedPlan(previous, next);
     }
     return next;
 }
 
 // 没有主责时，不能只凭相同文案把另一组参与人的私事合并进来。
 function sameResponsibility(a, b) {
-    if (a.ownerId || b.ownerId) return a.ownerId === b.ownerId;
     const left = a.participantIds || [];
     const right = b.participantIds || [];
+    if (a.ownerId !== b.ownerId) return false;
+    if (a.ownerId && (!left.length || !right.length)) return true;
     return left.length === right.length && left.every(id => right.includes(id));
 }
 
@@ -184,19 +370,33 @@ function mergeItems(previous, incoming, round, incremental) {
     for (const todo of previous) index(todo);
     for (const raw of incoming) {
         const item = normalizeItem(raw);
-        if (!item) continue;
+        if (!item || raw.status === 'expired') continue;
         let match = byId.get(item.id);
-        if (match && !isTodoActive(match)) continue;
+        if (match && !isTodoActive(match)) {
+            const rescheduled = (item.time && item.time !== match.time) || (item.due && item.due !== match.due);
+            const correction = match.inferred && (item.completed || item.status || raw.status === 'pending' || rescheduled);
+            if (!correction) {
+                // 通知其余当事人不等于重新结算。复制旧快照也不能刷新手动完成的轮次。
+                if (match.statusAwareIds && item.statusAwareIds && (!item.ownerId || item.ownerId === match.ownerId)
+                    && (!raw.status || todoStatus(match) === raw.status)) {
+                    match.statusAwareIds = [...new Set([...match.statusAwareIds, ...item.statusAwareIds])];
+                }
+                continue;
+            }
+        }
         if (match?.ownerId && item.ownerId && match.ownerId !== item.ownerId) {
             if (incremental) throw Error('todosAdd 的 id 与待办主责人冲突');
             // 保留冲突 ID 到下方检查，避免回退到同文并把旧参与人写到另一主责名下。
             match = undefined;
         }
         if (!match) {
-            // 取消与失效只认已有 ID。显式指定的未知 ID 也不能靠原文结算。
+            // 取消与失约只认已有 ID。显式指定的未知 ID 也不能靠原文结算。
             if (CLOSED.has(item.status) || (item.id && item.completed)) continue;
             const group = Array.from(byText.get(textKey(item.text)) || [], id => byId.get(id));
-            const sameOwner = group.filter(todo => sameResponsibility(todo, item));
+            // 改期用原 ID。没有 ID 的同名例会若执行时间不同，必须分别维护和结算。
+            const sameOwner = group.filter(todo => sameResponsibility(todo, item)
+                && (!item.kind || !todo.kind || item.kind === todo.kind)
+                && (!item.time || !todo.time || todo.time === item.time));
             if (item.id && sameOwner.length) continue;
             if (item.completed && !item.ownerId && group.length) {
                 if (group.length !== 1 || group[0].text !== item.text) continue;
@@ -213,7 +413,7 @@ function mergeItems(previous, incoming, round, incremental) {
         }
         if (match) byText.get(textKey(match.text)).delete(match.id);
         const id = match?.id || uniqueId(item, byId);
-        const todo = updateTodo(match || { id }, item, round);
+        const todo = updateTodo(match || { id }, item, round, raw);
         if (!match && round) todo.sourceRound = round;
         byId.set(id, todo);
         index(todo);
@@ -226,10 +426,8 @@ function mergeItems(previous, incoming, round, incremental) {
 
 export function mergeTodoList(previous, incoming, roundNumber = 0) {
     const round = roundOf(roundNumber);
-    // 先用完整旧账本匹配，再清理上轮完成项。否则照抄会令其复活，歧义原文也会误中另一人。
     const todos = normalizeTodoList(previous);
-    const merged = Array.isArray(incoming) ? mergeItems(todos, incoming, round, false) : todos;
-    return retainCurrentTodos(merged, round);
+    return Array.isArray(incoming) ? mergeItems(todos, incoming, round, false) : todos;
 }
 
 function commands(patch, key) {
@@ -246,13 +444,13 @@ export function applyTodoChanges(previous, patch, roundNumber = 0) {
     const byText = new Map();
     for (const todo of todos) byText.set(todo.text, byText.has(todo.text) ? null : todo);
     const changes = new Map();
-    for (const [key, status] of [['todosComplete', 'completed'], ['todosCancel', 'cancelled'], ['todosExpire', 'expired']]) {
+    for (const [key, status] of [['todosComplete', 'completed'], ['todosCancel', 'cancelled'], ['todosExpire', 'missed']]) {
         for (const selector of commands(patch, key)) {
             const id = trim(selector);
             requireValid(status === 'completed' ? id && id.length <= 300 : validId(id), key);
             const todo = byId.get(id) || (status === 'completed' && byText.get(id));
-            if (!isTodoActive(todo)) continue;
-            if (changes.has(todo.id) && changes.get(todo.id) !== status) throw Error('同一待办不能同时完成、取消或失效');
+            if (!isTodoActive(todo) && !todo?.inferred) continue;
+            if (changes.has(todo.id) && changes.get(todo.id) !== status) throw Error('同一待办不能同时完成、取消或失约');
             changes.set(todo.id, status);
         }
     }
@@ -261,8 +459,9 @@ export function applyTodoChanges(previous, patch, roundNumber = 0) {
         if (record(item)) {
             const existing = byId.get(item.id);
             if (existing && !TEXT_FIELDS.some(key => Object.hasOwn(item, key))) item = { ...item, text: existing.text };
-            requireValid(!Object.hasOwn(item, 'status') && !item.completed && !item.done
-                && !item.completedRound && !item.completedBy, 'todosAdd');
+            requireValid((!Object.hasOwn(item, 'status') || ((item.status === 'pending' || (existing && Object.hasOwn(TODO_STATES, item.status)))
+                && (!changes.has(item.id) || changes.get(item.id) === item.status)))
+                && !item.completed && !item.done && !item.completedRound && !item.completedBy && !item.inferred && !item.manual, 'todosAdd');
         }
         validateTodo(item);
         additions.push(item);
@@ -271,8 +470,10 @@ export function applyTodoChanges(previous, patch, roundNumber = 0) {
     // 选择器针对变更前的账本解析，不会因同轮改写文案而命中新项。
     for (const todo of result) {
         const status = changes.get(todo.id);
-        if (status === 'completed') Object.assign(todo, { completed: true, completedRound: round, completedBy: 'model' });
-        else if (status) todo.status = status;
+        if (status) {
+            changeStatus(todo, status, round);
+            retainSharedPlan(byId.get(todo.id), todo);
+        }
     }
-    return retainCurrentTodos(result, round);
+    return result;
 }

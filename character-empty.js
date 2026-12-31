@@ -38,14 +38,9 @@ const grad = (id, colors, attrs = 'x1="0" x2="0" y1="0" y2="1"', type = 'linear'
 // 每款主题只定义一次花饰，书页两侧与四个页角共用。
 const metal = 'url(#sw-meet-metal)',
     violet = 'url(#sw-meet-purpleR)';
-const jewel = (x, y, z = 1) =>
-    '<g transform="translate(' +
-    x +
-    ' ' +
-    y +
-    ') scale(' +
-    z +
-    ')"><path d="M0-16 11 0 0 16-11 0Z" fill="#33233e" stroke="url(#sw-meet-metal)" stroke-width="2"/><path d="M0-12 8 0 0 12-8 0Z" fill="#d9a0fc"/><path d="M0-12 4 0 0 12-4 0Z" fill="#8656bf"/><path d="M0 12 8 0 4 0Z" fill="#412166"/><path d="M0 -12-4 0-8 0Z" fill="#ffefd7"/>' +
+const jewel = (x, y, z = 1, trim = metal) =>
+    `<g transform="translate(${x} ${y}) scale(${z})"><path d="M0-16 11 0 0 16-11 0Z" fill="#33233e" stroke="${trim}" stroke-width="2"/>` +
+    '<path d="M0-12 8 0 0 12-8 0Z" fill="#d9a0fc"/><path d="M0-12 4 0 0 12-4 0Z" fill="#8656bf"/><path d="M0 12 8 0 4 0Z" fill="#412166"/><path d="M0 -12-4 0-8 0Z" fill="#ffefd7"/>' +
     star(-3, -5, 3, '#fff8ed') +
     '</g>';
 const leaf = (x, y, a, f) => '<path transform="translate(' + x + ' ' + y + ') rotate(' + a + ')" d="M0 0Q-4 -6 0 -14Q4 -7 0 0" fill="' + f + '"/>';
@@ -65,10 +60,10 @@ const butterfly =
             dot(-21, -19, 2.2, '#faf4ff') +
             pen('M-1 -6Q-1 -14 -6 -16', '#645288', 1.2),
     ) + pen('M0 -6V9', '#584682', 2.5);
-const peacock =
-    fill('M0 12C-6 2 -17 -2 -14 -14Q-10 -25 0 -31Q19 -15 12 -7Q7 4 0 12', '#086651', metal, 1.3) +
+const peacock = (trim) =>
+    fill('M0 12C-6 2 -17 -2 -14 -14Q-10 -25 0 -31Q19 -15 12 -7Q7 4 0 12', '#086651', trim, 1.3) +
     fill('M0 9L-10 -12L0 -24L10 -12Z', '#21aa8c', '#9deebc') +
-    fill('M0 3L-7 -11L0 -19L7 -11Z', '#0c453c', metal, 2) +
+    fill('M0 3L-7 -11L0 -19L7 -11Z', '#0c453c', trim, 2) +
     pen('M0 12V38', rim, 1.6) +
     star(0, -9, 4, '#fffdd9');
 const bamboo =
@@ -107,7 +102,6 @@ const seal = fill('M-15 -16H15V16H-15Z', '#b44830', '#a03e24', 2) + pen('M-13 -1
 const accents = {
     rose: at(-14, -1, 1, -25, sprig) + at(14, 9, 0.78, 145, sprig) + rosebud,
     moonveil: butterfly,
-    emerald: peacock,
     threadbook: bamboo,
     starglass: compass,
     washipaper: at(-11, 5, 1.1, 7, sprig) + at(12, 8, 0.85, 160, sprig) + daisy,
@@ -122,14 +116,18 @@ const corner =
     star(27, 27, 6) +
     star(69, 29, 3) +
     star(52, 47, 2);
-function edging(k) {
+// 人物与势力共用页角图案。各插画传入自己的 SVG 引用，切换档案时互不依赖。
+export function renderArchiveTrim(k, { mark = use('motif'), trim = metal, inset = false } = {}) {
+    return { motif: k === 'emerald' ? peacock(trim) : accents[k], edge: edging(k, mark, trim, inset) };
+}
+
+function edging(k, mark, trim, inset) {
     if (k === 'grimoire') return corner;
-    const mark = use('motif');
     let tracer = pen('M5 95V5H133M14 52V14H78M5 55Q34 55 36 35Q39 7 88 5', rim, 1) + dot(5, 96, 1.8, rim) + dot(133, 5, 1.8, rim);
-    let detail = at(27, 27, 0.82, -24, mark) + star(57, 27, 5) + star(32, 55, 3.5);
+    let detail = (inset ? at(30, 31, 0.68, -18, mark) : at(27, 27, 0.82, -24, mark)) + star(57, 27, 5) + star(32, 55, 3.5);
     if (k === 'emerald') {
         tracer = pen('M4 103V30H17V17H30V4H133M11 92V38H24V24H38V11H91M17 70V47H33V33H47V17H72', rim, 1.5);
-        detail = at(26, 26, 0.82, -45, mark) + jewel(59, 15, 0.46);
+        detail = at(26, 26, 0.82, -45, mark) + jewel(59, 15, 0.46, trim);
     }
     if (k === 'threadbook') {
         tracer = pen('M5 103V5H133M9 80V9H100', '#a43c2b', 1.25) + pen('M12 31H1M12 56H1M12 81H1', '#69543c', 2.8);
@@ -226,6 +224,7 @@ function ornaments(k, beam) {
 
 export function renderEncounterArt(theme) {
     const key = Object.hasOwn(scenes, theme) ? theme : 'rose';
+    const { motif, edge } = renderArchiveTrim(key);
     const [zenith, mist, horizon, far, near, ink, cloak, water, beam, ivy, sproutInk, petal] = scenes[key];
     const gold = 'url(#sw-meet-lightMetal)',
         milk = '#fffbe5',
@@ -252,8 +251,8 @@ export function renderEncounterArt(theme) {
         grad('metal', ['#a06e29', '#fff7cb', '#ffda80', '#fff7cb', '#a06e29'], 'x1="0" x2="1" y1=".2" y2=".8"') +
         grad('purpleR', ['#f4f2ff', '#c2b3ff', '#9677cc', '#634698', '#523b90'], 'x1=".9" x2=".05" y1="0" y2="1"') +
         `<clipPath id="sw-meet-orb"><circle r="142" cy="-32"/></clipPath>
-   <g id="sw-meet-motif">${accents[key]}</g>
-   <g id="sw-meet-corner" stroke-linecap="round" stroke-linejoin="round">${edging(key)}</g></defs>`;
+   <g id="sw-meet-motif">${motif}</g>
+   <g id="sw-meet-corner" stroke-linecap="round" stroke-linejoin="round">${edge}</g></defs>`;
 
     // 远景、湖面与拱桥
     function celestialBody(k) {

@@ -103,6 +103,7 @@ function stubChatCompletion(summaryText, mergeFails = false) {
                     time: "下午",
                     characters: {
                         小明: {
+                            importance: "supporting", importanceReason: "长期协助调查失踪案", named: true,
                             location: "客厅",
                             locationEvidence: "小明来到客厅",
                             statusAndAction: "站着",
@@ -1126,7 +1127,7 @@ test("normalize does not promote a malformed higher-level archive entry to L0", 
     assert.equal(data.archivePool.length, 0);
 });
 
-test("model-completed todos stay visible for one round and are removed next round", () => {
+test("model-completed todos retain their completion history across archive updates", () => {
     const previous = {
         time: "傍晚",
         characters: {},
@@ -1151,10 +1152,10 @@ test("model-completed todos stay visible for one round and are removed next roun
         characters: {},
         todosAndPromises: [],
     }, 4);
-    assert.deepEqual(nextRound.todosAndPromises, []);
+    assert.deepEqual(nextRound.todosAndPromises, marked.todosAndPromises);
 });
 
-test("player-completed todos are removed by the next archive update", () => {
+test("player-completed todos retain the player and original round across archive updates", () => {
     const finished = {
         time: "夜间",
         characters: {},
@@ -1174,7 +1175,7 @@ test("player-completed todos are removed by the next archive update", () => {
         todosAndPromises: [],
     }, 5);
 
-    assert.deepEqual(merged.todosAndPromises, []);
+    assert.deepEqual(merged.todosAndPromises, finished.todosAndPromises);
 });
 
 test("normalize does not reactivate archived L0 after a completed merge", () => {
@@ -3518,13 +3519,13 @@ test("first archived L0 always stores a replayable state keyframe", async () => 
     assert.equal(resolveStateLedgerAfterEntry(data, entry).characters.小明.location, "客厅");
 });
 
-test("an omitted todo does not clear unfinished previous agreements", () => {
+test("omitting a todo preserves pending and completed agreements", () => {
     const previous = [
         { id: "todo_gate", text: "明日在城门会合", completed: false },
         { id: "todo_done", text: "已经还书", completed: true, completedRound: 1 },
     ];
     const merged = mergeTodoList(previous, [], 2);
-    assert.deepEqual(merged.map(todo => [todo.id, todo.completed]), [["todo_gate", false]]);
+    assert.deepEqual(merged.map(todo => [todo.id, todo.completed]), [["todo_gate", false], ["todo_done", true]]);
 
     const completed = mergeTodoList(previous, [
         { id: "todo_gate", text: "明日在城门会合", completed: true },

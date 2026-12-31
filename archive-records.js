@@ -6,7 +6,8 @@ import { normalizeNarrativeNotes } from './narrative-memory.js';
 import { consequenceStatus, consequenceTitle, consequenceTypes } from './story-consequences.js';
 import { normalizeRelationNotes } from './relationship-memory.js';
 import { normalizeGrowth } from './character-memory.js';
-import { normalizeTodoList } from './todo-memory.js';
+import { editTodo, normalizeTodoList, rememberTodoDeletion, todoEditFields } from './todo-memory.js';
+import { getStateLedgerCursor, todoViewerId } from './memory-engine.js';
 import { getActiveFacts } from './long-term-memory.js';
 
 const validators = { placeNotes: normalizePlaceNotes, worldNotes: normalizeWorldNotes,
@@ -71,8 +72,13 @@ export function archiveEditFields({ field, value }) {
         input('event', '事件', 120, true, value.event || placeEventText(value)),
         ...(value.stateKey ? [input('stateKey', '变迁事项', 60, true), input('state', '持续状态', 120, true)] : []),
     ];
+    if (field === 'relationNotes' && ['interaction', 'anniversary'].includes(value.kind)) {
+        const anniversary = value.kind === 'anniversary';
+        return [input('time', anniversary ? '日期' : '时间', 100, anniversary), input('place', '地点', 200),
+            input('state', anniversary ? '纪念事项' : '内容', 300, true)];
+    }
     if (field === 'relationNotes') return [
-        input('topic', '关系面向', 80, true), input('state', '关系状态', 28, true, value.state || value.topic),
+        input('topic', '关系面向', 80, true), input('state', '关系状态', 300, true, value.state || value.topic),
         input('status', '进展', 0, true, value.status, { active: '有效', ended: '已结束' }),
     ];
     if (field === 'narrativeNotes' && value.kind === 'consequence') return [
@@ -96,7 +102,8 @@ export function archiveEditFields({ field, value }) {
         input('stage', '进展', 0, true, value.stage, { active: '进行中', resolved: '已完成' }),
     ];
     if (field === 'growth') return [input('time', '时间', 300), input('state', '变化', 300, true), input('trigger', '契机', 300)];
-    return [input('text', '待办内容', 300, true), input('due', '期限', 120), input('counterparty', '约定对象', 120)];
+    if (field === 'todo') return todoEditFields(value);
+    return [];
 }
 
 function editedValue(target, patch) {
@@ -136,6 +143,9 @@ function updateGrowth(memory, target, next) {
         const pos = target.point === 'current' ? history.length : target.point;
         if (next) {
             const { history: oldHistory, signal: oldSignal, ...point } = next;
+            // A confirmed pattern stores the same state on both observations.
+            // Editing its wording must preserve the two original source rounds.
+            if (point.support && point.state !== target.value.state) point.support = { ...point.support, state: point.state };
             points[pos] = point;
         } else points.splice(pos, 1);
         const successor = points[pos + Number(Boolean(next))];
@@ -159,16 +169,25 @@ function updateGrowth(memory, target, next) {
 // live copy in sync, without changing summary text, coverage, or the state cursor.
 export function changeArchiveRecord(memory, scope, field, key, patch, playerNames) {
     const target = locateArchiveRecord(memory, scope, field, key);
+    if (field === 'todo') {
+        const ledger = memory.stateLedger;
+        const { round } = getStateLedgerCursor(memory);
+        const todos = normalizeTodoList(ledger.todosAndPromises);
+        const index = todos.findIndex(todo => todo.id === target.note.id);
+        if (patch === null) {
+            rememberTodoDeletion(ledger, target.note, round);
+            todos.splice(index, 1);
+        } else {
+            todos[index] = editTodo(target.note, patch, round, name => todoViewerId(ledger.characters || {}, name), ledger.time);
+        }
+        ledger.todosAndPromises = todos;
+        return;
+    }
     const next = patch === null ? null : editedValue(target, patch);
     if (next && field === 'worldNotes' && involvesPlayer(next, worldPlayerNames(memory.stateLedger?.characters, playerNames))) {
         throw Error('支线只记录玩家未参与的场外事件，请检查人物和事件内容');
     }
     if (field === 'growth') return updateGrowth(memory, target, next);
-    if (field === 'todo') {
-        memory.stateLedger.todosAndPromises = normalizeTodoList(memory.stateLedger.todosAndPromises)
-            .flatMap(todo => todo.id !== target.note.id ? [todo] : next ? [next] : []);
-        return;
-    }
     const { source, note } = target;
     const live = liveSources(memory);
     const owners = new Set(source.stateArchiveSource

@@ -1,5 +1,6 @@
 import { placeHistory, placeEventText } from './place-memory.js';
 import { paginateArchive } from './archive-view-ui.js';
+import { renderPlaceEmpty, renderPlaceMap } from './place-empty.js';
 
 const fold = value => String(value ?? '').normalize('NFKC').trim().toLowerCase();
 const escape = value => String(value ?? '').replace(/[<>&"']/g, char => ({
@@ -21,10 +22,11 @@ const icon = name => `<svg class="sw-place-ico" viewBox="0 0 24 24" aria-hidden=
 const button = (action, text, label, cls, value = '', attrs = '') =>
     `<button type="button" class="sw-place-${cls}" data-place-action="${action}" data-place-value="${escape(value)}" aria-label="${escape(label)}" title="${escape(label)}" ${attrs}>${text}</button>`;
 
-function ornament(theme) {
+function ornament(theme, empty = false) {
     const bottom = ['rose', 'emerald', 'threadbook', 'washipaper', 'pudding'];
     const name = bottom.includes(theme) || ['moonveil', 'starglass', 'grimoire'].includes(theme) ? theme : 'rose';
     const src = new URL(`./media/places/${name}.webp`, import.meta.url);
+    if (empty) return renderPlaceMap(name, escape(src));
     return `<svg viewBox="0 0 360 160" data-print="${name}" aria-hidden="true" focusable="false"
         preserveAspectRatio="${bottom.includes(name) ? 'xMaxYMax' : 'xMaxYMid'} meet">
         <image y="-56" width="360" height="272" href="${escape(src)}"/></svg>`;
@@ -128,14 +130,8 @@ function navigation(position, count) {
 }
 
 function emptyView(enabled, progress, art) {
-    const copy = enabled ? '公开正文里有据可查的场所变化、重要事件、人生里程碑和重要约定，会归到发生地点。日常进出不会生成档案。'
-        : '在「设置 → 运行」里打开「启用世界档案 · 地点」，从下一次归档开始记录。';
-    return `<div class="sw-place-blankwrap"><section class="sw-place-blank">
-        <div class="sw-place-emptyart"><div class="sw-place-art sw-place-blankPrint" aria-hidden="true">${art}</div></div>
-        <h2>${enabled ? '还没有地点记录' : '地点档案尚未开启'}</h2>
-        <p>${copy}</p>${enabled ? '<small>' + escape(progress) + '</small>' : ''}
-        <div>${button('rules', icon('book') + '收录规则', '地点收录规范', 'outline', '', 'aria-haspopup="dialog"')}</div>
-    </section></div>`;
+    const help = button('rules', icon('book') + '收录规则' + icon('next'), '地点收录规范', 'outline', '', 'aria-haspopup="dialog"');
+    return renderPlaceEmpty(enabled, escape(progress), art, help);
 }
 
 const noMatches = `<div class="sw-place-zerowrap"><div class="sw-place-blank">
@@ -188,7 +184,7 @@ export function createPlaceArchiveView(panel, { scopeOf, keyOf, actions, refresh
     function setTheme(next) {
         if (next === theme) return;
         theme = next;
-        const art = ornament(theme);
+        const art = ornament(theme, panel.dataset.size === 'empty');
         for (const slot of panel.querySelectorAll('.sw-place-art:not(:empty)')) slot.innerHTML = art;
     }
 
@@ -269,7 +265,7 @@ export function createPlaceArchiveView(panel, { scopeOf, keyOf, actions, refresh
         if (!samePlace || atlas.places.length < 2) panel.dataset.open = 'false';
         if (filtering) returnY = 0;
         selected = entry?.place.id;
-        const art = ornament(theme);
+        const art = ornament(theme, !atlas.places.length);
         header(atlas.places.length, progress, art);
         records.clear();
         const html = entry ? reader(atlas, entry, position, art)

@@ -7,6 +7,8 @@ import { buildWidgetMarkup } from "../widget-template.js";
 
 const root = dirname(dirname(fileURLToPath(import.meta.url)));
 const indexSource = readFileSync(join(root, "index.js"), "utf8") + readFileSync(join(root, "widget-template.js"), "utf8");
+const characterSource = readFileSync(join(root, "character-archive.js"), "utf8");
+const planSource = readFileSync(join(root, "character-plans.js"), "utf8");
 const engineSource = readFileSync(join(root, "memory-engine.js"), "utf8");
 const styleSource = readFileSync(join(root, "style.css"), "utf8");
 const historySource = readFileSync(join(root, "history-builder.js"), "utf8");
@@ -222,10 +224,11 @@ test("character state and growth text wrap naturally within narrow cards", () =>
 });
 
 test("character private views are escaped and injected as isolated data", () => {
-    assert.match(indexSource, /escapeHTML\(info\.viewTarget\)/);
+    assert.match(indexSource, /characterSection\('知情范围'.*render\(characterKnowledge\(info\)\)/);
+    assert.match(indexSource, /function characterEntry\([\s\S]{0,360}escapeHTML\(body\)/);
     assert.doesNotMatch(indexSource, /escapeHTML\(info\.viewSeenRound\)/);
     assert.match(engineSource, /viewTargetVisible/);
-    assert.match(engineSource, /仅此角色知晓，严禁外传/);
+    assert.match(engineSource, /const view = self \? personalRecall\(.*\) : ''/);
 });
 
 test("parse failure logs no raw story excerpt", () => {
@@ -440,11 +443,12 @@ test("story range groups its endpoints and wraps without shrinking interactive t
 
 test("todo ledger uses checkboxes that save completion immediately", () => {
     assert.match(indexSource, /class="tiandao-todo-check" data-todo-id=/);
-    assert.match(indexSource, /function updateTodoCompletion\(todoId, completed\)/);
-    assert.match(indexSource, /todo\.completedBy = completed \? "player" : ""/);
+    assert.match(planSource, /class="tiandao-todo-check" data-todo-id=/);
+    assert.match(indexSource, /function updateTodoCompletion\(todoId, completed, viewer\)/);
+    assert.match(indexSource, /setTodoCompletion\(todo, completed, getStateLedgerCursor\(memoryData\).round, viewer\)/);
     assert.match(indexSource, /refreshPromptInjection\("", \{ skipRetrieval: true \}\)/);
-    assert.match(engineSource, /“询问某人……尚未回应”/);
-    assert.match(engineSource, /pruneExpiredCompletedTodos\(/);
+    assert.match(indexSource, /if \(!canCheckTodo\(visible\)\)/);
+    assert.match(planSource, /todo\.completed && todo\.completedRound === round/);
     assert.match(styleSource, /\.tiandao-todo-done \.tiandao-todo-text/);
 });
 
@@ -555,8 +559,8 @@ test("switching API profiles cancels pending lookups and clears stale model opti
 });
 
 test("todo save failure restores the previous completion state", () => {
-    assert.match(indexSource, /const previousCompletion = \{/);
-    assert.match(indexSource, /Object\.assign\(currentTodo, previousCompletion\)/);
+    assert.match(indexSource, /const position = current\.findIndex\(item => item\.id === todoId\)/);
+    assert.match(indexSource, /current\[position\] = todo;\s*restoreLatestL0StateStorage\(stateStorageCapture\)/);
     assert.match(indexSource, /reportSavedMemoryChange\(isActive, checkpoint, completed/);
     assert.match(indexSource, /但刷新注入失败/);
 });
@@ -610,25 +614,23 @@ test('retrieval sources, shared embedding connection and index maintenance have 
     assert.match(styleSource, /\.tiandao-index-stats\s*\{[^}]*repeat\(3,\s*minmax\(0,\s*1fr\)\)/);
 });
 
-test("character cards and their inventory lists are collapsed disclosures", () => {
+test("character biography and inventory disclosures preserve their state independently", () => {
     assert.match(indexSource, /const expandedCharacterCards = new Set\(\)/);
-    assert.match(indexSource, /const expandedInventoryCards = new Set\(\)/);
-    const card = readFileSync(new URL('../character-archive.js', import.meta.url), 'utf8');
-    assert.match(card, /data-char-toggle=/);
-    assert.match(card, /class="tiandao-char-body" .*expanded/);
-    assert.match(indexSource, /data-item-toggle="\$\{escapeHTML\(name\)\}"/);
-    assert.match(indexSource, /class="tiandao-item-list" \$\{inventoryExpanded \? "" : "hidden"\}/);
-    assert.match(indexSource, /data-item-toggle="placed:\$\{escapeHTML\(name\)\}"/);
+    assert.match(indexSource, /const collapsedInventoryCards = new Set\(\)/);
+    assert.match(characterSource, /data-char-toggle=.*aria-expanded=.*aria-controls=.*-bio"/);
+    assert.match(characterSource, /class="sw-cast-bio" .*expanded.*hidden/);
+    assert.match(characterSource, /data-item-toggle="\$\{kind\}:\$\{html\(key\)\}"/);
+    assert.match(characterSource, /class="tiandao-item-list" \$\{open \? '' : 'hidden'\}/);
     assert.match(indexSource, /const key = `\$\{getChatKey\(\)\}::\$\{itemToggle\.dataset\.itemToggle \|\| ""\}`/);
-    assert.match(indexSource, /expandedInventoryCards\.add\(key\)/);
-    assert.match(indexSource, /<b>放置物品<\/b>/);
+    assert.match(indexSource, /collapsedInventoryCards\.add\(key\)/);
+    assert.match(characterSource, /placed: \['package', '放置物品'\]/);
     assert.match(styleSource, /\.tiandao-char-body\[hidden\][\s\S]{0,80}display:\s*none/);
     assert.match(styleSource, /\.tiandao-item-list\[hidden\][\s\S]{0,80}display:\s*none/);
 });
 
 test("ledger items can be deleted after confirmation and refresh injection", () => {
-    assert.match(indexSource, /data-delete-item="\$\{kind\}"/);
-    assert.match(indexSource, /class="tiandao-item-delete"/);
+    assert.match(characterSource, /data-delete-item="\$\{kind\}"/);
+    assert.match(characterSource, /class="tiandao-item-delete"/);
     assert.match(indexSource, /async function deleteLedgerItem\(characterName, itemKind, itemIndex, button = null\)/);
     assert.match(indexSource, /itemKind === "placed" \? "placedItems"/);
     assert.match(indexSource, /只会修改当前状态账本，不会改动历史剧情/);

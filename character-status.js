@@ -3,9 +3,9 @@ const STATUS_LIMIT = 100_000;
 const HIDDEN_SECTIONS = new Set(['thinking', 'think', 'reasoning', 'script', 'style', 'iframe',
     'template', 'code', 'pre', 'suwei_state', 'content', 'blockquote', 'chapter']);
 const THINKING = new Set(['thinking', 'think', 'reasoning']);
-const STATUS_FIELD = /^(好感度?|好感值|心动值?|信任度?|信任值|亲密度|关系阶段|关系|体力值?|精力值?|生命值?|健康值?|压力值?|专注度?|银两|声望|金钱|存款|金币|魔力值?|HP|MP)(?:\s*[:：=]\s*|\s+)/iu;
+const STATUS_FIELD = /^(好感[度值]?|心动值?|信任[度值]?|亲密度?|戒备[度值]?|警惕[度值]?|关系阶段|关系|体力值?|精力值?|体温|生命值?|健康值?|压力值?|专注度?|银两|声望|金钱|存款|金币|魔力值?|HP|MP)(?:\s*[:：=]\s*|\s+)/iu;
 const EMOJI = /^(?:[❤♥💗💓💖💞💕💘💟🤍💙💚💛💜🖤🤎🧡🩷🩵🩶🤝]\uFE0F?\s*)+/u;
-const RELATION = /^(?:好感|心动|信任|亲密|关系)/u;
+const RELATION = /^(?:好感|心动|信任|亲密|戒备|警惕|关系)/u;
 const STAGE = /^(?:关系阶段|关系)$/u;
 const VALID_STAGE = /^[\p{L}\p{M}·]{1,16}$/u;
 const PLACEHOLDERS = new Set(['在场核心个体', '当前阶段', '入戏化身', '角色名', '人物名', '当前角色', '对方姓名']);
@@ -77,30 +77,38 @@ function parseScene(parts) {
     return { date, time, place, sky };
 }
 
-function parsePresetRow(parts, avatar, offstage, notes) {
+function parsePresetRow(parts, avatar, offstage, notes, focus) {
     const lead = parts[0].match(/^([^:：]{1,110})[:：](.+)$/u);
     if (!lead) { notes.add('关系行缺少人物或冒号，已跳过。'); return []; }
     const pair = lead[1].split(/→|->|⇒/u).map(statusName);
     if (pair.length > 2 || pair.includes('')) { notes.add('关系行中的姓名不明确，已跳过。'); return []; }
     const [from, to = avatar] = pair;
-    if (!to) {
-        notes.add(offstage ? '旁观模式只读指明双方的关系。' : '未指定入戏化身，已跳过省略对象的关系。');
-        return [];
-    }
-    if (from === to) { notes.add('已跳过指向自己的关系。'); return []; }
     const rows = [];
     parts[0] = lead[2].trim();
     for (const part of parts) {
-        const field = part.replace(EMOJI, '').match(/^(好感度|心动值|信任度|关系阶段|关系)\s*[:：=]?\s*(.+)$/u);
-        if (!field) { notes.add('有无法识别的关系字段，已略过。'); continue; }
+        const field = part.replace(EMOJI, '').match(/^(好感[度值]?|心动值?|信任[度值]?|戒备[度值]?|警惕[度值]?|亲密度?|关系阶段|关系)\s*[:：=]?\s*(.+)$/u);
+        if (!field) {
+            const personal = parseOrdinaryLine(part, [from, ''], []);
+            if (personal?.rows.length && personal.rows.every(row => !RELATION.test(row.label))) rows.push(...personal.rows);
+            else notes.add('有无法识别的状态字段，已略过。');
+            continue;
+        }
+        if (!to) {
+            notes.add(offstage ? '旁观模式只读指明双方的关系。' : '未指定入戏化身，已跳过省略对象的关系。');
+            continue;
+        }
+        if (from === to) { notes.add('已跳过指向自己的关系。'); continue; }
         const label = field[1] === '关系' ? '关系阶段' : field[1];
         const value = field[2].trim().replace('％', '%').replace('−', '-');
         const valid = label === '关系阶段' ? VALID_STAGE.test(value) && !PLACEHOLDERS.has(value)
-            : /^(?:待核|-?\d{1,10}(?:\.\d{1,5})?(?:%|\s*\/\s*\d{1,10})?)$/u.test(value);
+            : /^(?:待核|-?\d{1,10}(?:\.\d{1,5})?(?:%|点|\s*\/\s*\d{1,10})?)$/u.test(value);
         if (!valid) { notes.add('有数值或关系阶段格式不明确，已跳过。'); continue; }
         rows.push({ from, to, label, value: value.replace(/\s/g, '') });
     }
-    if (rows.length && pair.length === 1) notes.add(`没有箭头的关系按「角色 → ${avatar}」读取。`);
+    if (rows.some(row => row.to) && pair.length === 1) {
+        focus.add(from);
+        notes.add(`没有箭头的关系按「角色 → ${avatar}」读取。`);
+    }
     return rows;
 }
 
@@ -133,12 +141,13 @@ function parseOrdinaryLine(line, scope, roster) {
         const label = field[1];
         s = s.slice(field[0].length);
         const val = s.match(STAGE.test(label) ? /^[\p{L}\p{M}·]{1,16}/u
-            : /^(?:待核|-?\d{1,10}(?:\.\d{1,5})?(?:\s*\/\s*\d{1,10}|[%％]|两|枚|点)?)/u);
+            : /^(?:待核|[-−]?\d{1,10}(?:\.\d{1,5})?(?:\s*(?:\/\s*\d{1,10}|[%％]|两|枚|点|℃|°C))?)/u);
         if (!val || PLACEHOLDERS.has(val[0])) return null;
         s = s.slice(val[0].length);
         if (s && !/^[\s|｜,，、;；·。]/u.test(s)) return null;
         s = s.replace(/^[\s|｜,，、;；·。]+/u, '');
-        rows.push({ from, to, label, value: val[0].replace(/\s/g, '').replace('％', '%') });
+        rows.push({ from, to: RELATION.test(label) ? to : '', label: label === '关系' ? '关系阶段' : label,
+            value: val[0].replace(/\s/g, '').replace('％', '%').replace('−', '-') });
     }
     return name || rows.length ? { scope: [from, to], rows } : null;
 }
@@ -172,13 +181,13 @@ export function readCharacterStatus(text, names = [], { avatar = '', offstage = 
     const empty = note => ({ rows: [], notes: note ? [note] : [], story: null });
     if (typeof text !== 'string' || !text) return empty();
     if (text.length > STATUS_LIMIT) return empty('正文过长，已跳过状态栏读取。');
-    if (!/『|好感|心动|信任|关系|亲密|体力|精力|生命|健康|压力|专注|银两|声望|金钱|存款|金币|魔力|HP|MP/i.test(text)) return empty();
+    if (!/『|好感|心动|信任|关系|亲密|戒备|警惕|体力|体温|精力|生命|健康|压力|专注|银两|声望|金钱|存款|金币|魔力|HP|MP/i.test(text)) return empty();
     const source = visibleStatusText(text.replace(/\r\n?/g, '\n').replaceAll('\u0001', ''));
     if (/#\s*Status Block Sync Rules|【单焦点互动格式】|【多焦点\/群像\/配角旁观格式】/iu.test(source.text)) return empty('已忽略预设说明。');
     offstage = Boolean(offstage || source.offstage);
     avatar = offstage ? '' : statusName(avatar);
     const roster = [...new Set((Array.isArray(names) ? names : []).map(statusName).filter(Boolean))].sort((a, b) => b.length - a.length);
-    const notes = new Set(), people = new Set(), records = new Map(), conflicts = new Set();
+    const notes = new Set(), people = new Set(), records = new Map(), conflicts = new Set(), focus = new Set();
     let scene = null, preset = false;
     for (const lines of edgeLines(source.text, roster)) {
         let scope = null;
@@ -192,9 +201,10 @@ export function readCharacterStatus(text, names = [], { avatar = '', offstage = 
                     if (!next) { notes.add('场景日期、时间、地点或天气不完整。'); continue; }
                     if (scene && JSON.stringify(scene) !== JSON.stringify(next)) return empty('多个场景混在同一条回复中，已跳过。');
                     scene = next;
-                } else if (/好感度|心动值|信任度|关系阶段|关系[:：]/u.test(line)) {
+                } else if (/好感|心动|信任|戒备|警惕|亲密|关系阶段|关系[:：]/u.test(line)
+                    || STATUS_FIELD.test(parts[0].replace(/^[^:：]+[:：]\s*/u, ''))) {
                     preset = true;
-                    for (const row of parsePresetRow(parts, avatar, offstage, notes)) store(row);
+                    for (const row of parsePresetRow(parts, avatar, offstage, notes, focus)) store(row);
                 }
             } else {
                 const item = parseOrdinaryLine(line, scope, roster);
@@ -205,11 +215,10 @@ export function readCharacterStatus(text, names = [], { avatar = '', offstage = 
     }
     function store(row) {
         const { from, to, label, value } = row;
-        if (!from || (!to && (STAGE.test(label) || (offstage && RELATION.test(label))))) {
+        if (!from || (!to && RELATION.test(label))) {
             notes.add('已跳过归属不明或缺少对象的关系。');
             return;
         }
-        if (!to && RELATION.test(label)) notes.add('未注明对象的数值仅列在人物近况中。');
         const key = JSON.stringify([from, to, label]);
         if (conflicts.has(key)) return;
         if (records.has(key) && records.get(key).value !== value) {
@@ -224,6 +233,10 @@ export function readCharacterStatus(text, names = [], { avatar = '', offstage = 
         if (!people.size && scene && avatar && !notes.size) people.add(avatar);
         if (!rows.length) notes.add('本条没有可用的关系数值，不推断反向关系。');
     }
-    const story = preset ? { scene, names: [...people], avatar: people.has(avatar) ? avatar : '', offstage } : null;
+    // Explicit relationship arrows can span different scenes. Only a solo header
+    // or a single focused interaction identifies the people the header describes.
+    const focused = people.has(avatar) && (!rows.length || (people.size === 2 && focus.size === 1
+        && rows.every(row => focus.has(row.from) && row.to === avatar)));
+    const story = preset ? { scene, names: [...people], avatar: people.has(avatar) ? avatar : '', offstage, focused } : null;
     return { rows, story, notes: [...notes] };
 }

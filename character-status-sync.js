@@ -1,5 +1,7 @@
 import { readCharacterStatus } from './character-status.js';
-import { characterNameIndex, isGenericCharacterAlias, shouldTrackCharacter } from './character-memory.js';
+import { characterNameIndex } from './character-memory.js';
+import { statusNumber, statusPaths } from './character-details.js';
+export { roleplayVariables } from './character-details.js';
 import { mergeStateVariables } from './state-variables.js';
 import { parseStoryTime } from './story-clock.js';
 
@@ -23,6 +25,7 @@ function storyRow(value) {
     const names = [...new Set(Array.isArray(value.names) ? value.names.filter(safe) : [])].slice(0, 100);
     return { round: value.round, ...(legacyTitle ? { chapter: legacyTitle } : {}), scene, names, avatar: names.includes(value.avatar) ? value.avatar : '',
         offstage: value.offstage === true,
+        ...(typeof value.focused === 'boolean' ? { focused: value.focused } : {}),
         ...(Number.isSafeInteger(value.endMessageId) && value.endMessageId >= 0 ? { endMessageId: value.endMessageId } : {}) };
 }
 
@@ -116,13 +119,11 @@ export function syncCharacterStatus(ledger, previous, round, options = {}) {
     const chars = ledger.characters, identities = characterNameIndex(chars);
     const roster = Object.entries(chars).flatMap(([key, info]) => [key, info.canonicalName, ...(info.aliases || [])]);
     const primary = typeof options.primaryName === 'string' ? options.primaryName.trim() : '';
-    const stories = [], updates = new Map(), newNames = new Map();
+    const stories = [], updates = new Map();
     function resolve(name) {
         if (!safe(name) || placeholder.test(name)) return '';
-        if (identities.has(fold(name))) return identities.get(fold(name)) || '';
-        if (isGenericCharacterAlias(name) || !shouldTrackCharacter(name, {})) return '';
-        if (!newNames.has(fold(name))) newNames.set(fold(name), name);
-        return newNames.get(fold(name));
+        // A score (even a directed one) cannot establish a person's future role.
+        return identities.get(fold(name)) || '';
     }
     for (const item of replies) {
         const supplied = typeof item.statusAvatar === 'string' ? item.statusAvatar.trim() : '';
@@ -132,7 +133,8 @@ export function syncCharacterStatus(ledger, previous, round, options = {}) {
         const unique = new Map(), participants = new Set();
         for (const row of rows) {
             const from = resolve(row.from), to = row.to ? resolve(row.to) : '';
-            if (!from || (row.to && !to) || (to && fold(from) === fold(to))) continue;
+            if (!from || (row.to && !to) || (to && fold(from) === fold(to))
+                || (options.relationshipMemory === false && !statusNumber(row.value))) continue;
             const key = JSON.stringify([from, to, row.label]);
             const value = /^-?\d+(?:\.\d+)?$/.test(row.value) ? Number(row.value) : row.value;
             unique.set(key, unique.has(key) && unique.get(key)?.value !== value ? null : { from, to, label: row.label, value });
@@ -149,32 +151,31 @@ export function syncCharacterStatus(ledger, previous, round, options = {}) {
             if (to) participants.add(to);
             // In a grouped summary an earlier status cannot undo a later model change or removal.
             if (item.round < round && old !== readPath(previous.characters?.[from]?.variables, path)) continue;
-            for (const name of [from, to].filter(Boolean)) {
-                if (!Object.hasOwn(chars, name)) {
-                    chars[name] = { canonicalName: name, present: !story?.offstage, lastSeenRound: item.round };
-                    identities.set(fold(name), name);
-                    roster.push(name);
-                }
-            }
             updates.set(key, { ...row, path });
         }
         if (!story) continue;
         const player = avatar && resolve(avatar);
         if (player && story.avatar && Object.hasOwn(chars, player)) participants.add(player);
-        const entry = storyRow({ scene: story.scene, offstage: story.offstage, names: [...participants], avatar: story.avatar ? player : '',
+        const entry = storyRow({ scene: story.scene, offstage: story.offstage, focused: story.focused,
+            names: [...participants], avatar: story.avatar ? player : '',
             round: item.round, endMessageId: item.endMessageId });
         if (entry) stories.push(entry);
     }
     const patches = new Map();
     for (const { from, path, value } of updates.values()) {
-        if (!patches.has(from)) patches.set(from, Object.create(null));
-        let cursor = patches.get(from);
+        if (!patches.has(from)) patches.set(from, { patch: Object.create(null), paths: [] });
+        const change = patches.get(from);
+        let cursor = change.patch;
         for (const part of path.slice(0, -1)) cursor = cursor[part] ||= Object.create(null);
         cursor[path.at(-1)] = value;
+        if (statusNumber(value)) change.paths.push(path);
     }
-    for (const [from, patch] of patches) {
+    for (const [from, { patch, paths }] of patches) {
         try {
             chars[from].variables = mergeStateVariables(chars[from].variables, patch, [], identities);
+            const sources = statusPaths([...(chars[from].statusVariablePaths || []), ...paths], chars[from].variables);
+            if (sources.length) chars[from].statusVariablePaths = sources;
+            else delete chars[from].statusVariablePaths;
         } catch {
             // An optional extra field at the variable size limit must not fail a paid extraction.
         }
@@ -186,13 +187,14 @@ export function syncCharacterStatus(ledger, previous, round, options = {}) {
     const { date, time, place } = latest.scene;
     const stamp = date + ' ' + time;
     if (parseStoryTime(stamp) && (ledger.time === previous.time || ledger.time === '未知时间')) ledger.time = stamp;
-    if (options.sceneMemory === false) return true;
+    if (options.sceneMemory === false || !latest.focused) return true;
+    // A header can fill a missing place. Only story evidence can move a person.
     for (const key of latest.names) {
         const person = chars[key];
-        if (!person || person.present === false || person.locationRound === round || person.location && person.location !== '未知位置'
-            && person.location !== previous.characters?.[key]?.location) continue;
+        if (!person || person.present === false || person.locationRound === round
+            || (person.location && person.location !== '未知位置')
+            || (Array.isArray(previous.sceneState?.routes) && previous.sceneState.routes.some(route => route?.key === key))) continue;
         person.location = place;
-        person.locationEvidence = place;
         person.locationRound = round;
     }
     return true;

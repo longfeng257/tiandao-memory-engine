@@ -20,10 +20,12 @@ export function growthSource(sourceText) {
     const publicStory = sentences.filter(sentence => !privateText.test(sentence)).map(compact);
     return {
         verifies(value) {
+            if (typeof value !== 'string') return false;
             const quote = compact(value);
             return fingerprint(quote).length >= 3 && story.some(part => part.includes(quote));
         },
         visible(value) {
+            if (typeof value !== 'string') return false;
             const quote = compact(value).replace(/[。！？]+$/, '');
             return quote.length >= 2 && publicStory.some(part => part.includes(quote))
                 && !privateStory.some(part => part.includes(quote));
@@ -38,20 +40,22 @@ export function isStaleGrowth(point, currentRound, maxAge = TENTATIVE_GROWTH_MAX
         && currentRound - point.sourceRound > maxAge;
 }
 
-// Public states require an attestation made while their source text is available.
-// Legacy summaries stay compatible, but private evidence always vetoes disclosure.
+// Only an explicit stored public marker can authorize world simulation.
+// Neither a quote nor the absence of private wording grants permission.
 export function isPublicGrowth(point, key = '') {
-    return Boolean(point?.state && point.evidence)
+    return Boolean(point?.state && point.publicAttested === true && (!point.phase || point.phase === 'stable')
         && ![key, point.state, point.evidence].some(isPrivateGrowth)
-        && (!point.phase || point.phase === 'stable' && point.publicAttested === true
-            && (!point.support || point.support.publicAttested === true
-                && !isPrivateGrowth(point.support.evidence) && !isPrivateGrowth(point.support.state)));
+        && (!point.support || (point.support.publicAttested === true
+            && !isPrivateGrowth(point.support.evidence) && !isPrivateGrowth(point.support.state))));
 }
 
 export function independentGrowth(first, second) {
     if (!first?.sourceRound || second.sourceRound <= first.sourceRound || first.state !== second.state) return false;
-    const a = fingerprint(first.evidence), b = fingerprint(second.evidence);
-    return !a.includes(b) && !b.includes(a);
+    if (first.experienceId && first.experienceId === second.experienceId) return false;
+    // The same turning point repeated in a later summary is still one observation.
+    if (!first.trigger || !second.trigger) return true;
+    const earlier = fingerprint(first.trigger), later = fingerprint(second.trigger);
+    return !earlier.includes(later) && !later.includes(earlier);
 }
 
 export function safeGrowthCue(value, point) {
@@ -64,12 +68,12 @@ export function safeGrowthCue(value, point) {
 // Inputs have already been stripped of model-supplied phase, support, signal and history.
 // Keep a single live counterexample beside a stable baseline. Only the same proposed
 // state can corroborate it. Returning to the baseline clears the counterexample.
-export function advanceGrowth(old, entry, source, pointOf) {
-    if (!source.verifies(entry.evidence)) return old;
-    if (![entry.key, entry.state, entry.evidence].some(isPrivateGrowth)
-        && source.visible(entry.state) && source.visible(entry.evidence)) entry.publicAttested = true;
+export function advanceGrowth(old, entry, pointOf, source) {
+    // Visibility is derived locally and is only used for offstage simulation.
+    // A public behavior is not proof of a private decision or interpretation.
+    if (!entry.target && source?.visible(entry.state) && !isPrivateGrowth(entry.state)) entry.publicAttested = true;
     for (const key of ['behavior', 'publicReason']) {
-        if (entry[key] && (!safeGrowthCue(entry[key], entry) || !source.visible(entry[key]))) delete entry[key];
+        if (entry[key] && (!safeGrowthCue(entry[key], entry) || (key === 'publicReason' && !source?.visible(entry[key])))) delete entry[key];
     }
     const baseline = old?.phase === 'tentative' ? undefined : old;
     const priorSignal = baseline ? baseline.signal : old;

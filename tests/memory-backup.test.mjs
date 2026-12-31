@@ -4,6 +4,7 @@ import { readFile } from "node:fs/promises";
 import vm from "node:vm";
 import * as backup from "../memory-backup.js";
 import * as engine from "../memory-engine.js";
+import * as todoMemory from "../todo-memory.js";
 import * as recovery from "../recovery-store.js";
 import * as hostPersistence from "../host-persistence.js";
 import * as history from "../history-builder.js";
@@ -64,7 +65,7 @@ function makeHarness({ readsThrow = false, readbackUnavailable = false } = {}) {
         load(result) { this.result = result; return this.onload(); }
     }
     const scope = vm.createContext({
-        ...engine, ...recovery, ...backup, ...hostPersistence, ...history, ...visibility, ...bridge, ...hostPrompt, createSummaryTaskGate, Blob, AbortController,
+        ...engine, ...todoMemory, ...recovery, ...backup, ...hostPersistence, ...history, ...visibility, ...bridge, ...hostPrompt, createSummaryTaskGate, Blob, AbortController,
         createRecoveryPoint: (...args) => { recoveryCreates++; return recovery.createRecoveryPoint(...args); },
         window: {}, SillyTavern: { getContext: () => ctx },
         document: {

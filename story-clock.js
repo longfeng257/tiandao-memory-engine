@@ -20,7 +20,7 @@ export function parseStoryTime(value) {
     if (ordinal !== null) return { calendar: 'ordinal', day: ordinal, minute, precision: minute === null ? 'day' : 'minute' };
 
     const calendar = date.match(/^(\d{4})年(\d{1,2})月(\d{1,2})日$/u)
-        ?? date.match(/^(\d{4})[-/](\d{1,2})[-/](\d{1,2})$/u);
+        ?? date.match(/^(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})$/u);
     if (!calendar) return null;
     const [, yearText, monthText, dayText] = calendar;
     const year = Number(yearText), month = Number(monthText), day = Number(dayText);
@@ -31,7 +31,7 @@ export function parseStoryTime(value) {
 
 // Include an attached clock so separate times on the same day stay distinct.
 export function storyTimeMentions(text) {
-    const pattern = /(?:第\s*[\d一二三四五六七八九十两]+\s*[天日]|(?<!\d)\d{4}(?:年\d{1,2}月\d{1,2}日|[-/]\d{1,2}[-/]\d{1,2}))(?:[ \tTt]*\d{1,2}:\d{2})?(?!\d)/gu;
+    const pattern = /(?:第\s*[\d一二三四五六七八九十两]+\s*[天日]|(?<!\d)\d{4}(?:年\d{1,2}月\d{1,2}日|[-/.]\d{1,2}[-/.]\d{1,2}))(?:[ \tTt]*\d{1,2}:\d{2})?(?!\d)/gu;
     return [...text.normalize('NFKC').matchAll(pattern)].map(([value]) => value).filter(parseStoryTime);
 }
 

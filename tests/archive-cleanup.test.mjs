@@ -8,6 +8,8 @@ const all = new Set(['relations', 'places', 'world']);
 const relation = { from: '阿绫', to: '沈舟', fromKey: '阿绫', toKey: '沈舟', kind: 'debt', topic: '铜印', status: 'active',
     visibility: 'public', knownBy: ['阿绫', '沈舟'], evidence: '阿绫当众向沈舟借了铜印。' };
 const ended = { ...relation, status: 'ended', evidence: '阿绫当众把铜印还给沈舟。' };
+const { evidence: _oldQuote, ...corrected } = ended;
+const attitude = { ...corrected, kind: 'attitude', topic: '保管铜印', status: 'active', state: '信任沈舟保管铜印' };
 const reverse = { ...relation, from: '沈舟', to: '阿绫', fromKey: '沈舟', toKey: '阿绫', evidence: '沈舟又向阿绫借了铜印。' };
 const place = { name: '北渡口', region: '', aliases: [], kind: 'event', people: ['阿绫'], thread: '',
     visibility: 'public', evidence: '阿绫在北渡口见证了新桥落成。' };
@@ -76,16 +78,17 @@ test('旧成长仅精确去重 relationship，保留不同轮次、对象和其�
     assert.throws(() => rows[0].apply(stale), /冲突/);
 });
 
-test('同向事项候选沿用首个名称，反向独立，保留各轮原证据与状态', () => {
+test('同向事项候选沿用首个名称，反向独立，更正后仅保留各轮状态', () => {
     const later = { ...ended, topic: '借用的铜印' };
     const data = memory(entry(2, { relationNotes: [later, reverse] }), entry(1, { relationNotes: [relation] }));
     const { rows } = scan(data);
     assert.equal(rows.length, 1);
     assert.equal(rows[0].safe, false);
     const draft = apply(data, rows);
-    assert.deepEqual(draft.archivePool[0].relationNotes, [ended, reverse]);
+    assert.deepEqual(draft.archivePool[0].relationNotes, [corrected, reverse]);
+    assert.equal(rows[0].evidence, '');
     const histories = [...buildRelationshipIndex(draft.archivePool).edges.values()].map(edge => edge.history.map(record => record.note));
-    assert.deepEqual(histories, [[relation, ended], [reverse]]);
+    assert.deepEqual(histories, [[relation, corrected], [reverse]]);
     assert.deepEqual(apply(draft, rows), draft);
     assert.equal(scan(draft).rows.length, 0);
 });
@@ -115,18 +118,19 @@ test('请求仅选当前字段和先前公开事项，不带推演、未来、�
     assert.deepEqual(world.worldNotes.hints, [{ actor: '阿绫', thread: '找船' }]);
 });
 
-test('模拟 archive 补旧档，逐项可选，按原文排序，插件生成稳定身份，重复建议幂等', () => {
+test('模拟 archive 补旧档，关系无引文且保留提交顺序，插件生成稳定身份，重复建议幂等', () => {
     const data = memory(entry(1)), before = structuredClone(data);
-    const payload = { relationNotes: [ended, { ...relation, fromKey: '沈舟' }, relation], placeNotes: [place], worldNotes: [observed] };
+    const withdrawn = { ...attitude, state: '开始保留意见', status: 'ended' };
+    const payload = { relationNotes: [{ ...attitude, fromKey: '沈舟' }, attitude, withdrawn], placeNotes: [place], worldNotes: [observed] };
     const { rows, warnings } = review(data, payload);
     assert.deepEqual(warnings, []);
     assert.equal(rows.length, 4);
     assert.ok(rows.every(row => !row.safe));
     const one = apply(data, [rows[0]]);
-    assert.deepEqual(one.archivePool[0].relationNotes, [ended]);
+    assert.deepEqual(one.archivePool[0].relationNotes, [attitude]);
     assert.equal(one.archivePool[0].worldNotes, undefined);
     const draft = apply(data, rows), current = draft.archivePool[0];
-    assert.deepEqual(current.relationNotes, [relation, ended]);
+    assert.deepEqual(current.relationNotes, [attitude, withdrawn]);
     assert.deepEqual(current.placeNotes, [place]);
     assert.notEqual(current.worldNotes[0].id, observed.id);
     assert.deepEqual(current.worldNotes[0], { ...observed, id: current.worldNotes[0].id });
@@ -146,7 +150,7 @@ test('纠错和本地去重可并存，保留推演、正文支线 ID 和采纳�
     reviewArchiveCleanup(data, data.archivePool[0], all, source, payload, rows, warnings);
     assert.equal(rows.length, 4);
     const draft = apply(data, rows), current = draft.archivePool[0];
-    assert.deepEqual(current.relationNotes, [relation, ended]);
+    assert.deepEqual(current.relationNotes, [relation, corrected]);
     assert.deepEqual(current.placeNotes, [place]);
     assert.deepEqual(current.worldNotes, [proposed, observed]);
     assert.deepEqual(current.worldDecisions, changes);
@@ -182,16 +186,26 @@ test('本地与模型对同一事项给出相同建议时只呈现一次', () =>
     for (let i = 0; i < 2; i++) reviewArchiveCleanup(data, data.archivePool[1], all, source,
         { relationNotes: [{ ...ended, index: 0 }] }, rows, warnings);
     assert.equal(rows.length, 1);
-    assert.deepEqual(apply(data, rows).archivePool[1].relationNotes, [ended]);
+    assert.deepEqual(apply(data, rows).archivePool[1].relationNotes, [corrected]);
 });
 
 test('同批补录不得将限定证据转写成公开地点', () => {
     const data = memory(entry(1));
-    const privateNote = { ...relation, visibility: 'limited', knownBy: [] };
-    const { rows, warnings } = review(data, { relationNotes: [privateNote], placeNotes: [{ ...place, evidence: relation.evidence }] });
+    const privateNote = { ...attitude, visibility: 'limited', knownBy: [] };
+    const { rows, warnings } = review(data, { relationNotes: [{ ...privateNote, evidence: relation.evidence }],
+        placeNotes: [{ ...place, evidence: relation.evidence }] });
     assert.equal(rows.length, 1);
     assert.match(warnings[0], /隐私/);
     assert.deepEqual(apply(data, rows).archivePool[0], entry(1, { relationNotes: [privateNote] }));
+});
+
+test('关系补录拒绝引文越界、未登记人物及旧版债务或承诺，普通现行记录无需引文', () => {
+    const data = memory(entry(1, { narrativeNotes: [{ visibility: 'private', evidence: relation.evidence }] }));
+    for (const note of [relation, { ...relation, kind: 'promise' }, { ...attitude, to: '未知来客' },
+        { ...attitude, evidence: '并未发生' }, { ...attitude, evidence: relation.evidence }]) {
+        assert.equal(review(data, { relationNotes: [note] }).rows.length, 0);
+    }
+    assert.equal(review(data, { relationNotes: [attitude] }).rows.length, 1);
 });
 
 test('冲突建议、过期记录和错位 L0 不得误改', () => {

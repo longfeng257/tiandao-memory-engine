@@ -49,9 +49,9 @@ function fixture() {
         news('城门消息', { knownIn: ['东城'] }), news('改道消息', { knownBy: ['阿绫'] }),
     ], narrativeNotes: [{ kind: 'clue', name: '旧匣', topic: '核验', state: '旧匣待核验', status: 'active',
         people: [], places: [], tags: [], visibility: 'public', evidence: '旧匣须带上铜印才能核验。', trigger: { items: ['铜印'] } }] });
-    const plan = (query, { data = memory, type = 'normal', through = chat.length, extra } = {}) => {
+    const plan = (query, { data = memory, type = 'normal', through = chat.length, extra, roleplayNames } = {}) => {
         const full = [...chat.slice(0, through), { mes: query, is_user: type !== 'continue' }];
-        const result = buildChatHistoryReplacement(data, full, full, { ...settings, ...extra }, [], '阿青', { generationType: type });
+        const result = buildChatHistoryReplacement(data, full, full, { ...settings, ...extra }, [], '阿青', { generationType: type, roleplayNames });
         const read = kind => result.injections.filter(item => item.kind === kind).map(item => item.text).join('\n');
         return { world: read('world'), ledger: read('ledger'), clue: read('narrative'), plan: result };
     };
@@ -187,7 +187,8 @@ test('同名房间分别保存完整地点，按唯一别称找回在场者，�
         check(current, ['阿绫'], ['西厢']);
         assert.ok(current.currentPlaces.includes('南城'));
         assert.ok(!current.currentPlaces.includes('北城'));
-        assert.equal(data.stateLedger.characters.阿绫.locationEvidence, '阿绫抵达' + south);
+        assert.equal(data.stateLedger.characters.阿绫.location, south);
+        assert.equal(data.stateLedger.characters.阿绫.locationEvidence, undefined);
         check(view(data.stateLedger, '镜头切到西厢。'), ['阿绫'], ['西厢']);
         check(view(data.stateLedger, '镜头切到' + north + '。'), ['阿舟'], ['西厢']);
         const a = plan('看看旧匣。', { data, extra });
@@ -368,7 +369,8 @@ test('当前镜头超出近期窗口后延续，各队所知、道具和地域�
     for (let i = 0; i < 12; i++) write('风雨未歇。');
     const before = structuredClone(memory);
     for (const scopedLedger of [true, false]) {
-        const active = plan('查看旧匣。', { extra: { scopedLedger } });
+        const active = plan('查看旧匣。', { extra: { scopedLedger }, roleplayNames: ['沈舟'] });
+        assert.doesNotMatch(plan('查看旧匣。', { extra: { scopedLedger }, roleplayNames: ['阿青'] }).ledger, /在途.*芦荻港/);
         assert.match(active.ledger, /在途.*芦荻港/);
         assert.match(active.ledger, /同行.*阿绫/);
         assert.match(active.world, /改道消息/);
@@ -388,7 +390,7 @@ test('当前镜头超出近期窗口后延续，各队所知、道具和地域�
     }
     assert.deepEqual(memory, before);
     write(arrival);
-    const dock = plan('继续。');
+    const dock = plan('继续。', { roleplayNames: ['沈舟'] });
     assert.match(dock.world, /停航消息/);
     assert.doesNotMatch(dock.ledger, /在途.*芦荻港/);
     assert.doesNotMatch(plan('镜头切到阿月。').world, /改道消息|停航消息/);
@@ -572,7 +574,7 @@ test('镜头切换不等于重逢，路上说话不丢失目的地，未到的�
     assert.ok(!plan('继续。').plan.injections.some(item => item.kind === 'reunion'));
     write('阿绫对我点点头。');
     check(scene(memory.stateLedger), boat, []);
-    assert.match(plan('继续。').ledger, /在途.*芦荻港/);
+    assert.match(plan('继续。', { roleplayNames: ['阿舟'] }).ledger, /在途.*芦荻港/);
     write('镜头切回阿青。');
     const back = plan('继续。');
     check(scene(memory.stateLedger), home, ['客栈']);

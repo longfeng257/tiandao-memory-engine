@@ -1,9 +1,9 @@
 import { normalizeFarHistory, trimFarHistoryFromRound, invalidateFarHistoryRange, mapFarHistoryAfterDeletion, chooseFarHistorySegmentBaseline, buildFarHistoryCommit } from './far-history.js';
-import { parseStoryTime, storyTimeMentions } from './story-clock.js';
-import { normalizeStatusStory, rebaseStatusStory, syncCharacterStatus } from './character-status-sync.js';
-import { CHARACTER_EVENT_RULE, normalizeCharacterEvents } from './character-events.js';
+import { compareStoryTime, parseStoryTime, storyTimeMentions } from './story-clock.js';
+import { normalizeStatusStory, rebaseStatusStory, syncCharacterStatus, roleplayVariables } from './character-status-sync.js';
+import { characterExperiences, normalizeCharacterEvents } from './character-events.js';
 export { characterStatusHistory } from './character-status-sync.js';
-import { buildEvidenceView, containsPublicEvidence, publicEvidenceText } from './evidence-view.js';
+import { buildEvidenceView, publicEvidenceText } from './evidence-view.js';
 import { normalizeSceneState, journeyLabel } from './scene-journeys.js';
 import { settleScene } from './scene-memory.js';
 export { journeyLabel } from './scene-journeys.js';
@@ -21,7 +21,7 @@ import { PLACE_EXTRACTION_RULE, normalizePlaceNotes, placeArchiveHints } from '.
 import { RELATION_EXTRACTION_RULE, normalizeRelationNotes, relationshipHints } from './relationship-memory.js';
 import { resolveWorldMode, worldExtractionRule, normalizeWorldNotes, normalizeWorldDecisions, hasTimeJump, playerNamesThrough } from './world-story.js';
 export { cleanMessageText } from "./host-prompt.js";
-import { buildStateUpdateInstruction, parseStateUpdateJson, stripStateUpdateBlocks, CURRENT_CHARACTER_STATE_RULES, TODO_RULES, GROWTH_TRANSITION_RULE, STATE_VARIABLE_RULE } from "./state-protocol.js";
+import { buildStateUpdateInstruction, parseStateUpdateJson, stripStateUpdateBlocks, CURRENT_CHARACTER_STATE_RULES, TODO_RULES, GROWTH_TRANSITION_RULE, characterVariableRule, PERSONAL_RECORD_RULE, PERSONAL_FIELDS, PLAN_FIELDS } from "./state-protocol.js";
 import { safeParseJSON, SUMMARY_FACTS_ONLY_RULE, sanitizeSummaryFlourish } from "./summary-sanitizer.js";
 export { safeParseJSON, SUMMARY_FACTS_ONLY_RULE, sanitizeSummaryFlourish } from "./summary-sanitizer.js";
 import {
@@ -73,11 +73,11 @@ export {
     reconcileRawVectorsAfterDeletion,
 } from "./raw-vectors.js";
 
-import { CHARACTER_MEMORY_RULES, CHARACTER_CONTINUITY_RULES, normalizeCharacterMemory, normalizeGrowth, normalizeGrowthRemovals, mergeGrowth, formatGrowthRecall, shouldTrackCharacter, formatCharacterGrowth, rebaseGrowthStorage, isGenericCharacterAlias, characterDisplayName, characterNameIndex } from "./character-memory.js";
+import { CHARACTER_MEMORY_RULES, CHARACTER_CONTINUITY_RULES, normalizeCharacterMemory, normalizeGrowth, normalizeGrowthRemovals, mergeGrowth, formatGrowthRecall, shouldTrackCharacter, formatCharacterGrowth, rebaseGrowthStorage, isGenericCharacterAlias, characterDisplayName, characterNameIndex, characterKnowledge, mergeCharacterDetails } from "./character-memory.js";
 export { formatCharacterGrowth, formatGrowthTimeline, characterDisplayName } from "./character-memory.js";
-import { normalizeTodoList, pruneExpiredCompletedTodos, mergeTodoList, applyTodoChanges, isTodoActive, isTodoKnown, isTodoInvolved, validateTodo, expireTodosByStoryTime } from './todo-memory.js';
+import { normalizeTodoList, pruneExpiredCompletedTodos, mergeTodoList, applyTodoChanges, isTodoActive, isTodoKnown, isTodoInvolved, isTodoOverdue, validateTodo, expireTodosByStoryTime, filterDeletedTodos, normalizeDeletedTodos, todoForViewer } from './todo-memory.js';
 export { normalizeTodoList, pruneExpiredCompletedTodos, mergeTodoList, isTodoActive, isTodoKnown, isTodoInvolved };
-import { normalizeStateVariables, mergeStateVariables, normalizeVariableAtPath, MAX_VARIABLE_OPERATIONS } from './state-variables.js';
+import { normalizeStateVariables, normalizeVariableAtPath, MAX_VARIABLE_OPERATIONS } from './state-variables.js';
 export { normalizeStateVariables, mergeStateVariables, stateVariableRows } from './state-variables.js';
 export { collectHostBackgroundContext, recordActivatedWorldInfo, clearActivatedWorldInfo } from './host-context.js';
 
@@ -739,10 +739,12 @@ export function applyStateChanges(previous, payload, roundNumber = 0, sourceText
     const knownChars = { ...chars };
     const identityChars = characterIdentityIndex(chars, patch.characters);
     const existingKeys = new Set(Object.keys(chars));
+    const todos = reviewDeadlines(previous, applyTodoChanges(resolveTodoPeople(previous.todosAndPromises, identityChars),
+        { ...patch, todosAdd: filterDeletedTodos(previous, resolveTodoPeople(patch.todosAdd, identityChars), roundNumber) }, roundNumber), clock, roundNumber);
     const itemOperations = new Map();
     for (const [name, change] of Object.entries(patch.characters || {})) {
         if (!isSafeObjectKey(name) || !name.trim() || !isPlainObject(change)
-            || Object.keys(change).some(key => ![...scalars, ...itemFields, 'aliases', 'importance', 'importanceReason', 'named', 'growth', 'growthRemove', 'variables', 'variablesRemove'].includes(key))) throw Error('人物变更字段无效');
+            || Object.keys(change).some(key => ![...scalars, ...itemFields, 'aliases', 'importance', 'importanceReason', 'named', 'growth', 'growthRemove', 'experiences', 'experiencesRemove', 'knowledge', 'knowledgeRemove', 'variables', 'variablesRemove'].includes(key))) throw Error('人物变更字段无效');
         const identity = resolveCharacterIdentity(knownChars, name, change);
         if (identity.status === 'ambiguous') {
             if (itemFields.some(field => change[field] !== undefined)) throw Error('人物身份存在歧义，无法安全应用物品变更');
@@ -750,9 +752,11 @@ export function applyStateChanges(previous, payload, roundNumber = 0, sourceText
         }
         const key = identity.key || name;
         const old = knownChars[key] || {};
-        const incoming = { present: old.present !== false, ...normalizeCharacterMemory(change, { strict: true }) };
+        const incoming = { present: old.present !== false, ...normalizeCharacterMemory(change, { strict: true, sourceText }) };
         if (change.growthRemove !== undefined) incoming.growthRemove = normalizeGrowthRemovals(change.growthRemove, { strict: true });
-        if (change.variablesRemove !== undefined) incoming.variablesRemove = change.variablesRemove;
+        for (const field of ['variablesRemove', 'experiencesRemove', 'knowledgeRemove']) {
+            if (change[field] !== undefined) incoming[field] = change[field];
+        }
         for (const field of scalars) if (change[field] !== undefined) {
             const type = ['viewTargetVisible', 'present'].includes(field) ? 'boolean' : 'string';
             if (typeof change[field] !== type) throw Error('人物字段类型无效：' + field);
@@ -783,18 +787,24 @@ export function applyStateChanges(previous, payload, roundNumber = 0, sourceText
         incoming.removedItemsLock = list(change.removedItemsLockAdd, 'removedItemsLockAdd');
         incoming.unlockedItems = unlock;
         const merged = mergeCharacterRecord(key, old, incoming, name, roundNumber,
-            existingKeys.has(key) ? previous.characters[key] : null, identityChars, clock.rejected ? undefined : patch.time, sourceText);
+            existingKeys.has(key) ? previous.characters[key] : null, identityChars, clock.rejected ? undefined : patch.time, sourceText, sceneOptions);
         knownChars[key] = merged;
-        if (shouldTrackCharacter(key, merged, { existing: existingKeys.has(key) })) chars[key] = merged;
+        if (trackLedgerCharacter(key, merged, existingKeys.has(key), todos)) chars[key] = merged;
         else delete chars[key];
     }
     const conflicts = itemOwnershipConflicts(previous.characters, chars, itemOperations);
     if (conflicts.size) throw Error(conflicts.values().next().value);
-    const todos = applyTodoChanges(resolveTodoPeople(previous.todosAndPromises, identityChars),
-        { ...patch, todosAdd: resolveTodoPeople(patch.todosAdd, identityChars) }, roundNumber);
-    const ledger = normalizeStateLedger({ ...previous, time: clock.time,
-        characters: chars, todosAndPromises: reviewDeadlines(previous, todos, clock) });
+    const ledger = normalizeStateLedger({ ...previous, time: clock.time, characters: chars, todosAndPromises: todos });
     return finishLedger(previous, ledger, patch.characters, sourceText, roundNumber, { ...sceneOptions, statusBaseRound: payload.baseRound });
+}
+
+function trackLedgerCharacter(name, info, existing, todos) {
+    if (shouldTrackCharacter(name, info, { existing })) return true;
+    if (info.importance === 'incidental' || !todos.some(todo => isTodoActive(todo) && isTodoInvolved(todo, name))) return false;
+    // A concrete outstanding commitment gives even an unnamed actor a continuing role.
+    info.importance = 'supporting';
+    info.importanceReason = '参与尚需跟进的事项';
+    return true;
 }
 
 function finishLedger(previous, ledger, changes, sourceText, round, options) {
@@ -806,7 +816,7 @@ function finishLedger(previous, ledger, changes, sourceText, round, options) {
 function withReplyStatus(ledger, previous, round, options) {
     const oldTime = ledger.time;
     if (!syncCharacterStatus(ledger, previous, round, options)) return null;
-    if (oldTime !== ledger.time) ledger.todosAndPromises = expireTodosByStoryTime(ledger.todosAndPromises, ledger.time);
+    if (oldTime !== ledger.time) ledger.todosAndPromises = expireTodosByStoryTime(ledger.todosAndPromises, ledger.time, oldTime, round, previous.todosAndPromises);
     return normalizeStateLedger(ledger);
 }
 
@@ -818,9 +828,30 @@ function statusSources(turn) {
             statusAvatar: row.statusAvatar, statusText: row.statusText ?? row.sources?.at(-1) })) };
 }
 
+// Never feed a dormant relationship or an obsolete quotation back to the extractor.
+function extractionLedger(ledger, settings) {
+    const characters = Object.fromEntries(Object.entries(ledger.characters || {}).map(([name, info]) => {
+        const record = { ...info };
+        const knowledge = characterKnowledge(info);
+        if (knowledge.length) record.knowledge = knowledge;
+        if (settings.relationshipMemory === false) {
+            if (info.variables) record.variables = roleplayVariables(info, settings);
+            if (info.growth) record.growth = normalizeGrowth(info.growth).filter(row => row.dimension !== 'relationship');
+        }
+        return [name, record];
+    }));
+    const todosAndPromises = normalizeTodoList(ledger.todosAndPromises).filter(todo => isTodoActive(todo) || todo.inferred
+        || (todo.statusAwareIds && [todo.ownerId, ...todo.participantIds || [], ...todo.awareIds || []]
+            .some(id => isTodoActive(todoForViewer(todo, id)))));
+    return { ...ledger, characters, todosAndPromises };
+}
+
 // 成长历史只用于账本回看，独立提取和合并归档都只发送当前项。
 function promptLedgerField(key, value) {
-    if (key === 'statusStory' && this.characters && this.todosAndPromises) return undefined;
+    if (['statusStory', 'deletedTodos'].includes(key) && this.characters && this.todosAndPromises) return undefined;
+    if (['statusVariablePaths', 'locationEvidence', 'addressingEvidence', 'viewTarget', 'viewTargetVisible', 'viewSeenRound'].includes(key)
+        && ('present' in this || 'canonicalName' in this)) return undefined;
+    if (key === 'evidence' && ('state' in this || 'dimension' in this)) return undefined;
     if (key === 'wear' && typeof value === 'string') return formatWearText(value);
     if (key === 'removedItemsLock' && Array.isArray(value)) return value.map(formatRemovedItem);
     return key === 'history' && typeof this.dimension === 'string' && typeof this.key === 'string' ? undefined : value;
@@ -829,7 +860,7 @@ function promptLedgerField(key, value) {
 export async function extractStateChanges(settings, ledger, turn, options = {}) {
     const baseRound = options.baseRound ?? 0;
     const dialogueText = stripStateUpdateBlocks(turn.dialogueText);
-    const context = extractionContext(settings, ledger, dialogueText, turn.userName);
+    const context = extractionContext(settings, extractionLedger(ledger, settings), dialogueText, turn.userName);
     const consequenceHints = settings.narrativeMemory === true && options.priorArchive
         ? narrativeHints(options.priorArchive.filter(entry => entry.stateArchiveSource), dialogueText, turn.startMessageId,
             { storyTime: ledger.time, characters: ledger.characters, consequencesOnly: true }) : '';
@@ -855,7 +886,7 @@ export async function extractStateChanges(settings, ledger, turn, options = {}) 
             if (payload.baseRound !== baseRound) throw Error('状态基准轮次不匹配');
             next = applyStateChanges(ledger, payload, turn.roundNumber, growthSource(turn), {
                 ...statusSources(turn),
-                primaryName: turn.userName, sceneMemory: settings.sceneMemory, sceneSources: turn.sceneSources,
+                primaryName: turn.userName, relationshipMemory: settings.relationshipMemory, sceneMemory: settings.sceneMemory, sceneSources: turn.sceneSources,
                 priorArchive: options.priorArchive, startMessageId: turn.startMessageId,
                 placeMemory: settings.placeMemory, narrativeMemory: settings.narrativeMemory,
             });
@@ -2655,11 +2686,16 @@ function sanitizeBoundedJsonValue(value, depth = 0, path = []) {
     if (Array.isArray(value)) {
         // Item and accumulated growth arrays can exceed the per-command limit in saved deltas.
         if (path.length === 3 && path[0] === "characters") {
+            if (['experiences', 'knowledge', 'statusVariablePaths'].includes(path[2])) {
+                return value.map(item => sanitizeBoundedJsonValue(item, depth + 1, [...path, '[]']));
+            }
             if (path[2] === "growth") return normalizeGrowth(value);
             if (["inventory", "placedItems", "removedItemsLock"].includes(path[2])) {
                 return uniqueLedgerItems(value, ["placedItems", "removedItemsLock"].includes(path[2]));
             }
         }
+        if (path.length === 1 && path[0] === 'todosAndPromises') return normalizeTodoList(value);
+        if (path.length === 1 && path[0] === 'deletedTodos') return normalizeDeletedTodos(value);
         return value.slice(0, 100)
             .map(item => sanitizeBoundedJsonValue(item, depth + 1, [...path, "[]"]))
             .filter(item => item !== undefined);
@@ -3231,13 +3267,16 @@ function ledgerClock(previous, proposed, sourceText) {
     return contradicted && !observed ? { time: before, rejected: true } : { time };
 }
 
-function reviewDeadlines(previous, todos, clock) {
+function reviewDeadlines(previous, todos, clock, roundNumber) {
     if (clock.rejected) {
-        // A model can also include an explicit expiration with the mistaken date.
+        // An invalid jump can bring a speculative missed status with it.
         const active = new Set(normalizeTodoList(previous.todosAndPromises).filter(isTodoActive).map(todo => todo.id));
-        for (const todo of todos) if (todo.status === 'expired' && active.has(todo.id)) delete todo.status;
+        for (const todo of todos) if (todo.status === 'missed' && active.has(todo.id)) {
+            delete todo.status;
+            delete todo.statusAwareIds;
+        }
     }
-    return expireTodosByStoryTime(todos, clock.time);
+    return expireTodosByStoryTime(todos, clock.time, previous.time, roundNumber, previous.todosAndPromises);
 }
 
 function coversFortnight(text, before) {
@@ -3428,10 +3467,8 @@ function normalizeStateLedger(value, { preserveLegacyAppearance = false } = {}) 
                     canonicalName: asString(info.canonicalName, name),
                     aliases: normalizeStringList(info.aliases, 8).filter(alias => alias !== name && !isGenericCharacterAlias(alias)),
                     location: asString(info.location, "未知位置"),
-                    locationEvidence: asString(info.locationEvidence, ""),
                     locationRound: Math.max(0, numOr(info.locationRound, 0)),
                     addressing: asString(info.addressing, ""),
-                    addressingEvidence: asString(info.addressingEvidence, "", 600),
                     addressingRound: Math.max(0, numOr(info.addressingRound, 0)),
                     ...(preserveLegacyAppearance && typeof info.bodyStatus !== "string"
                         ? { statusAndAction: typeof info.statusAndAction === "string" ? info.statusAndAction.trim().slice(0, 500) : "",
@@ -3476,6 +3513,7 @@ function normalizeStateLedger(value, { preserveLegacyAppearance = false } = {}) 
         ...(sceneState ? { sceneState } : {}),
         ...(statusStory ? { statusStory } : {}),
         characters,
+        ...(source.deletedTodos?.length ? { deletedTodos: normalizeDeletedTodos(source.deletedTodos) } : {}),
         todosAndPromises: normalizeTodoList(resolveTodoPeople(source.todosAndPromises, characters)),
     };
 }
@@ -3512,7 +3550,7 @@ function resolveTodoPeople(items, characters) {
         if (!isPlainObject(item)) return item;
         const todo = { ...item };
         if (todo.ownerId) todo.ownerId = resolve(todo.ownerId);
-        for (const field of ['participantIds', 'awareIds']) {
+        for (const field of ['participantIds', 'awareIds', 'statusAwareIds']) {
             if (Array.isArray(todo[field])) todo[field] = [...new Set(todo[field].map(resolve))];
         }
         return todo;
@@ -3574,7 +3612,7 @@ function stableGrowthTargets(entries, characters) {
         ? { ...entry, target: findCharacterKey(characters, entry.target, {}) || entry.target } : entry);
 }
 
-function mergeCharacterRecord(previousName, oldInfo, incoming, incomingName, roundNumber, baseInfo = oldInfo, characters = {}, storyTime = '', sourceText) {
+function mergeCharacterRecord(previousName, oldInfo, incoming, incomingName, roundNumber, baseInfo = oldInfo, characters = {}, storyTime = '', sourceText, options = {}) {
     const appearance = mergeCharacterAppearance(oldInfo, incoming);
     const wear = appearance.wear;
     const items = normalizeCharacterItems({
@@ -3601,89 +3639,48 @@ function mergeCharacterRecord(previousName, oldInfo, incoming, incomingName, rou
         : numOr(oldInfo?.lastSeenRound, 0);
     const actionRound = typeof incoming?.statusAndAction === 'string' && seenRound > 0
         ? seenRound : oldInfo?.actionRound;
-    const incomingHasView = incoming
-        && Object.prototype.hasOwnProperty.call(incoming, "viewTarget");
-    const viewTarget = incomingHasView
-        ? asString(incoming.viewTarget, "")
-        : asString(oldInfo?.viewTarget, "");
-    const explicitVisibility = incoming?.viewTargetVisible;
-    const viewTargetVisible = Boolean(viewTarget) && (typeof explicitVisibility === 'boolean'
-        ? explicitVisibility
-        : incomingHasView || oldInfo?.viewTargetVisible === true);
-    const viewSeenRound = viewTarget
-        ? (incomingHasView
-            ? numOr(incoming.viewSeenRound, roundNumber)
-            : numOr(oldInfo?.viewSeenRound, 0))
-        : 0;
 
-    const previousLocation = asString(oldInfo?.location, "未知位置");
-    const hasLocation = Boolean(incoming && Object.prototype.hasOwnProperty.call(incoming, "location"));
-    const proposedLocation = hasLocation ? asString(incoming.location, previousLocation) : previousLocation;
-    const incomingLocationEvidence = asString(incoming?.locationEvidence, "", 500);
-    const verifiedLocationEvidence = incomingLocationEvidence
-        && (sourceText === undefined || containsPublicEvidence(sourceText, incomingLocationEvidence))
-        ? incomingLocationEvidence : "";
-    const locationChanged = hasLocation && proposedLocation !== previousLocation;
-    // Once a source-backed location exists, later summaries cannot silently replace it with a guess.
-    const hasEstablishedLocation = Boolean(asString(oldInfo?.locationEvidence, "", 500));
-    const acceptLocation = !locationChanged || (sourceText === undefined
-        ? Boolean(incomingLocationEvidence) || !hasEstablishedLocation
-        : Boolean(verifiedLocationEvidence));
-    const location = hasLocation && acceptLocation ? proposedLocation : previousLocation;
-    const previousLocationEvidence = asString(oldInfo?.locationEvidence, "", 500);
-    const locationEvidence = verifiedLocationEvidence && acceptLocation
-        ? verifiedLocationEvidence : previousLocationEvidence;
-    const locationEvidenceChanged = Boolean(verifiedLocationEvidence && acceptLocation
-        && (locationChanged || verifiedLocationEvidence !== previousLocationEvidence));
-    const locationRound = locationEvidenceChanged
-        ? numOr(roundNumber, numOr(oldInfo?.locationRound, 0)) : numOr(oldInfo?.locationRound, 0);
-    const previousAddressing = asString(oldInfo?.addressing, "", 500);
-    const hasAddressing = Boolean(incoming && Object.prototype.hasOwnProperty.call(incoming, "addressing"));
-    const proposedAddressing = hasAddressing ? asString(incoming.addressing, "", 500) : previousAddressing;
-    const incomingAddressingEvidence = asString(incoming?.addressingEvidence, "", 600);
-    const verifiedAddressingEvidence = incomingAddressingEvidence
-        && (sourceText === undefined || containsPublicEvidence(sourceText, incomingAddressingEvidence))
-        ? incomingAddressingEvidence : "";
-    const addressingChanged = hasAddressing && proposedAddressing !== previousAddressing;
-    // Keep established forms of address unless the current source contains explicit dialogue evidence.
-    const hasEstablishedAddressing = Boolean(oldInfo && previousAddressing);
-    const acceptAddressing = !addressingChanged || (sourceText === undefined
-        ? Boolean(incomingAddressingEvidence) || !hasEstablishedAddressing
-        : Boolean(verifiedAddressingEvidence));
-    const addressing = hasAddressing && acceptAddressing ? proposedAddressing : previousAddressing;
-    const previousAddressingEvidence = asString(oldInfo?.addressingEvidence, "", 600);
-    const addressingEvidence = verifiedAddressingEvidence && acceptAddressing
-        ? verifiedAddressingEvidence : previousAddressingEvidence;
-    const addressingEvidenceChanged = Boolean(verifiedAddressingEvidence && acceptAddressing
-        && (addressingChanged || verifiedAddressingEvidence !== previousAddressingEvidence));
-    const addressingRound = addressingEvidenceChanged
-        ? numOr(roundNumber, numOr(oldInfo?.addressingRound, 0)) : numOr(oldInfo?.addressingRound, 0);
-    const characterMemory = normalizeCharacterMemory({ ...oldInfo, ...incoming, variables: undefined });
-    const variables = incoming?.variables !== undefined || incoming?.variablesRemove !== undefined
-        ? mergeStateVariables(oldInfo?.variables, incoming.variables, incoming.variablesRemove,
-            oldInfo?.variables?.relationships || incoming.variables?.relationships ? characterNameIndex(characters) : undefined)
-        : oldInfo?.variables;
-    if (variables && Object.keys(variables).length) characterMemory.variables = variables;
+    // A character's current facts are summaries. Legacy quotes are neither required nor persisted.
+    const previousLocation = asString(oldInfo?.location, '未知位置');
+    const proposed = asString(incoming?.location, previousLocation);
+    const location = /^(?:即将|准备|计划|打算|预计|将要|拟)(?:前往|去|到达|抵达)/u.test(proposed) ? previousLocation : proposed;
+    const locationRound = location !== previousLocation ? seenRound : numOr(oldInfo?.locationRound, 0);
+    const addressing = asString(incoming?.addressing, asString(oldInfo?.addressing, ''), 500);
+    const addressingRound = addressing !== (oldInfo?.addressing || '') ? seenRound : numOr(oldInfo?.addressingRound, 0);
+    const characterMemory = {
+        ...normalizeCharacterMemory({ ...oldInfo, ...incoming, variables: undefined, statusVariablePaths: undefined,
+            experiences: undefined, knowledge: undefined, growth: undefined }),
+        ...mergeCharacterDetails(oldInfo || {}, incoming || {}, roundNumber, characters, options),
+    };
+    const enabled = entry => options.relationshipMemory !== false || entry.dimension !== 'relationship';
     const growth = mergeGrowth(stableGrowthTargets(normalizeGrowth(oldInfo?.growth), characters),
-        stableGrowthTargets(normalizeGrowth(incoming?.growth, { strict: true }), characters), roundNumber,
-        stableGrowthTargets(normalizeGrowthRemovals(incoming?.growthRemove, { strict: true }), characters), storyTime, { sourceText });
+        stableGrowthTargets(normalizeGrowth(incoming?.growth, { strict: true, sourceText }).filter(enabled), characters), roundNumber,
+        stableGrowthTargets(normalizeGrowthRemovals(incoming?.growthRemove, { strict: true }).filter(enabled), characters), storyTime, { sourceText });
     if (growth.length) characterMemory.growth = growth;
     else delete characterMemory.growth;
+    // Keep the compatibility fields in sync. A correction or explicit removal
+    // of the migrated entry must not resurrect the former private view.
+    const view = characterMemory.knowledge?.find(row => row.id === 'viewTarget');
+    // Visibility-only updates conceal the observation without erasing its date.
+    // Keep the hidden text out of knowledge and the extraction context.
+    const hidden = !view && (incoming?.viewTargetVisible === false
+        || (incoming?.viewTargetVisible === undefined && incoming?.viewTarget === undefined && oldInfo?.viewTargetVisible === false))
+        && !incoming?.knowledgeRemove?.some(id => id.trim() === 'viewTarget')
+        ? asString(incoming?.viewTarget ?? oldInfo?.viewTarget, '') : '';
+    const hiddenRound = hidden && hidden === oldInfo?.viewTarget ? numOr(oldInfo.viewSeenRound, 0) : seenRound;
     return {
         ...characterMemory,
         canonicalName,
         aliases: aliases.slice(0, 8),
         location,
-        locationEvidence,
         locationRound,
         addressing,
-        addressingEvidence,
         addressingRound,
         ...appearance,
         wear: removeLockedWear(wear, items.removedItemsLock),
-        viewTarget,
-        viewTargetVisible,
-        viewSeenRound,
+        viewTarget: view?.body || hidden,
+        viewTargetVisible: Boolean(view),
+        viewSeenRound: view?.sourceRound ?? (hidden ? hiddenRound : 0),
         ...items,
         present,
         lastSeenRound,
@@ -3709,14 +3706,14 @@ export function mergeStateLedger(oldLedger, parsedLedger, roundNumber = 0, sourc
     const clock = ledgerClock(previous.time, next.time, sourceText);
     const mergedTodos = reviewDeadlines(previous, mergeTodoList(
         resolveTodoPeople(previous.todosAndPromises, identityChars),
-        resolveTodoPeople(next.todosAndPromises, identityChars), roundNumber,
-    ), clock);
+        filterDeletedTodos(previous, resolveTodoPeople(next.todosAndPromises, identityChars), roundNumber), roundNumber,
+    ), clock, roundNumber);
 
     if (!nextChars) {
         return finishLedger(previous, {
             time: clock.time,
             characters: normalizeStateLedger(previous).characters,
-            todosAndPromises: mergedTodos,
+            deletedTodos: previous.deletedTodos, todosAndPromises: mergedTodos,
         }, nextChars, sourceText, roundNumber, sceneOptions);
     }
 
@@ -3745,12 +3742,7 @@ export function mergeStateLedger(oldLedger, parsedLedger, roundNumber = 0, sourc
         const previousName = matchedKey || incomingName;
         if (matchedKey) consumedPreviousKeys.add(matchedKey);
         noteFullItemOperations(previousName, matchedKey ? previousChars[matchedKey] : null, incoming);
-        if (!shouldTrackCharacter(previousName, { ...knownChars[previousName], ...incoming }, { existing: Boolean(previousChars[previousName]) })) {
-            knownChars[previousName] = { ...knownChars[previousName], ...incoming };
-            delete mergedChars[previousName];
-            continue;
-        }
-        mergedChars[previousName] = mergeCharacterRecord(
+        const merged = mergeCharacterRecord(
             previousName,
             matchedKey ? knownChars[matchedKey] : null,
             incoming,
@@ -3759,9 +3751,11 @@ export function mergeStateLedger(oldLedger, parsedLedger, roundNumber = 0, sourc
             matchedKey && Object.prototype.hasOwnProperty.call(previousChars, matchedKey) ? previousChars[matchedKey] : null,
             identityChars,
             clock.rejected ? undefined : next.time,
-            sourceText,
+            sourceText, sceneOptions,
         );
-        knownChars[previousName] = mergedChars[previousName];
+        knownChars[previousName] = merged;
+        if (trackLedgerCharacter(previousName, merged, Boolean(previousChars[previousName]), mergedTodos)) mergedChars[previousName] = merged;
+        else delete mergedChars[previousName];
     }
 
     // 本轮未返回的旧人物保留最后状态，避免模型遗漏导致状态凭空消失。
@@ -3774,7 +3768,7 @@ export function mergeStateLedger(oldLedger, parsedLedger, roundNumber = 0, sourc
     const ledger = normalizeStateLedger({
         time: clock.time,
         characters: mergedChars,
-        todosAndPromises: mergedTodos,
+        deletedTodos: previous.deletedTodos, todosAndPromises: mergedTodos,
     });
     const conflicts = itemOwnershipConflicts(previousChars, ledger.characters, itemOperations);
     if (conflicts.size) {
@@ -3918,13 +3912,7 @@ export async function summarizeSingleTurn(settings, memoryData, turnInfo) {
         ? `\n【归档区间起点对应账本时间参考】${intervalTime}`
         : "";
     const archiveTimeSource = `【归档区间时间依据】第 ${roundRange} 轮；时间锚点仅取原文、对应摘要或该区间对应账本中的明示信息，无依据时可省略。${timeAnchorHint}${previousSummary}`;
-    const promptStateLedger = {
-        ...stateInputLedger,
-        todosAndPromises: pruneExpiredCompletedTodos(
-            stateInputLedger?.todosAndPromises,
-            currentRound,
-        ),
-    };
+    const promptStateLedger = extractionLedger(stateInputLedger, settings);
 
     const promptContext = extractionContext(settings, promptStateLedger, stripStateUpdateBlocks(dialogueText), userName);
     const currentStateJson = JSON.stringify(promptContext.ledger, promptLedgerField, 2);
@@ -3939,9 +3927,9 @@ ${buildCustomSummaryInstruction(settings)}
 
 身份识别与性别原则（极其重要）：
 - “玩家昵称”只是输入者署名，“角色卡名”只是当前卡片的名称；二者可能对应剧情中的具体人物，也可能只是群像卡/旁白署名，须结合设定参考与剧情原文确认实际姓名。
-- 只要用户以具体角色（包括使用第一人称“我”或对应人物名）参与剧情互动，就必须将该用户角色纳入 characters 账本并置于第一位，持续追踪其位置、衣着、身体状态、行动、物品与称呼，严禁只记其他角色而漏掉用户。
+- 用户以具体角色参与剧情互动且对后续有持续作用时，也应纳入 characters 账本并置于第一位。
 - 仅当用户明确作为纯粹旁白、系统、导演或完全不在场的场外观察者时，才不建档，不要为了排序强行添加旁白条目。
-- 追踪剧情中实际出场的人物，以及虽未出场但有明确持续关系和后续可用事实的场外人物；前者应有独立行动/状态，后者须注明具体收录依据。优先使用剧情内最稳定、最明确的称呼作为键名。
+- 在场和离场人物都须有明确持续作用，注明具体收录原因。优先使用剧情内最稳定、最明确的称呼作为键名。
 - 严禁在键名、摘要、状态或 addressing 中使用“User”“Char”“Character”“玩家”“主角”等代称（禁止写出“称主角为……”）；必须使用剧情中的真实姓名或稳定称谓。
 - 性别与人称（他/她）：严格依照背景设定或剧情原文明示的性别使用“他/她”指代各人物（包括用户角色），不得仅凭外貌、气质或身份印象混淆性别；设定和原文均未明示时直接写出人名，不得凭空猜测。
 - 若同一人物有本名、称号、昵称或别名，请沿用上一段账本的键名，并在 aliases 中记录本段出现的身份称呼；canonicalName 保持最稳定的本名。敬称、自称、主仆/亲属间叫法写入 addressing，不得混进 aliases。
@@ -3961,17 +3949,16 @@ ${CURRENT_CHARACTER_STATE_RULES}
    - ${STORY_TIME_RULE}
 ${l0SelectionAndLengthRule}
    - 提取 3~5 个关键词 (keywords)。
-   - 尚未公开的私密视角只写入对应角色的 viewTarget，不要写进 l0_summary、公共时间线或其他角色条目。
+   - 尚未公开的私密视角只写入对应角色的 knowledge，不要写进 l0_summary、公共时间线或其他角色条目。
 2. **按重要人物追踪物理状态与长期成长 (characters)**：
    - 仅收录上方人物收录规则允许的个体。重要的无名人物必须注明持续主线作用；背景人物只在摘要中叙述必要事件。
    - importance、importanceReason、named 按实际身份和剧情分量填写；growth 只返回本段有明确依据的新状态或变化项，state 简洁表达当前结果，不追加成长经过。省略的旧成长继续保留；growthRemove 用旧项的 dimension、target、key 精确移除被替代、重复或失效的项，先删除再写入新状态。
    - ${GROWTH_TRANSITION_RULE}
-   - ${STATE_VARIABLE_RULE}
+   - ${characterVariableRule(settings)}
+   - ${PERSONAL_RECORD_RULE}
    - 同一人物沿用上一段账本中的键名；上一段账本中的条目若本段未明确离场，应继续增量更新，不要无故删除。
      * **location**：该个体当前具体所在的地点/房间；只在原文明示当前所在或明确迁移时更新，区分常住地、临时所在和计划目的地。
-     * **locationEvidence**：支持本段地点更新的原文短句；没有新证据时沿用旧地点。
      * **addressing**：稳定的自称及说话者对对象的称呼关系，必须明确写出双方姓名或稳定称谓（例如“林舟自称「本少爷」；阿策称林舟「少爷」”），严禁写成“称主角为……”“主角自称……”或只写单方称呼。不要把它当作身份别名。
-     * **addressingEvidence**：支持本段新增/改变称呼习惯的原文对话；单次措辞或文风变化不算改变。
      * **bodyStatus**：按上述身体状态规则逐项复核，跳时后剔除过期反应，恢复时一并移除同一伤处的关联旧症状；返回仍有效的完整结果，全部消退时返回空字符串。
      * **statusAndAction**：当前可观察且仍在持续的动作或行动；完成的旧行动不保留，无持续行动时返回空字符串，不推测心理，不写“尚未回应/等待玩家”等收尾。
      * **wear**：当前身上实际穿着的完整衣着与佩戴（根据剧情穿脱实时更新），同件只写一项；已脱下的物品不写进 wear，皮肤伤痕等写入 bodyStatus。
@@ -3981,15 +3968,8 @@ ${l0SelectionAndLengthRule}
        - 剧情明确描写重新戴上某件物品时，把该物品写入同一个体的 unlockedItems 数组，并在 wear 中写明。换上整套新衣后，上一身脱下的衣物由插件自动清除；眼镜、首饰等配饰在明确重新戴上前保持锁定。
      * **inventory**：只记录角色当前携带的非穿戴类道具；每项用“稳定物品名：当前介绍”表示，颜色、编号等真实区别保留在名称中。明确放下/存放时移出 inventory 并写入 placedItems；取回时移出 placedItems 并写回 inventory。衣物、鞋袜和佩戴饰品只写入 wear 或 removedItemsLock。不要按固定条数裁剪；本段未明确消耗、丢弃或转交的旧道具应保留。
      * **placedItems**：只记录角色明确放下或存放、且后续剧情需要追踪的非穿戴实物；每项用“稳定物品名：具体位置与当前状态”表示。同一实物只属于随身或放置其中一栏，更新介绍不另建新物品；普通环境摆设不收录。
-     * **viewTarget**：本段剧情中该角色私下看到、听到、读到或感知到、且尚未公开的关键信息（如密信内容、偷听到的对话、私下观察到的动作）。只写该角色有权知道的内容；公共事件或旁白已知信息不要重复；没有则留空字符串。该字段只给对应角色看，严禁把 A 的私密视角写进 B 的 viewTarget。
-3. **todosAndPromises（只记真正需要跨轮跟进的事项）**：
-   - 只记录会影响后续剧情、需要持续跟进的事项：明确承诺、约定、期限、计划，或确有叙事分量的未决选择。
-   - 不要记录一次性的询问与回答、普通寒暄、日常动作、瞬时情绪，或剧情可以自然忽略的小问题。
-   - “询问某人……尚未回应”“某事尚未决定是否……”这类细节，除非确实构成关键伏笔，否则不要列入待办。
-   - 每条写成独立、可判断是否完成的事项；沿用上一段对象的 id，新条目的 id 使用空字符串。
-   - 未完成时 completed=false；本段明确完成的事项 completed=true，下一次归档后会被自动移除。
+3. **todosAndPromises**：只返回新增或变化的事项，沿用原 id，新条目 id 留空。省略保留旧条目和历史。
    - ${TODO_RULES}
-   - 明确取消或已失效的旧事项沿用 id，分别写 status="cancelled" 或 "expired"，不要推测过期。
 
 请严格按以下 JSON 结构返回：
 {
@@ -4004,14 +3984,13 @@ ${l0SelectionAndLengthRule}
         "importance": "supporting",
         "importanceReason": "已发生的持续主线作用、稳定关系或后续可用事实",
         "named": true,
-        "growth": [{"key":"该方面稳定名称","dimension":"cognition","target":"","before":"变化前状态","state":"简洁的当前判断与选择方式","trigger":"促成改变的事件","time":"明示的剧情时间","turningPoint":false,"evidence":"本段原文连续短引"}],
+        "growth": [{"key":"该方面稳定名称","dimension":"cognition","target":"","before":"变化前状态","state":"简洁的当前判断与选择方式","trigger":"促成改变的事件","time":"明示的剧情时间","turningPoint":false,"place":"","experienceId":""}],
         "growthRemove": [],
+        ${JSON.stringify(PERSONAL_FIELDS).slice(1, -1)},
         "variables": {},
         "variablesRemove": [],
         "location": "人物最后一次有依据的所在地点，单独提到住处或计划目的地时沿用旧值",
-        "locationEvidence": "本段支持地点的原文短句；未变化时沿用旧账本",
         "addressing": "稳定自称及说话者—对象称呼关系；未变化时沿用旧账本",
-        "addressingEvidence": "支持本段称呼变化的原文对话；未变化时留空",
         "bodyStatus": "仍有效的身体状态；全部消退时清空",
         "statusAndAction": "当前仍在持续的可观察行动；结束时清空",
         "wear": "衣服名：介绍，当前衣着与佩戴，不含身体痕迹",
@@ -4019,17 +3998,13 @@ ${l0SelectionAndLengthRule}
         "unlockedItems": ["本段明确重新戴上的物品；没有则留空数组"],
         "inventory": ["非穿戴类当前随身物品，格式为稳定名称：当前介绍"],
         "placedItems": ["已放下/存放的非穿戴实物，格式为稳定名称：位置与当前状态"],
-        "viewTarget": "本段该角色私下所见/所闻、且其他角色尚不知情的关键信息；没有则留空字符串",
-        "viewTargetVisible": true,
         "present": true
       }
     },
     "todosAndPromises": [
       {
         "id": "沿用上一段的 id；新条目留空",
-        "text": "需要跨轮跟进的重要约定或待办",
-        "ownerId": "主责人物键", "participantIds": [], "awareIds": [],
-        "counterparty": "约定对象", "due": "明确期限", "source": "本段依据",
+        ${JSON.stringify(PLAN_FIELDS).slice(1, -1)},
         "completed": false
       }
     ]
@@ -4038,7 +4013,7 @@ ${l0SelectionAndLengthRule}
 
     if (summaryOnly) systemPrompt = "你是剧情事实归档器。仅总结提供的连续剧情，返回 JSON {\"l0_summary\":\"有依据的具体剧情时间锚点或起止时间 + 剧情事实；无时间依据可省略锚点\",\"keywords\":[\"关键词\"]}。不要返回或更新人物状态账本。署名只用于区分发言，不能据此虚构剧情身份；叙述中用真实人物名，不用“User/Char/主角/玩家”代称，严格按设定与原文明示性别使用“他/她”。尚未公开的私密视角、密信或偷听内容不写入公共剧情时间线。" + buildCustomSummaryInstruction(settings) + STORY_TIME_RULE + "\n" + l0SelectionAndLengthRule + "\n关键词不超过 5 个。\n" + SUMMARY_FACTS_ONLY_RULE;
 
-    if (incrementalState) systemPrompt = "同时完成两项任务：" + buildCustomSummaryInstruction(settings) + STORY_TIME_RULE + "\n总结本次归档范围的全部剧情，keywords 返回不超过 5 个关键词；stateUpdate 仅返回状态基准第 " + stateBaseRound + " 轮之后的新变化。禁止重新执行基准之前的转交、消耗或穿脱。不要返回完整 stateLedger 或完整物品清单。尚未公开的私密视角不写入公共总结。\n" + l0SelectionAndLengthRule + "\n根对象格式：" + JSON.stringify({ l0_summary: "有依据的具体剧情时间锚点或起止时间 + 剧情事实；无时间依据可省略锚点", keywords: [], stateUpdate: { version: 1, baseRound: stateBaseRound, changes: {} } }) + "\n以下状态协议的完整 JSON 应放在 stateUpdate 字段内：\n" + buildStateUpdateInstruction(stateBaseRound) + "\n" + SUMMARY_FACTS_ONLY_RULE;
+    if (incrementalState) systemPrompt = "同时完成两项任务：" + buildCustomSummaryInstruction(settings) + STORY_TIME_RULE + "\n总结本次归档范围的全部剧情，keywords 返回不超过 5 个关键词；stateUpdate 仅返回状态基准第 " + stateBaseRound + " 轮之后的新变化。禁止重新执行基准之前的转交、消耗或穿脱。不要返回完整 stateLedger 或完整物品清单。尚未公开的私密视角不写入公共总结。\n" + l0SelectionAndLengthRule + "\n根对象格式：" + JSON.stringify({ l0_summary: "有依据的具体剧情时间锚点或起止时间 + 剧情事实；无时间依据可省略锚点", keywords: [], stateUpdate: { version: 1, baseRound: stateBaseRound, changes: {} } }) + "\n以下状态协议的完整 JSON 应放在 stateUpdate 字段内：\n" + buildStateUpdateInstruction(stateBaseRound, false, { relationshipMemory: settings.relationshipMemory }, { stateOnly: true }) + "\n" + SUMMARY_FACTS_ONLY_RULE;
 
     const safeUserName = String(userName || "").slice(0, 200);
     const safeCharName = String(charName || "").slice(0, 200);
@@ -4065,7 +4040,6 @@ ${dialogueText}
 
     if (incrementalState) userPrompt += "\n【状态基准】第 " + stateBaseRound + " 轮结束；状态只提取该基准之后的新变化，剧情总结仍覆盖第 " + roundRange + " 轮全部事实。";
     if (settings.scopedLedger && !summaryOnly) systemPrompt += EXTRACTION_SCOPE_RULE;
-    if (!textOnly) systemPrompt += '\n' + CHARACTER_EVENT_RULE;
     if (extractFacts) systemPrompt += '\n' + buildFactExtractionInstruction();
     const archivePlan = textOnly ? {} : planArchiveExtraction(settings, working.stateSync?.archives, startRound, currentRound,
         turnInfo.archiveRounds, dialogueText);
@@ -4177,7 +4151,7 @@ ${dialogueText}
                 if (incrementalState) {
                     parsedStateUpdate = parseStateUpdateJson(JSON.stringify(parsed.stateUpdate));
                     if (parsedStateUpdate.baseRound !== stateBaseRound) throw Error("合并请求的状态基准不匹配");
-                    applyStateChanges(stateInputLedger, parsedStateUpdate, currentRound, growthSource(turnInfo));
+                    applyStateChanges(stateInputLedger, parsedStateUpdate, currentRound, growthSource(turnInfo), { relationshipMemory: settings.relationshipMemory });
                 } else if (!summaryOnly && parsed.stateLedger?.todosAndPromises !== undefined) {
                     const tasks = parsed.stateLedger.todosAndPromises;
                     if (!Array.isArray(tasks)) throw Error("待办必须为数组");
@@ -4248,7 +4222,7 @@ ${dialogueText}
     const previousStateLedger = deepClone(working.stateLedger);
     const stateSource = getStateLedgerAtMessage(working, endMessageId);
     let itemConflicts;
-    const sceneOptions = { primaryName: userName, sceneMemory: settings.sceneMemory,
+    const sceneOptions = { primaryName: userName, relationshipMemory: settings.relationshipMemory, sceneMemory: settings.sceneMemory,
         ...statusSources(turnInfo), statusBaseRound: stateBaseRound,
         priorArchive, startMessageId, placeMemory: settings.placeMemory, narrativeMemory: settings.narrativeMemory,
         sceneSources: turnInfo.sceneSources?.filter(row => !incrementalState || !row.round || row.round > stateBaseRound) };
@@ -4721,6 +4695,46 @@ export function characterActionLabel(info) {
         : lastSeen ? '（上次在场为第 ' + lastSeen + ' 轮）' : '（时点未记）');
 }
 
+// An explicit empty/ambiguous host selection is not permission to use the
+// player's perspective. Older callers supply only a single viewpoint name.
+export function roleplayViewers(characters, primaryName, roleplayNames) {
+    if (!Array.isArray(roleplayNames)) return [todoViewerId(characters, primaryName)].filter(Boolean);
+    // Host card names are references. Even an exact key may also be another
+    // character's alias, so a key match alone must not authorize private data.
+    const names = characterNameIndex(characters);
+    const keys = new Set();
+    for (const name of roleplayNames) {
+        const key = typeof name === 'string' && names.get(name.trim().normalize('NFKC').toLowerCase());
+        if (!key || !isSafeObjectKey(key) || isPlaceholderCharacterKey(key)) return [];
+        keys.add(key);
+    }
+    return [...keys];
+}
+
+function matchesCharacterTopic(text, tokens) {
+    return [...extractBigramsAndTokens(String(text || ''))].some(token => tokens.has(token));
+}
+
+function personalRecall(info, name, chars, time, options, tokens, identityJson) {
+    const current = numOr(options.currentRound, numOr(options.snapshotRound, 0));
+    const seen = new Set(), lines = [];
+    const add = (row, label) => {
+        if ((current && row.sourceRound > current) || compareStoryTime(row.time, time) === 'after') return;
+        const stamp = [row.time, row.place].filter(Boolean).join(' · ');
+        const key = row.body.replace(/[。.!！\s]+$/u, '');
+        if (seen.has(key)) return;
+        if (options.contextText && row.sourceRound && current > row.sourceRound + 2
+            && !matchesCharacterTopic(stamp + ' ' + row.body, tokens)
+            && !/尚未|仍然|仍需|至今|从此|不能|必须|失去|无法|始终|一直|受限|长期/u.test(row.body)) return;
+        seen.add(key);
+        const identity = options.includeGrowthIdentity ? ' id=' + identityJson(row.id) : '';
+        lines.push('\n    - ' + label + identity + ': ' + (stamp ? stamp + ' · ' : '') + row.body);
+    };
+    for (const row of characterExperiences(info, options.experienceArchive, name, chars)) add(row, '个人经历');
+    for (const row of characterKnowledge(info)) add(row, row.id === 'viewTarget' ? '私下所见' : '知情范围');
+    return lines.join('');
+}
+
 export function buildInjectedMemoryPrompt(
     memoryData,
     retrievedSnacks = [],
@@ -4754,37 +4768,40 @@ export function buildInjectedMemoryPrompt(
     const onScene = new Set(options.sceneCharacters || []);
     const routes = new Map((options.sceneState?.routes || []).map(route => [route.key, route]));
     const primaryKey = todoViewerId(chars, primaryName);
-    const roleplayKeys = new Set((Array.isArray(options.roleplayNames) ? options.roleplayNames : [])
-        .map(name => todoViewerId(chars, name)).filter(key => key && Object.hasOwn(chars, key)));
+    const viewers = roleplayViewers(chars, primaryName, options.roleplayNames);
+    const roleplayKeys = new Set(viewers);
+    const owner = viewers.length === 1 ? viewers[0] : '';
+    const tokens = extractBigramsAndTokens(String(options.contextText || ''));
     const limitedEntries = loaded ? entries.filter(([name, info]) => name === primaryKey || roleplayKeys.has(name)
         || (options.sceneState ? onScene.has(name) : info.present !== false) || loaded.has(name))
         : entries;
     for (const [name, original] of limitedEntries) {
         if (!original) continue;
-        const info = { ...original, ...normalizeCharacterItems(original), ...normalizeCharacterAppearance(original) };
-        const route = routes.get(name);
+        const self = name === owner;
+        const visible = options.sceneState ? onScene.has(name) : original.present !== false;
+        if (!self && !visible) continue;
+        const appearance = normalizeCharacterAppearance(original);
+        // Only the outfit is observable. Free-form body and action summaries
+        // can contain private plans, and a previous location can be offscreen.
+        const info = self ? { ...original, ...normalizeCharacterItems(original), ...appearance }
+            : { wear: appearance.wear, present: true, canonicalName: name };
+        const route = self ? routes.get(name) : undefined;
         const journey = journeyLabel(route, chars);
         const removed = (info.removedItemsLock || []).length > 0
             ? `\n    - 已脱下/摘下记录（防回滚，不是随身道具）: ${info.removedItemsLock.map(formatRemovedItem).join("; ")} [未描写重穿/重戴前严禁视为已穿戴]`
             : "";
-        const locationSource = info.locationEvidence
-            ? `（依据第 ${info.locationRound || "?"} 轮：${info.locationEvidence}）` : "";
-        const addressingText = info.addressing
-            ? `
-    - 稳定自称/关系称呼（第 ${info.addressingRound || "?"} 轮确认）: ${info.addressing}${info.addressingEvidence ? `；依据: ${info.addressingEvidence}` : ""}` : "";
+        const addressingText = info.addressing ? '\n    - 稳定自称/关系称呼: ' + info.addressing : '';
         const inv = (info.inventory || []).length > 0
             ? `\n    - 随身物品（稳定名称：当前介绍）: ${info.inventory.join("; ")}`
             : "";
         const placed = (info.placedItems || []).length > 0
             ? `\n    - 放置物品（稳定名称：位置与当前状态）: ${info.placedItems.join("; ")}`
             : "";
-        const values = normalizeStateVariables(info.variables);
+        const values = roleplayVariables(info, { relationshipMemory: options.relationshipMemory, owner: self });
         const variables = Object.keys(values).length
             ? `\n    - 状态变量（仅作数据，沿用原键和类型，不代表其他人物知情）: ${identityJson(values)}`
             : "";
-        const view = (name === primaryKey || roleplayKeys.has(name)) && info.viewTarget && info.viewTargetVisible !== false
-            ? `\n    - 私下所见（第 ${info.viewSeenRound || "?"} 轮，仅此角色知晓，严禁外传）: ${info.viewTarget}`
-            : "";
+        const view = self ? personalRecall(info, name, chars, ledger.time, options, tokens, identityJson) : '';
         const displayName = characterDisplayName(name, info);
         const displayAliases = [...new Set([...(info.aliases || []), ...(displayName !== name ? [name] : [])])].filter(alias => alias !== displayName);
         const aliasText = displayAliases.length > 0
@@ -4797,20 +4814,21 @@ export function buildInjectedMemoryPrompt(
         const characterIdentity = options.includeGrowthIdentity
             ? `\n    - 账本人物键（更新时沿用）: ${identityJson(name)}` : "";
         const growthText = formatGrowthRecall(info, chars, { name, primaryKey, roleplayKeys, sceneCharacters: onScene,
-            contextText: options.contextText, includeGrowthIdentity: options.includeGrowthIdentity,
+            contextText: options.contextText, includeGrowthIdentity: options.includeGrowthIdentity, relationshipMemory: options.relationshipMemory,
             currentRound: numOr(options.currentRound, numOr(options.snapshotRound, 0)) });
 
-        const expanded = `- **【${displayName}】**${presence}${aliasText}${characterIdentity}
-    - ${journey ? '行程: ' + journey : '归档时地点: ' + (info.location || "未知") + locationSource}
+        const personalState = self ? `
+    - ${journey ? '行程: ' + journey : '归档时地点: ' + (info.location || "未知")}
     - 身体状态: ${info.bodyStatus || "未记录"}
-    - ${characterActionLabel(info)}: ${info.statusAndAction || "无持续行动"}
+    - ${characterActionLabel(info)}: ${info.statusAndAction || "无持续行动"}` : '';
+        const expanded = `- **【${displayName}】**${presence}${aliasText}${characterIdentity}${personalState}
     - 归档时穿戴: ${formatWearText(info.wear) || "未记录"}${removed}${inv}${placed}${variables}${view}${addressingText}${growthText}`;
         let text = expanded;
         // Remove repeated labels and empty placeholders, never keys or values.
         if (options.compactOffstage && info.present === false && name !== primaryKey && !roleplayKeys.has(name)
             && !options.relatedCharacters?.has(name)) {
             const fields = [
-                journey || (info.location && info.location !== '未知位置' && '地点 ' + info.location + locationSource),
+                journey || (info.location && info.location !== '未知位置' && '地点 ' + info.location),
                 info.bodyStatus && '身体 ' + info.bodyStatus,
                 info.statusAndAction && characterActionLabel(info) + ' ' + info.statusAndAction,
                 info.wear && '穿戴 ' + formatWearText(info.wear),
@@ -4826,15 +4844,26 @@ export function buildInjectedMemoryPrompt(
     }
 
     const activeTodos = normalizeTodoList(resolveTodoPeople(ledger.todosAndPromises, chars))
-        .filter(todo => isTodoActive(todo) && primaryKey && isTodoKnown(todo, primaryKey));
-    const displayPerson = key => characterDisplayName(key, chars[key]);
+        .flatMap(record => {
+            const versions = viewers.map(id => todoForViewer(record, id));
+            if (!versions.length || !versions.every(isTodoActive)) return [];
+            const [todo] = versions;
+            if (todo.permanent && !matchesCharacterTopic(todo.text, tokens)) return [];
+            return [todo];
+        });
+    const displayPerson = key => key === owner ? characterDisplayName(key, chars[key]) : key;
     const todoLines = activeTodos.length > 0
         ? activeTodos.map(todo => {
             const details = [todo.ownerId ? '主责：' + displayPerson(todo.ownerId) : '归属待定'];
             if (todo.participantIds?.length) details.push('参与：' + todo.participantIds.map(displayPerson).join('、'));
-            if (!isTodoInvolved(todo, primaryKey)) details.push(displayPerson(primaryKey) + '仅知情，不参与');
+            for (const id of viewers) if (!isTodoInvolved(todo, id)) details.push(displayPerson(id) + '仅知情，不参与');
             if (todo.counterparty) details.push('约定对象：' + todo.counterparty);
-            if (todo.due) details.push('期限：' + todo.due);
+            if (todo.time) details.push('时间：' + todo.time);
+            if (todo.permanent) details.push('永久约定');
+            else {
+                if (todo.due) details.push('期限：' + todo.due);
+                if (isTodoOverdue(todo, ledger.time)) details.push('仅核实结果，不替人物作决定');
+            }
             if (options.includeGrowthIdentity) details.push('id=' + identityJson(todo.id));
             return '  * 📌 ' + todo.text + '（' + details.join('；') + '）';
         }).join('\n')
@@ -5021,11 +5050,11 @@ export function buildNarrativeStoryView(memoryData) {
         const alias = (info.aliases || []).length > 0 ? `（别名: ${info.aliases.join(", ")}）` : "";
         const presence = info.present === false ? "（暂离场）" : "";
         return `【${characterDisplayName(name, info)}】${presence}${alias}
-  - 所在地点: ${info.location || "未知"}${info.locationRound ? `（第 ${info.locationRound} 轮更新；依据：${info.locationEvidence || "剧情原文"}）` : ""}
+  - 所在地点: ${info.location || "未知"}
   - 身体状态: ${appearance.bodyStatus || "未记录"}
   - ${characterActionLabel(info)}: ${appearance.statusAndAction || "无持续行动"}
   - 衣物追踪·当前穿着: ${formatWearText(appearance.wear) || "未记录"}${inv}${placed}${removed}${variables}${info.addressing ? `
-  - 稳定自称/关系称呼: ${info.addressing}` : ""}${formatCharacterGrowth(info, chars).map(entry => `\n  - 长期成长·${entry.label}: ${entry.state}（依据：${entry.evidence}${entry.sourceRound ? `；第 ${entry.sourceRound} 轮` : ""}）`).join("")}`;
+  - 稳定自称/关系称呼: ${info.addressing}` : ""}${formatCharacterGrowth(info, chars).map(entry => `\n  - 长期成长·${entry.label}: ${entry.state}`).join("")}`;
     }).join("\n\n");
 
     const lines = [];

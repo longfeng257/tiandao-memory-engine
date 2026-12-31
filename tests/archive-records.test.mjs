@@ -60,15 +60,18 @@ test('旧存档中主线不会混入生成用的支线，仍能读到真正的�
     assert.equal(source.worldNotes.length, 4);
 });
 
-test('手改关系的正文召回使用新状态，原始证据只留在存档里', () => {
+test('手改关系后仅知情者召回新状态，存档不保留旧引文', () => {
     const memory = fixture();
     const source = getArchiveReadView(memory)[0];
     const key = keyFor('relationNotes', { ...source, sourceId: source.id, note: source.relationNotes[0] });
     edit(memory, 'relationNotes', key, { state: '保持警惕' });
-    const text = promptFor(reload(memory)).find(m => m.extra?.suwei_kind === 'relationship')?.mes || '';
+    const loaded = reload(memory);
+    const relationText = viewer => promptFor(loaded, ['旅人', viewer]).find(m => m.extra?.suwei_kind === 'relationship')?.mes || '';
+    const text = relationText('石头');
     assert.match(text, /保持警惕/);
     assert.doesNotMatch(text, /信赖/);
-    assert.equal(memory.stateSync.archives[0].relationNotes[0].evidence, relation.evidence);
+    assert.equal(relationText('旅人'), '');
+    assert.equal(loaded.stateSync.archives[0].relationNotes[0].evidence, undefined);
 });
 
 test('旧称仅在实际使用后生效，隐藏重名记录不会给另一条支线错误授权', () => {

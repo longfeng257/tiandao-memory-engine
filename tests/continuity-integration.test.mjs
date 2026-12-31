@@ -54,8 +54,9 @@ for (const paid of [false, true]) test(`400 turns: implied object reactivates or
     assert.equal(plan.text.split(promise).length - 1, 1);
     assert.equal(plan.text.split(result).length - 1, Number(paid));
     assert.match(plan.text, /地点档案/);
-    assert.match(plan.text, /人物关系/);
-    assert.match(plan.text, paid ? /已结束/ : /当时成立/);
+    // Legacy promises stay in the archive, not as a second relationship reminder.
+    assert.ok(!plan.injections.some(item => item.kind === 'relationship'));
+    assert.equal(memory.archivePool.filter(item => item.relationNotes?.length).at(-1).relationNotes[0].status, paid ? 'ended' : 'active');
 });
 
 test('private observations are limited to an unambiguous viewpoint, even when the entire cast is loaded', () => {
