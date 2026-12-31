@@ -28,6 +28,16 @@ for (const full of [true, false]) {
         assert.deepEqual(Object.keys(ledger.characters), ['守卫']);
     });
 
+    test(mode + '本人核实传闻但时地不详时，清掉旧获知时地，旁人保留传闻', () => {
+        const rumor = { id: '去向', body: '听说船队已经出海', time: '三月初一', place: '茶楼' };
+        const person = { ...companion, location: '码头', knowledge: [rumor] };
+        const first = update({ time: '三月初三' }, { 小满: person, 阿宁: person }, 1, full);
+        const verified = { id: rumor.id, body: '查证船队仍在港内' };
+        const next = update(first, { 小满: { knowledge: [verified] } }, 2, full);
+        assert.deepEqual(characterKnowledge(next.characters.小满), [{ ...verified, sourceRound: 2 }]);
+        assert.deepEqual(characterKnowledge(next.characters.阿宁), [{ ...rumor, sourceRound: 1 }]);
+    });
+
     test(mode + '整理续写保留起点、同一成长合并进经历、认知更正仅更新本人且可回滚', () => {
         const memory = createEmptyMemoryData();
         const first = { id: '账册', time: '1月12日', place: '商会', body: '接下查账工作' };

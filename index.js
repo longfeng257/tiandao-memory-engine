@@ -83,7 +83,7 @@ import { buildLiveArchiveSource, getArchiveReadView, invalidateNarrativeArchiveR
 import { buildEvidenceView, publicEvidenceText } from './evidence-view.js';
 import { renderNarrativeView } from './narrative-view.js';
 import { buildCharacterPlans } from './character-plans.js';
-import { canCheckTodo, setTodoCompletion, todoForViewer, todoStatus } from './todo-memory.js';
+import { canCheckTodo, sameTodoPlan, setTodoCompletion, todoForViewer, todoStatus } from './todo-memory.js';
 import { updatePlanEditor } from './character-plans.js';
 import { characterKnowledge } from './character-memory.js';
 import { characterExperiences } from './character-events.js';
@@ -4950,10 +4950,12 @@ function recordActionButtons(scope, disabled) {
     return control('edit', '编辑') + control('delete', '删除');
 }
 
-function archiveRecordActions(field, record) {
+function archiveRecordActions(field, record, label = '') {
     if (!record) return '';
     const key = archiveRecordKey(getStateSaveKey(getSTContext()), field, record);
-    return `<div class="sw-record-actions" data-archive-field="${field}" data-archive-key="${key}">
+    const viewer = field === 'todo' && record.viewerId ? ` data-todo-viewer="${escapeHTML(record.viewerId)}"` : '';
+    return `<div class="sw-record-actions" data-archive-field="${field}" data-archive-key="${key}"${viewer}>
+        ${label ? '<small>' + escapeHTML(label) + '</small>' : ''}
         ${recordActionButtons('archive', memoryOperationBusy() || isHostGenerating())}
     </div>`;
 }
@@ -5010,10 +5012,11 @@ function bindArchiveRecordUI() {
         }
         try {
             const target = locateArchiveRecord(getChatMemory(), getStateSaveKey(getSTContext()), field, key);
-            const viewer = button.closest('[data-ledger-card]')?.dataset.ledgerCard;
+            const viewer = row.dataset.todoViewer || button.closest('[data-ledger-card]')?.dataset.ledgerCard;
             if (field === 'todo' && viewer) {
-                target.value = todoForViewer(target.value, viewer);
-                if (!target.value) throw Error('参与人已变更，请刷新后重试');
+                const visible = todoForViewer(target.value, viewer);
+                if (!sameTodoPlan(visible, target.value)) throw Error('该事项暂时无法从当前视角修改，请核对后再操作');
+                target.value = visible;
             }
             if (action === 'edit') {
                 for (const child of row.children) child.hidden = true;
@@ -5130,8 +5133,10 @@ function buildCharacterRelationships(index, name, characters, enabled, variableE
                 const { note, growth } = record;
                 const stamp = [note.time, note.place].filter(Boolean).map(escapeHTML).join('　');
                 const title = !['interaction', 'anniversary'].includes(note.kind) && topic !== state.text ? escapeHTML(topic) + '　' : '';
+                const linked = state.growthRecord;
                 const actions = growth ? archiveRecordActions('growth', growthRecord(name, growth, record.point))
-                    : archiveRecordActions('relationNotes', record);
+                    : archiveRecordActions('relationNotes', record, linked ? '关系' : '')
+                        + (linked ? archiveRecordActions('growth', growthRecord(name, linked.growth, linked.point), '成长') : '');
                 return '<article class="sw-cast-entry"><div>' + (stamp ? '<small class="sw-cast-stamp">' + stamp + '</small>' : '')
                     + title + escapeHTML(state.text) + ((state.status || status) === 'ended' ? ' · 已结束' : '') + '</div>' + actions + '</article>';
             };
@@ -6030,7 +6035,8 @@ function buildCharacterExperienceHtml(archive, name, chars, round) {
 
 function ledgerTodoChanges(items, base, round, chars) {
     const changes = new Map();
-    if (!round) return changes;
+    const changedPeople = new Set();
+    if (!round) return { changes, changedPeople };
     const previous = new Map(normalizeTodoList(base?.todosAndPromises).map(todo => [todo.id, todo]));
     const display = id => id ? characterDisplayName(id, chars[id]) : '';
     const people = ids => [...(ids || [])].sort().map(display).join('、');
@@ -6057,8 +6063,20 @@ function ledgerTodoChanges(items, base, round, chars) {
             label = isTodoActive(todo) ? '重新开启' : todo.completed ? '已完成' : todo.status === 'cancelled' ? '已取消' : todoStatus(todo) === 'missed' ? '失约' : '已结束';
         } else if (details.length) label = '变更';
         if (label) changes.set(todo.id, { label, details });
+        // 仅补发通知时，共享事项没有改动，人物名录仍应提示刚收到消息的人。
+        if (!label && !prior?.viewerPlans && !prior?.statusAwareIds) continue;
+        const peopleChanged = prior && (prior.ownerId !== todo.ownerId || people(prior.participantIds) !== people(todo.participantIds));
+        for (const id of [todo.ownerId, ...(todo.participantIds || [])].filter(Boolean)) {
+            const visible = todoForViewer(todo, id);
+            if (!prior) {
+                if (sameTodoPlan(visible, todo) && todoStatus(visible) === todoStatus(todo)) changedPeople.add(id);
+                continue;
+            }
+            const before = todoForViewer(prior, id);
+            if (peopleChanged || !sameTodoPlan(before, visible) || todoStatus(before) !== todoStatus(visible)) changedPeople.add(id);
+        }
     }
-    return changes;
+    return { changes, changedPeople };
 }
 
 function ledgerChanges(memory, entries, items) {
@@ -6068,7 +6086,7 @@ function ledgerChanges(memory, entries, items) {
     const changes = new Map();
     const time = memory.stateLedger?.time || '未知时间';
     const oldTime = base?.time && base.time !== time ? base.time : '';
-    const todos = ledgerTodoChanges(items, base, round, memory.stateLedger?.characters || {});
+    const { changes: todos, changedPeople: todoPeople } = ledgerTodoChanges(items, base, round, memory.stateLedger?.characters || {});
     const removedTodos = base ? normalizeTodoList(base.todosAndPromises).filter(todo => isTodoActive(todo) && !items.some(item => item.id === todo.id)) : [];
     let count = todos.size + removedTodos.length + Number(Boolean(oldTime));
     if (round) for (const [id, info] of entries) {
@@ -6128,7 +6146,7 @@ function ledgerChanges(memory, entries, items) {
         count += rows.length;
     }
     const removed = Object.keys(base?.characters || {}).filter(id => !Object.hasOwn(memory.stateLedger.characters, id));
-    return { round, from: base ? previous.round : 0, changes, time, oldTime, todos, removed, removedTodos, count: count + removed.length };
+    return { round, from: base ? previous.round : 0, changes, time, oldTime, todos, todoPeople, removed, removedTodos, count: count + removed.length };
 }
 
 function buildLedgerChangesHtml(delta, chars) {
@@ -6239,12 +6257,9 @@ function buildLedgerHtml(memoryData, freshness = getLedgerFreshness(memoryData),
     const personLocation = (name, info) => journeyLabel(routes.get(name), chars, { includeRound: false }) || info.location || '未知位置';
     const changedPeople = new Set(delta.changes.keys());
     if (options.view !== 'overview') {
-        for (const task of [...normalizedTodos, ...delta.removedTodos]) {
-            if (!delta.todos.has(task.id) && !delta.removedTodos.includes(task)) continue;
-            for (const id of [task.ownerId, ...(task.participantIds || [])]) {
-                const visible = todoForViewer(task, id);
-                if (visible && todoStatus(visible) === todoStatus(task)) changedPeople.add(id);
-            }
+        for (const id of delta.todoPeople) changedPeople.add(id);
+        for (const task of delta.removedTodos) {
+            for (const id of [task.ownerId, ...(task.participantIds || [])]) changedPeople.add(id);
         }
         for (const edge of options.relations?.edges?.values() || []) {
             if (edge.latest.endMessageId === delta.endMessageId && delta.endMessageId >= 0) changedPeople.add(edge.from.id);
@@ -6419,7 +6434,7 @@ async function updateTodoCompletion(todoId, completed, viewer) {
         updateStatusBar('⚠️ 永久约定、已取消或失约的事项不能勾选', true);
         return;
     }
-    if (todoStatus(visible) !== todoStatus(todo)) {
+    if (!sameTodoPlan(visible, todo) || todoStatus(visible) !== todoStatus(todo)) {
         updateFloatingWidgetUI({ forceLedger: true });
         updateStatusBar('⚠️ 该事项暂时无法从当前视角勾选，请核对后再操作', true);
         return;

@@ -8,7 +8,7 @@ import {
     buildChatMessageFingerprint, reconcileMemoryAfterMessageDeletion,
 } from '../memory-engine.js';
 import { normalizeGrowth, normalizeCharacterMemory, shouldTrackCharacter } from '../character-memory.js';
-import { buildStateUpdateInstruction, readMainResponseState } from '../state-protocol.js';
+import { buildStateUpdateInstruction, readMainResponseState, characterWritingRules, TODO_RULES } from '../state-protocol.js';
 import { buildChatHistoryReplacement } from '../history-builder.js';
 
 const patch = (characters, baseRound = 0) => ({ version: 1, baseRound, changes: { characters } });
@@ -169,6 +169,38 @@ test('archived snapshots and deltas keep growth after reload and roll back witho
         assert.equal(systems.length, 2);
         for (const system of systems) assert.match(system, /角色成长/);
     } finally { globalThis.fetch = originalFetch; }
+});
+
+test('随总结、独立提取、正文状态块各使用同一份人物和知情规则，内部旧安排不送进提取请求', async t => {
+    const turn = { roundNumber: 1, startMessageId: 0, endMessageId: 1, dialogueText: '苏晚收到核账安排。', shouldCommit: () => true };
+    const memory = createEmptyMemoryData();
+    memory.stateLedger.characters = { 苏晚: actor({ present: true }), 林舟: actor({ present: true }) };
+    memory.stateLedger.todosAndPromises = [{ id: 'check', text: '周五核账', ownerId: '林舟', participantIds: ['苏晚'],
+        viewerPlans: { 苏晚: { text: '周三核账' } }, status: 'cancelled' }];
+    const requests = [];
+    t.mock.method(globalThis, 'fetch', async (_url, options) => {
+        requests.push(JSON.parse(options.body).messages);
+        const response = requests.length === 1 ? { version: 1, baseRound: 0, changes: {} }
+            : { l0_summary: turn.dialogueText, keywords: ['核账'], stateLedger: { characters: {} } };
+        return new Response(JSON.stringify({ choices: [{ message: { content: JSON.stringify(response) } }] }));
+    });
+    await extractStateChanges(settings, memory.stateLedger, turn, { baseRound: 0 });
+    await summarizeSingleTurn({ ...settings, stateUpdateMode: 'with_summary' }, memory, turn);
+    assert.equal(requests.length, 2);
+    for (const messages of requests) {
+        const snapshot = messages.find(message => message.role === 'user').content;
+        assert.match(snapshot, /周五核账/);
+        assert.doesNotMatch(snapshot, /viewerPlans|周三核账/);
+    }
+    const systems = requests.map(messages => messages[0].content).concat(buildStateUpdateInstruction(0, true, settings));
+    for (const system of systems) {
+        assert.equal(system.split(characterWritingRules(settings)).length, 2);
+        assert.equal(system.split(TODO_RULES).length, 2);
+        for (const rule of ['场外填 false', '变化时写回全部仍有效的称呼', '仅全部失效时填空字符串',
+            '续写保留最初发生的时地', '改用本人获知新信息的时地', '收到不等于读过', '重复总结、回忆、讨论同一事件',
+            '变更安排用 planAwareIds', '结算结果用 statusAwareIds', '"status":"pending"']) assert.ok(system.includes(rule), rule);
+        assert.doesNotMatch(system, /"completed"\s*:\s*false|viewerPlans|addressingEvidence|locationEvidence/);
+    }
 });
 
 test('independent extraction and the embedded response protocol use the same growth schema', async () => {

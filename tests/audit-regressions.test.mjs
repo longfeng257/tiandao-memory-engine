@@ -17,7 +17,7 @@ function archive(memory, round, storage, extra = {}) {
 }
 
 test('a revealed real name replaces the display identity while retaining the stable archive key', () => {
- let ledger=mergeStateLedger({}, {characters:{戴面具的引路人:actor({canonicalName:'沈舟',named:true,importance:'supporting',importanceReason:'持续带队寻找失踪者'})}}, 1);
+ let ledger=mergeStateLedger({}, {characters:{戴面具的引路人:actor({present:true,canonicalName:'沈舟',named:true,importance:'supporting',importanceReason:'持续带队寻找失踪者'})}}, 1);
  assert.equal(ledger.characters.戴面具的引路人.canonicalName,'沈舟');
  ledger=applyStateChanges(ledger, change({戴面具的引路人:{canonicalName:'沈舟',named:true}}), 2);
  assert.equal(ledger.characters.戴面具的引路人.canonicalName,'沈舟');

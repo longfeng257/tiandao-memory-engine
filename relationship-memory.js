@@ -7,9 +7,11 @@ export const RELATION_KINDS = Object.freeze({ debt: '债务', promise: '承诺',
 
 export const RELATION_EXTRACTION_RULE = [
     '人物关系档案开启。relationNotes 按剧情顺序记本段有持续作用的关系变化，没有则 []，最多 32 项。',
-    '{"from":"当前认知主人","to":"本人所知的对象称呼","kind":"attitude","topic":"信任","state":"愿意把库房托给对方，仍自行查账","status":"active","visibility":"limited","knownBy":["其他明确知情者"],"time":"时间","place":"地点"}',
+    '{"from":"当前认知主人","to":"本人所知的对象称呼","kind":"attitude","topic":"信任","state":"信任对方看管货物的能力，对其账目仍有疑虑","status":"active","visibility":"limited","knownBy":["其他明确知情者"],"time":"时间","place":"地点"}',
+    '未具名人物沿用本人知道且能唯一识别的称谓，如“苏晚的母亲”。不用“母亲”“队长”等泛称，不凭称呼猜身份或提前透露真名。',
     '每项只记单向关系，禁止自动复制反向关系。每个方向独立判断 visibility 和 knownBy。from 按其当时的认知陈述，to 及其他人不自动知情。公开关系 public 和私下关系 limited 可同时存在。只写确已获知的人，未明示的范围一律 limited。',
     'kind 为 attitude 态度、family 亲属、allegiance 隶属、other 其他身份、interaction 相处过程、anniversary 纪念日。topic 是稳定的面向或事件标识。变化沿用原 topic，仅更新本方向本层。status 取 active，明确解除时才用 ended。得知真相不等于改变感情。',
+    'attitude 只概述对该人的态度和适用范围，不重复 relationship 成长中另有依据的长期行为或选择变化。',
     'interaction 只记首次相遇、结盟、决裂、和解、共同重要成果等转折。两人的同一事件使用同一 topic，分别写各人所知。仅在人物明确赋予纪念意义且日期明确时写 anniversary，已记相处过程则沿用该 topic，state 只写纪念名称。',
     'state 用简短概述，不摘录原话，不写引文或证据字段。time 和 place 仅写已知的事发时地。不得从一次行动猜测关系、分数或另一方态度。待办与约定另记。',
 ].join('\n');
@@ -155,6 +157,43 @@ export function buildRelationshipIndex(archive, characters = {}, { generationEnd
     return { people, edges, owners, publicNames };
 }
 
+function samePrivateChange(attitude, growth) {
+    if (attitude.status !== growth.status || attitude.text !== growth.text
+        || attitude.time !== growth.time || attitude.place !== growth.place) return false;
+    // Older ledgers lack source rounds. Where both sources have one, a repeated
+    // description outside the L0 interval may be an independent return to trust.
+    if (!attitude.roundRange || !growth.roundRange) return true;
+    const [start, end = start] = String(attitude.roundRange).split('-').map(Number);
+    return start <= Number(growth.roundRange) && Number(growth.roundRange) <= end;
+}
+
+// Combine only matching current private states of the same directed topic. The
+// two original records remain independently editable, including older changes.
+function combinePrivateChanges(rows, includeRecords) {
+    const attitudes = new Map(rows.filter(row => row.kind === 'attitude').map(row => [fold(row.topic), row]));
+    if (!attitudes.size) return rows;
+    const lastRound = state => Number(String(state.roundRange).split('-').at(-1)) || 0;
+    return rows.filter(row => {
+        if (row.kind !== 'growth') return true;
+        const key = fold(row.topic), attitude = attitudes.get(key);
+        if (!attitude || !samePrivateChange(attitude.states.at(-1), row.states.at(-1))) return true;
+        attitudes.delete(key);
+        const merged = [];
+        let i = attitude.states.length - 1, j = row.states.length - 1;
+        while (i >= 0 || j >= 0) {
+            const a = attitude.states[i], g = row.states[j];
+            if (a && g && samePrivateChange(a, g)) {
+                merged.push(includeRecords ? { ...a, growthRecord: g.record } : a);
+                i--;
+                j--;
+            } else if (!g || (a && lastRound(a) >= lastRound(g))) merged.push(attitude.states[i--]);
+            else merged.push(row.states[j--]);
+        }
+        attitude.states = merged.reverse();
+        return false;
+    });
+}
+
 // Player-facing semantic projection. Legacy action/debt/promise records remain available via outgoingRelationships,
 // but are intentionally absent here. Limited records stay in a separate private bucket with their exact audience.
 export function projectRelationships(index, personId, { includeRecords = false } = {}) {
@@ -200,6 +239,7 @@ export function projectRelationships(index, personId, { includeRecords = false }
                     knownBy: latest.audience.knownBy.slice() } });
         }
     }
+    for (const group of groups.values()) group.private = combinePrivateChanges(group.private, includeRecords);
     return [...groups.values()].filter(group => group.public.length || group.private.length || group.interaction.length || group.anniversary.length);
 }
 

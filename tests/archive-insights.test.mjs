@@ -2,6 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { renderNarrativeView } from '../narrative-view.js';
 import { createEmptyMemoryData } from '../memory-engine.js';
+import { archiveRecordKey, locateArchiveRecord } from '../archive-records.js';
+import { applyTodoChanges } from '../todo-memory.js';
 
 function fixture() {
     const memory = createEmptyMemoryData();
@@ -30,6 +32,45 @@ test('focus, directed graph and timeline are read-only and retain evidence acros
     assert.match(view('timeline', '阿舟'), /姑娘[\s\S]*青姐/);
     assert.doesNotMatch(view('timeline', '远客'), /阿舟约阿青同行/);
     assert.equal(JSON.stringify(memory), before);
+});
+
+test('个人时间线按知情版本显示安排与结果，编辑键始终定位原事项', () => {
+    const memory = fixture();
+    const initial = [{ id: 'boat', text: '南码头取船', due: '第4天', ownerId: '阿舟',
+        participantIds: ['阿青'], awareIds: ['远客'] }];
+    const revised = applyTodoChanges(initial, {
+        todosAdd: [{ id: 'boat', text: '改去北岸', due: '第9天', planAwareIds: ['阿舟', '远客'] }],
+    }, 2);
+    const actions = [];
+    const view = (person, query = '') => renderNarrativeView(memory, { category: 'timeline', person, query,
+        actions(field, record) {
+            if (field === 'todo') actions.push(record);
+            return '';
+        } });
+    for (const closed of [false, true]) {
+        memory.stateLedger.todosAndPromises = closed ? applyTodoChanges(revised, {
+            todosAdd: [{ id: 'boat', status: 'cancelled', statusAwareIds: ['阿舟'] }],
+        }, 3) : revised;
+        const before = structuredClone(memory);
+        actions.length = 0;
+        const old = view('阿青'), current = view('阿舟');
+        assert.match(old, /南码头取船[\s\S]*未完成 · 第4天/);
+        assert.doesNotMatch(old, /改去北岸|第9天|已结束 · 第/);
+        assert.match(current, closed ? /改去北岸[\s\S]*已结束 · 第9天/ : /改去北岸[\s\S]*未完成 · 第9天/);
+        assert.doesNotMatch(current, /南码头取船|第4天/);
+        assert.doesNotMatch(view('远客'), /南码头取船|改去北岸/);
+        assert.match(view('阿青', '改去北岸'), /没有匹配的记录/);
+        assert.deepEqual(actions.map(record => record.viewerId), ['阿青', '阿舟']);
+        assert.deepEqual(actions.map(record => record.note.text), ['南码头取船', '改去北岸']);
+        assert.doesNotMatch(JSON.stringify(actions[0].note), /改去北岸|第9天|cancelled|viewerPlans/);
+        const [source] = memory.stateLedger.todosAndPromises;
+        for (const action of actions) {
+            const key = archiveRecordKey('plans', 'todo', action);
+            assert.equal(key, archiveRecordKey('plans', 'todo', { note: source }));
+            assert.deepEqual(locateArchiveRecord(memory, 'plans', 'todo', key).value, source);
+        }
+        assert.deepEqual(memory, before);
+    }
 });
 
 test('world chronology excludes rejected outcomes and check cards cannot execute stored markup', () => {

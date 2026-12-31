@@ -17,7 +17,7 @@ function quick(todo, busy, icon) {
         ${detail ? '<small>' + html(detail) + '</small>' : ''}</${tag}>`;
 }
 
-function planRow({ todo, source }, memoryBusy, { actions, icon, display, storyTime }) {
+function planRow({ todo, source, viewerId }, memoryBusy, { actions, icon, display, storyTime }) {
     const people = [...new Set([todo.ownerId, ...(todo.participantIds || [])].filter(Boolean))];
     const facts = [['时间', todo.time], ['期限', todo.permanent ? '永久' : todo.due], ['人物', people.map(display).join('、')],
         ['完成时间', todo.completed && todo.completedAt]].filter(([, value]) => value);
@@ -27,7 +27,7 @@ function planRow({ todo, source }, memoryBusy, { actions, icon, display, storyTi
         <div class="sw-plan-title">${todo.permanent ? '<em>' + icon('link') + ' 永久约定</em>' : ''}
         ${canCheckTodo(todo) ? '<label>' + check(todo, memoryBusy) + title + '</label>' : title}</div>
         <div class="sw-plan-facts">${facts.map(([name, value]) => '<span><small>' + name + '</small>' + html(value) + '</span>').join('')}</div>
-        <div class="sw-plan-actions">${note ? '<em>' + note + '</em>' : ''}${actions('todo', { note: source })}</div>
+        <div class="sw-plan-actions">${note ? '<em>' + note + '</em>' : ''}${actions('todo', { note: todo, sourceNote: source, viewerId })}</div>
     </article>`;
 }
 
@@ -35,7 +35,7 @@ function planRow({ todo, source }, memoryBusy, { actions, icon, display, storyTi
 export function buildCharacterPlans(todos, chars, characterName, memoryBusy, round,
     { actions = () => '', icon = () => '', display = id => chars?.[id]?.canonicalName || id, storyTime = '' } = {}) {
     const own = todos.filter(todo => isTodoInvolved(todo, characterName))
-        .map(source => ({ source, todo: todoForViewer(source, characterName) }));
+        .map(source => ({ source, todo: todoForViewer(source, characterName), viewerId: characterName }));
     const taskCount = own.filter(({ todo }) => isTodoActive(todo)).length;
     const quickTasks = own.filter(({ todo }) => isTodoActive(todo) || (todo.completed && todo.completedRound === round))
         .map(({ todo }) => quick(todo, memoryBusy, icon)).join('');

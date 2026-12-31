@@ -49,11 +49,13 @@ export function isPublicGrowth(point, key = '') {
             && !isPrivateGrowth(point.support.evidence) && !isPrivateGrowth(point.support.state))));
 }
 
-export function independentGrowth(first, second) {
+export function independentGrowth(first, second, { stored = false } = {}) {
     if (!first?.sourceRound || second.sourceRound <= first.sourceRound || first.state !== second.state) return false;
     if (first.experienceId && first.experienceId === second.experienceId) return false;
+    // Previously saved support could omit one or both triggers. Keep those
+    // records readable without treating an omitted trigger as new evidence.
+    if (!first.trigger || !second.trigger) return stored;
     // The same turning point repeated in a later summary is still one observation.
-    if (!first.trigger || !second.trigger) return true;
     const earlier = fingerprint(first.trigger), later = fingerprint(second.trigger);
     return !earlier.includes(later) && !later.includes(earlier);
 }
@@ -84,8 +86,11 @@ export function advanceGrowth(old, entry, pointOf, source) {
         delete result.signal;
         return result;
     }
-    if (signal?.state === entry.state && !entry.turningPoint && !independentGrowth(signal, entry)) return old;
-    if (!entry.turningPoint && signal?.state !== entry.state) {
+    if (!entry.turningPoint && !independentGrowth(signal, entry)) {
+        // Replace an unsupported signal with the first concrete observation.
+        // Repeated reports must not refresh the original observation's age.
+        if (signal?.state === entry.state && (entry.sourceRound <= signal.sourceRound
+            || fingerprint(signal.trigger || '') || !fingerprint(entry.trigger || ''))) return old;
         entry.phase = 'tentative';
         delete entry.before;
         return baseline ? { ...baseline, signal: pointOf(entry) } : entry;

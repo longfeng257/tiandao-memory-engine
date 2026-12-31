@@ -1,5 +1,5 @@
 import {
-    applyStateChanges, deepClone, getStateLedgerCursor, isTodoActive, ledgerItemIdentity,
+    applyStateChanges, deepClone, getStateLedgerCursor, isTodoActive, isTodoKnown, ledgerItemIdentity,
     formatRemovedItem, formatWearText, normalizeCharacterItems, parseRoundRange, resolveStateLedgerAfterEntry,
 } from './memory-engine.js';
 import { normalizeGrowth, normalizeGrowthRemovals } from './character-memory.js';
@@ -10,8 +10,9 @@ const lists = ['inventory', 'placedItems'];
 const commands = lists.flatMap(field => [field + 'Add', field + 'Remove']);
 const statusFields = ['location', 'addressing', 'bodyStatus', 'statusAndAction', 'wear', 'present', 'viewTarget', 'viewTargetVisible'];
 const todoCommands = ['todosAdd', 'todosComplete', 'todosCancel', 'todosExpire'];
-const todoFields = ['id', 'kind', 'text', 'ownerId', 'participantIds', 'awareIds', 'statusAwareIds', 'counterparty',
-    'time', 'due', 'permanent', 'routine', 'completedAt'];
+const todoFields = ['id', 'kind', 'text', 'ownerId', 'participantIds', 'awareIds', 'counterparty',
+    'time', 'due', 'permanent', 'routine'];
+const awaitingPlan = todo => Object.keys(todo?.viewerPlans || {});
 const labels = { inventory: '随身', placedItems: '放置', location: '地点', addressing: '称呼', bodyStatus: '身体状态',
     statusAndAction: '行动', wear: '穿戴', present: '在场', viewTarget: '视线', viewTargetVisible: '视线可见' };
 const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
@@ -147,13 +148,15 @@ export function ledgerCleanupRequest(memory, scopes) {
             return [name, current];
         }));
     }
-    if (scopes.has('characters')) rules.push(`changes.characters[人物键] 可写 ${statusFields.join('、')}，present 和 viewTargetVisible 为布尔，其余为当前完整文本，地点和称呼必须有原文依据。wear 每件用“衣服名：介绍”，按顿号分隔，保留名称中的颜色、编号、所有者，只写实际穿戴，不追加括号标签。不得解除卸装锁。`);
+    if (scopes.has('characters')) rules.push(`changes.characters[人物键] 可写 ${statusFields.join('、')}，present 和 viewTargetVisible 为布尔，其余为当前完整文本，地点和称呼必须有原文依据。present 按段末实际在场判断，转述和远程联络不算到场。addressing 写明谁如何称呼谁，保留其余有效称呼，仅全部失效时用空字符串。wear 每件用“衣服名：介绍”，按顿号分隔，保留名称中的颜色、编号、所有者，只写实际穿戴，不追加括号标签。不得解除卸装锁。`);
     if (scopes.has('items')) rules.push(`changes.characters[人物键] 仅用 ${commands.join('、')} 字符串数组操作物品，每组一件。沿用含颜色、编号、所有者的稳定名称，冒号后写现状。转交、放下、取回须同组写出来源 Remove 与目标 Add。同物异名须有明确同一实物证据，Remove 旧名并 Add 保留项。穿戴中或已脱下的衣物不得新增到随身或放置物品。不得操作卸装锁。`);
-    if (scopes.has('growth')) rules.push('changes.characters[人物键].growth 用 [{dimension,key,state}]，可附 trigger、time；growthRemove 用 [{dimension,key}] 精确删除。dimension 仅 lifeStage、nature、cognition、personality、values，前两者以维度名为 key。不要返回历史或关系。');
+    if (scopes.has('growth')) rules.push('changes.characters[人物键].growth 用 [{dimension,key,state}]，可附 trigger、time。growthRemove 用 [{dimension,key}] 精确删除。dimension 仅 lifeStage、nature、cognition、personality、values，前两者以维度名为 key。只记有明确依据的变化，trigger 写具体契机。回忆或重复总结同一件事不算新依据。不要返回历史或关系。');
     if (scopes.has('todos')) {
-        context.todosAndPromises = (memory.stateLedger.todosAndPromises || []).filter(t => isTodoActive(t) || t.inferred)
-            .map(t => typeof t === 'string' ? { text: t } : pick(t, [...todoFields, 'completed', 'inferred']));
-        rules.push(`changes.todosAdd 使用 [{${todoFields.join(',')}}]，只收明确要跨轮跟进的事项。新增省略 id，改期沿用唯一原 id。kind 用 task 记工作事件，promise 记已说定的生活约定。time 是执行时间，due 是最后期限。仅永久约定设 permanent=true，只有无决策的例行安排设 routine=true。参与者和知情者为人物键数组，旁听者只列 awareIds。明确完成用 todosComplete，明确取消用 todosCancel，明确失约用 todosExpire，只用已有事项的 id 数组。可纠正 inferred 跳时推断，逾期不得自动判失约。`);
+        context.todosAndPromises = (memory.stateLedger.todosAndPromises || []).filter(t => isTodoActive(t) || t.inferred || awaitingPlan(t).length)
+            .map(t => typeof t === 'string' ? { text: t } : pick(t, [...todoFields, 'statusAwareIds', 'status', 'completed', 'completedAt', 'inferred']));
+        rules.push(`changes.todosAdd 使用 [{${todoFields.join(',')},planAwareIds}]，只收明确要跨轮跟进的事项。新增省略 id，改期沿用唯一原 id。kind 用 task 记工作事件，promise 记已说定的生活约定。time 是执行时间，due 是最后期限。仅永久约定设 permanent=true，只有无决策的例行安排设 routine=true。参与者和知情者为人物键数组，旁听者只列 awareIds。`,
+            '私下改期时用 planAwareIds 列出实际获知新安排的人物键，含已知的主责人，其余人各自沿用旧安排。全员已知新安排才省略。补通知只写 {id,planAwareIds}，仅列新获知安排的人，不代表得知结算结果。',
+            '明确完成用 todosComplete，明确取消用 todosCancel，明确失约用 todosExpire，只用已有事项的 id 数组。不得在 todosAdd 中填写结算字段。可纠正 inferred 跳时推断，逾期不得自动判失约。已确认结算的事项只允许补通知原有安排。');
     }
     return { instruction: rules.join('\n'), context: deepClone(context) };
 }
@@ -238,20 +241,27 @@ function todoPart(ledger, op, raw, round) {
     const list = ledger.todosAndPromises || [];
     const add = op === 'todosAdd';
     const id = add ? raw?.id : raw;
-    if (add) {
-        only(raw, todoFields);
-        for (const field of ['participantIds', 'awareIds', 'statusAwareIds']) check(raw[field] === undefined || Array.isArray(raw[field]), '待办参与者格式无效');
-        for (const name of [raw.ownerId, ...(raw.participantIds || []), ...(raw.awareIds || []), ...(raw.statusAwareIds || [])]) {
-            check(name === undefined || name === '' || (text(name) && character(ledger, name)), '待办人员须为已有人物键');
-        }
-    } else check(text(id), '待办结算需要原 ID');
+    if (add) only(raw, [...todoFields, 'planAwareIds']);
+    else check(text(id), '待办结算需要原 ID');
     const byId = list.filter(t => t.id === id && id);
     const old = byId[0];
-    check(!id || (byId.length === 1 && (isTodoActive(old) || old.inferred) && !(old.sourceRound > round)), '待办 ID 不唯一、不存在、已结算或已有后续变化');
+    const notice = add && awaitingPlan(old).length && Object.hasOwn(raw, 'planAwareIds')
+        && Object.keys(raw).every(key => key === 'id' || key === 'planAwareIds');
+    check(!id || (byId.length === 1 && (isTodoActive(old) || old.inferred || notice)
+        && !(old.sourceRound > round || old.completedRound > round)), '待办 ID 不唯一、不存在、已结算或已有后续变化');
     const key = value => String(value || '').replace(/\s/g, '').toLowerCase();
     const matchesText = t => key(t.text ?? t) === key(raw.text);
     if (add) {
-        validateTodo({ text: old?.text, ...raw });
+        validateTodo({ text: old?.text, ...raw }, { fromModel: true });
+        const people = [raw.ownerId, ...(raw.participantIds || []), ...(raw.awareIds || [])].filter(Boolean);
+        for (const name of [...people, ...(raw.planAwareIds || [])]) {
+            check(character(ledger, name), '待办人员须为已有人物键');
+        }
+        if (raw.planAwareIds) {
+            check(old && raw.planAwareIds.every(name => isTodoKnown(old, name) || isTodoKnown(raw, name)),
+                '改期通知须沿用原 ID，且仅限该事项的主责人、参与者或知情者');
+            check(people.every(name => isTodoKnown(old, name) || raw.planAwareIds.includes(name)), '新增人员须明确获知本次安排');
+        }
         check(old || raw.ownerId || raw.participantIds?.length, '新增待办需要明确的参与人');
         check(filterDeletedTodos(ledger, [raw], round).length, '已手动删除的事项不重复补录');
         check(!raw.text || !list.some(t => t !== old && matchesText(t)), '同文待办可能共享其他 ID，请核对归属');
@@ -266,7 +276,8 @@ function todoPart(ledger, op, raw, round) {
     const show = t => t && [TODO_KINDS[todoKind(t)], t.text, TODO_STATES[todoStatus(t)], t.inferred && '跳时推断',
         t.ownerId && `主责 ${t.ownerId}`, t.participantIds?.length && `参与 ${t.participantIds.join('、')}`,
         t.awareIds?.length && `知情 ${t.awareIds.join('、')}`, t.counterparty, t.time, t.permanent ? '永久' : t.due,
-        t.routine && '例行安排', t.completedAt, t.statusAwareIds && `知晓结果 ${t.statusAwareIds.join('、') || '暂无'}`].filter(Boolean).join(' · ');
+        t.routine && '例行安排', awaitingPlan(t).length && `仍按旧安排 ${awaitingPlan(t).join('、')}`,
+        t.completedAt, t.statusAwareIds && `知晓结果 ${t.statusAwareIds.join('、') || '暂无'}`].filter(Boolean).join(' · ');
     return { slots: [['todo', next.id]], read, label: `待办 · ${next.id}`,
         before: show(old), after: show(next),
         write(state) {

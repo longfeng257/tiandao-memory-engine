@@ -81,6 +81,49 @@ test('无引文的新命令以真实轮次和不同契机确认，不接受模�
     assert.doesNotMatch(JSON.stringify(confirmed), /evidence|publicAttested/);
 });
 
+test('重复上报无契机的迹象不升稳，补入两个独立契机后才确认，且保留原有稳定判断', () => {
+    const proposal = { key: first.key, dimension: first.dimension, state: first.state, turningPoint: false };
+    for (const baseline of [[], update([], original, 1)]) {
+        const initial = mergeGrowth(baseline, [proposal], 2);
+        for (const trigger of [undefined, '', '  ', '……']) {
+            const replay = mergeGrowth(initial, [{ ...proposal, trigger, experienceId: '另一编号' }], 3);
+            assert.deepEqual(replay, initial);
+        }
+        const one = update(initial, first, 4);
+        const signal = one[0].signal || one[0];
+        assert.equal(signal.phase, 'tentative');
+        assert.equal(signal.sourceRound, 4);
+        assert.equal(signal.trigger, first.trigger);
+        if (baseline.length) assert.equal(one[0].state, original.state);
+        assert.deepEqual(mergeGrowth(one, [proposal], 5), one);
+        assert.deepEqual(update(one, { ...first, experienceId: '另一编号' }, 6), one);
+        const [stable] = update(one, second, 7);
+        assert.equal(stable.phase, 'stable');
+        assert.deepEqual([stable.support.sourceRound, stable.sourceRound], [4, 7]);
+        if (baseline.length) assert.equal(stable.history[0].state, original.state);
+        const [explicit] = mergeGrowth(initial, [{ ...proposal, turningPoint: true }], 3);
+        assert.equal(explicit.phase, 'stable');
+        assert.equal(explicit.support, undefined);
+    }
+});
+
+test('旧档缺少契机的稳定成长保留双重依据，重新上报不能借用旧档的宽松规则', () => {
+    const legacy = update(update([], first, 1), second, 2);
+    delete legacy[0].trigger;
+    delete legacy[0].support.trigger;
+    const memory = createEmptyMemoryData();
+    memory.stateLedger = changes(legacy);
+    const loaded = restore(memory).stateLedger.characters.阿岚.growth;
+    assert.deepEqual(loaded, legacy);
+    assert.deepEqual(mergeGrowth(loaded, loaded, 3), legacy);
+    const replay = mergeGrowth([], loaded, 3);
+    assert.equal(replay[0].phase, 'tentative');
+    assert.deepEqual(mergeGrowth(replay, loaded, 4), replay);
+    const conflicting = structuredClone(legacy);
+    conflicting[0].experienceId = conflicting[0].support.experienceId = '同一经历';
+    assert.throws(() => normalizeGrowth(conflicting, { strict: true, maxEntries: Infinity }), /独立依据/);
+});
+
 test('稳定判断和动摇并存，恢复原判断清除迹象，反复保留真实历史及来源', () => {
     const initial = update([], original, 1);
     const wavering = update(initial, first, 2);
@@ -285,8 +328,8 @@ test('公开行为不为推断出的稳定内心状态背书，双重依据中�
     const inferred = update([], { ...first, turningPoint: true, publicAttested: true }, 1);
     assert.equal(formatGrowthRecall({ growth: inferred }, {}, { name: '阿岚', primaryKey: '旁人' }), '');
     const state = '先查原件';
-    const publicPoint = fact('阿岚说今后先查原件');
-    const privatePoint = fact('她心中决定先查原件');
+    const publicPoint = fact('阿岚说今后先查原件', { trigger: '受托核对运费' });
+    const privatePoint = fact('她心中决定先查原件', { trigger: '发现收据涂改' });
     for (const points of [[privatePoint, publicPoint], [publicPoint, privatePoint]]) {
         const growth = points.reduce((old, point, index) => update(old, point, index + 1), []);
         assert.equal(growth[0].phase, 'stable');
@@ -294,7 +337,7 @@ test('公开行为不为推断出的稳定内心状态背书，双重依据中�
         assert.equal(formatGrowthRecall({ growth }, {}, { name: '阿岚', primaryKey: '旁人' }), '');
         assert.match(formatGrowthRecall({ growth }, {}, { name: '阿岚', primaryKey: '阿岚' }), new RegExp(state));
     }
-    const points = [publicPoint, fact('她再次公开承诺先查原件')];
+    const points = [publicPoint, fact('她再次公开承诺先查原件', { trigger: '复审商会年账' })];
     const growth = points.reduce((old, point, index) => update(old, point, index + 1), []);
     assert.equal(isPublicGrowth(growth[0]), true);
     assert.equal(formatGrowthRecall({ growth }, {}, { name: '阿岚', primaryKey: '旁人', contextText: '闲谈' }), '');
@@ -330,10 +373,10 @@ test('残留顾虑及其片段不通过第三方可见行为、公开原因或�
     const options = { name: '阿岚', primaryKey: '师父', sceneCharacters: ['阿岚', '师父'] };
     assert.equal(formatGrowthRecall({ growth }, {}, options), '');
     assert.match(formatGrowthRecall({ growth }, {}, { ...options, primaryKey: '阿岚' }), /仍怀疑账外有钱/);
-    const observed = update([], { ...proposal, turningPoint: false, residue: undefined, behavior: '账外有钱' }, 1,
+    const observed = update([], { ...proposal, trigger: '商谈合作', turningPoint: false, residue: undefined, behavior: '账外有钱' }, 1,
         proposal.evidence + '。账外有钱。');
     const confirmed = update(observed, { ...proposal, evidence: '次日她再次同意同行', turningPoint: false,
-        behavior: undefined, publicReason: undefined }, 2);
+        trigger: '受邀一同出发', behavior: undefined, publicReason: undefined }, 2);
     assert.equal(confirmed[0].phase, 'stable');
     assert.equal(formatGrowthRecall({ growth: confirmed }, {}, options), '');
 });
@@ -408,7 +451,7 @@ test('过期迹象不能充当独立佐证，新的迹象仍可继续建立稳�
         assert.equal(signal.evidence, undefined);
         assert.equal(renewed[0].support, undefined);
         if (baseline.length) assert.equal(renewed[0].state, original.state);
-        const confirmed = update(renewed, fact('她专程向档案员索取原始凭据'), lateRound + 1);
+        const confirmed = update(renewed, fact('她专程向档案员索取原始凭据', { trigger: '核实档案记录' }), lateRound + 1);
         assert.equal(confirmed[0].phase, 'stable');
         assert.equal(confirmed[0].support.sourceRound, lateRound);
         assert.deepEqual(initial, update(baseline, first, firstRound));

@@ -3,10 +3,11 @@ import { compareParsedStoryTime, parseStoryTime } from './story-clock.js';
 // 待办以账本键记录参与和知情范围。人物别名在调用方解析，正文和约定对象都不授予知情权。
 const TEXT_FIELDS = ['text', 'title', 'content', 'task'];
 const PEOPLE = ['participantIds', 'awareIds', 'statusAwareIds'];
+const PLAN_FIELDS = ['text', 'time', 'due', 'timeBase', 'counterparty', 'kind', 'permanent', 'routine'];
 const DETAILS = ['counterparty', 'time', 'due', 'completedAt', 'timeBase'];
 const FLAGS = ['routine', 'permanent', 'inferred', 'manual'];
 const FIELDS = new Set(['id', ...TEXT_FIELDS, 'completed', 'done', 'completedRound', 'completedBy',
-    'ownerId', ...PEOPLE, ...DETAILS, ...FLAGS, 'source', 'sourceRound', 'status', 'kind']);
+    'ownerId', ...PEOPLE, ...DETAILS, ...FLAGS, 'source', 'sourceRound', 'status', 'kind', 'planAwareIds']);
 // 旧版 expired 由期限自动生成，无法证明当事人真的失约。读档时恢复为待核实。
 const CLOSED = new Set(['cancelled', 'missed']);
 export const TODO_KINDS = Object.freeze({ task: '待办', promise: '约定' });
@@ -22,6 +23,42 @@ const validRound = value => Number.isSafeInteger(value) && value >= 0;
 const roundOf = value => validRound(Number(value)) ? Number(value) : 0;
 const textOf = item => item.text ?? item.title ?? item.content ?? item.task;
 const textKey = text => text.toLowerCase().replace(/\s+/g, '');
+
+// 只存各人最后收到的一版安排，不另存结算状态、整条待办或版本历史。
+const planPeople = todo => [todo.ownerId, ...(todo.participantIds || []), ...(todo.awareIds || [])].filter(Boolean);
+const planSnapshot = todo => Object.fromEntries(PLAN_FIELDS.filter(key => Object.hasOwn(todo, key)).map(key => [key, todo[key]]));
+
+export function sameTodoPlan(a, b) {
+    return Boolean(a && b && PLAN_FIELDS.every(key => a[key] === b[key]));
+}
+
+function copyPlan(target, source) {
+    for (const key of PLAN_FIELDS) {
+        if (Object.hasOwn(source, key)) target[key] = source[key];
+        else delete target[key];
+    }
+}
+
+function normalizeViewerPlans(value, todo, strict = false) {
+    if (!record(value)) {
+        if (strict) requireValid(false, 'viewerPlans');
+        return;
+    }
+    const plans = [];
+    for (const [id, plan] of Object.entries(value)) {
+        if (!person(id) || !isTodoKnown(todo, id) || !record(plan) || Object.keys(plan).some(key => !PLAN_FIELDS.includes(key))) {
+            if (strict) requireValid(false, 'viewerPlans');
+            continue;
+        }
+        // 上面的字段白名单不允许嵌套其他视角的安排。
+        try { validateTodo(plan); } catch (error) {
+            if (strict) throw error;
+            continue;
+        }
+        plans.push([id, planSnapshot(plan)]);
+    }
+    if (plans.length) return Object.fromEntries(plans);
+}
 
 export function todoStatus(todo) {
     if (CLOSED.has(todo?.status)) return todo.status;
@@ -50,14 +87,21 @@ export function isTodoKnown(todo, id) {
 
 // 共用一个事项 ID。收到结算消息前仍按原安排处理，不能从时间或推断标记猜到结果。
 // 只读视图不携带真实结果或可序列化的提示，防止误将它当作原记录写回。
-const pendingViews = new WeakSet();
+const readonlyViews = new WeakSet();
 export function todoForViewer(todo, id) {
     if (!isTodoKnown(todo, id)) return null;
-    if (isTodoActive(todo) || !Array.isArray(todo.statusAwareIds) || todo.statusAwareIds.includes(id)) return todo;
-    const { status, done, completedAt, inferred, manual, statusAwareIds, ...known } = todo;
-    const pending = { ...known, completed: false, completedRound: 0, completedBy: '' };
-    pendingViews.add(pending);
-    return pending;
+    const hiddenStatus = !isTodoActive(todo) && Array.isArray(todo.statusAwareIds) && !todo.statusAwareIds.includes(id);
+    if (!hiddenStatus && !todo.viewerPlans) return todo;
+    const { viewerPlans, ...visible } = todo;
+    if (viewerPlans && Object.hasOwn(viewerPlans, id)) copyPlan(visible, viewerPlans[id]);
+    if (hiddenStatus) {
+        for (const key of ['status', 'done', 'completedAt', 'inferred', 'manual', 'statusAwareIds']) delete visible[key];
+        visible.completed = false;
+        visible.completedRound = 0;
+        visible.completedBy = '';
+    }
+    readonlyViews.add(visible);
+    return visible;
 }
 
 function requireValid(condition, field) {
@@ -65,21 +109,22 @@ function requireValid(condition, field) {
 }
 
 // 备份和全量模型记录共用的严格入口。旧档可用别名和 completed 状态，新记录允许 id 留空。
-export function validateTodo(todo) {
+export function validateTodo(todo, { fromModel = false } = {}) {
     const item = typeof todo === 'string' ? { text: todo } : todo;
     requireValid(record(item), 'todo');
-    for (const key of Object.keys(item)) requireValid(FIELDS.has(key), key);
+    for (const key of Object.keys(item)) requireValid(FIELDS.has(key) || (!fromModel && key === 'viewerPlans'), key);
     requireValid(trim(textOf(item)), 'text');
     for (const key of TEXT_FIELDS) {
         if (Object.hasOwn(item, key)) requireValid(trim(item[key]) && item[key].trim().length <= 300, key);
     }
     if (Object.hasOwn(item, 'id')) requireValid(item.id === '' || validId(item.id), 'id');
     if (Object.hasOwn(item, 'ownerId')) requireValid(item.ownerId === '' || person(item.ownerId), 'ownerId');
-    for (const key of PEOPLE) {
+    for (const key of [...PEOPLE, 'planAwareIds']) {
         if (!Object.hasOwn(item, key)) continue;
         requireValid(Array.isArray(item[key]), key);
         for (const id of item[key]) requireValid(person(id), key);
     }
+    if (Object.hasOwn(item, 'viewerPlans')) normalizeViewerPlans(item.viewerPlans, item, true);
     for (const key of [...DETAILS, 'source']) {
         if (Object.hasOwn(item, key)) requireValid(typeof item[key] === 'string', key);
     }
@@ -120,7 +165,7 @@ function uniqueId(todo, used) {
 }
 
 // 宽松读档与严格模型校验分开。匹配前保留空 id，避免把合成散列误认作显式选择器。
-function normalizeItem(value) {
+function normalizeItem(value, fromModel = false) {
     const item = typeof value === 'string' ? { text: value } : value;
     if (!record(item)) return null;
     const text = trim(textOf(item)).slice(0, 300);
@@ -142,6 +187,10 @@ function normalizeItem(value) {
     if (person(item.ownerId)) todo.ownerId = item.ownerId.trim();
     for (const key of PEOPLE) {
         if (Array.isArray(item[key])) todo[key] = [...new Set(item[key].filter(person).map(trim))];
+    }
+    if (!fromModel && item.viewerPlans) {
+        const plans = normalizeViewerPlans(item.viewerPlans, todo);
+        if (plans) todo.viewerPlans = plans;
     }
     for (const key of DETAILS) if (trim(item[key])) todo[key] = item[key].trim();
     if (item.permanent === true || todo.due === '永久') {
@@ -215,7 +264,8 @@ function changeStatus(todo, status, round, author = 'model') {
 }
 
 export function setTodoCompletion(todo, completed, round, viewer) {
-    if (pendingViews.has(todo) || (viewer && todoForViewer(todo, viewer) !== todo)) {
+    const visible = viewer ? todoForViewer(todo, viewer) : todo;
+    if (readonlyViews.has(todo) || !sameTodoPlan(visible, todo) || todoStatus(visible) !== todoStatus(todo)) {
         throw Error('无法修改该事项，请刷新后重试');
     }
     if (!canCheckTodo(todo)) throw Error('永久约定、失约和已取消的事项请通过编辑修改状态');
@@ -236,6 +286,7 @@ export function todoEditFields(todo) {
 }
 
 export function editTodo(todo, patch, round, resolvePerson = id => id, storyTime = '') {
+    if (readonlyViews.has(todo)) throw Error('无法修改该事项，请刷新后重试');
     const next = { ...todo };
     for (const { name, required, max, choices } of todoEditFields(todo)) {
         if (!Object.hasOwn(patch, name)) continue;
@@ -260,6 +311,11 @@ export function editTodo(todo, patch, round, resolvePerson = id => id, storyTime
     }
     delete next.inferred;
     next.manual = true;
+    if (next.viewerPlans) {
+        const plans = normalizeViewerPlans(next.viewerPlans, next);
+        if (plans) next.viewerPlans = plans;
+        else delete next.viewerPlans;
+    }
     validateTodo(next);
     return normalizeItem(next);
 }
@@ -289,7 +345,7 @@ export function isTodoOverdue(todo, storyTime) {
 }
 
 function skippedRoutine(todo, previousTime, storyTime, round) {
-    if (!isTodoActive(todo) || todo.permanent || todo.manual || todo.routine === false || todoKind(todo) !== 'task') return false;
+    if (!isTodoActive(todo) || todo.permanent || todo.manual || todo.viewerPlans || todo.routine === false || todoKind(todo) !== 'task') return false;
     if (!todo.routine && !/(?:例会|晨会|早会|周会|例行巡查|例行巡逻)/u.test(todo.text)) return false;
     if (/是否|决定|选择|退队|退出|签署|签约|合同|表决|投票|比赛|竞赛|承诺|取消|改期|缺席|延期|暂停/u.test(todo.text)) return false;
     if (round && todo.sourceRound === round) return false;
@@ -324,27 +380,46 @@ export function pruneExpiredCompletedTodos(value) {
 // 只通知部分人员时，结算消息里的文案、时间和期限不能改写所有人都能看到的原安排。
 function retainSharedPlan(previous, next) {
     if (!previous?.text || !next.statusAwareIds || isTodoActive(next)) return;
-    const people = [next.ownerId, ...(next.participantIds || []), ...(next.awareIds || [])];
-    if (people.every(id => !id || next.statusAwareIds.includes(id))) return;
-    for (const key of ['text', 'time', 'due', 'timeBase', 'counterparty', 'kind', 'permanent', 'routine']) {
-        if (Object.hasOwn(previous, key)) next[key] = previous[key];
-        else delete next[key];
+    if (!planPeople(next).every(id => next.statusAwareIds.includes(id))) copyPlan(next, previous);
+}
+
+// 改期与结算分开授权。相同安排的重复提取不视作全员收到通知。
+function updateViewerPlans(previous, next, informed) {
+    if (!previous.text) return;
+    const changed = (isTodoActive(next) || Array.isArray(informed)) && !sameTodoPlan(previous, next);
+    if (!Array.isArray(informed)) {
+        if (changed) delete next.viewerPlans;
+        return;
     }
+    const notified = new Set(informed.filter(person).map(trim));
+    const plans = { ...previous.viewerPlans };
+    if (changed) {
+        for (const id of planPeople(previous)) {
+            if (!notified.has(id) && !Object.hasOwn(plans, id)) plans[id] = planSnapshot(previous);
+        }
+    }
+    for (const id of notified) delete plans[id];
+    if (Object.keys(plans).length) next.viewerPlans = plans;
+    else delete next.viewerPlans;
 }
 
 function updateTodo(previous, item, round, raw) {
     const next = { ...previous, ...item, id: previous.id };
-    for (const key of PEOPLE) {
+    for (const key of ['participantIds', 'awareIds']) {
         if (previous[key] && item[key]) next[key] = [...new Set([...previous[key], ...item[key]])];
     }
     if (previous.sourceRound !== undefined) next.sourceRound = previous.sourceRound;
+    if (!item.statusAwareIds || isTodoActive(item)) delete next.statusAwareIds;
     if (raw.permanent === false || item.kind === 'task' || item.due) delete next.permanent;
     if (next.permanent) delete next.due;
     if (relativeDate(next) !== relativeDate(previous)) delete next.timeBase;
     if (raw.status === 'pending' || item.completed || item.status || previous.inferred) {
         changeStatus(next, todoStatus(item), round || item.completedRound, item.completedBy || 'model');
-        retainSharedPlan(previous, next);
+        // 有明确改期通知时，同轮结算也只按改期名单更新各人所见。
+        if (!Array.isArray(raw.planAwareIds)) retainSharedPlan(previous, next);
     }
+    // 旧协议把仅部分获知的改期也写在 statusAwareIds，不能挪用到下次结算。
+    updateViewerPlans(previous, next, raw.planAwareIds ?? (isTodoActive(next) ? item.statusAwareIds : undefined));
     return next;
 }
 
@@ -369,7 +444,7 @@ function mergeItems(previous, incoming, round, incremental) {
     }
     for (const todo of previous) index(todo);
     for (const raw of incoming) {
-        const item = normalizeItem(raw);
+        const item = normalizeItem(raw, true);
         if (!item || raw.status === 'expired') continue;
         let match = byId.get(item.id);
         if (match && !isTodoActive(match)) {
@@ -377,10 +452,11 @@ function mergeItems(previous, incoming, round, incremental) {
             const correction = match.inferred && (item.completed || item.status || raw.status === 'pending' || rescheduled);
             if (!correction) {
                 // 通知其余当事人不等于重新结算。复制旧快照也不能刷新手动完成的轮次。
-                if (match.statusAwareIds && item.statusAwareIds && (!item.ownerId || item.ownerId === match.ownerId)
-                    && (!raw.status || todoStatus(match) === raw.status)) {
+                if (item.ownerId && item.ownerId !== match.ownerId) continue;
+                if (match.statusAwareIds && item.statusAwareIds && (!raw.status || todoStatus(match) === raw.status)) {
                     match.statusAwareIds = [...new Set([...match.statusAwareIds, ...item.statusAwareIds])];
                 }
+                updateViewerPlans(match, match, raw.planAwareIds);
                 continue;
             }
         }
@@ -463,14 +539,16 @@ export function applyTodoChanges(previous, patch, roundNumber = 0) {
                 && (!changes.has(item.id) || changes.get(item.id) === item.status)))
                 && !item.completed && !item.done && !item.completedRound && !item.completedBy && !item.inferred && !item.manual, 'todosAdd');
         }
-        validateTodo(item);
+        validateTodo(item, { fromModel: true });
+        // 合并前先区分结算和普通改期，避免把同轮结算的知情人当作改期通知。
+        if (changes.has(item.id)) item = { ...item, status: changes.get(item.id) };
         additions.push(item);
     }
     const result = mergeItems(todos, additions, round, true);
     // 选择器针对变更前的账本解析，不会因同轮改写文案而命中新项。
     for (const todo of result) {
         const status = changes.get(todo.id);
-        if (status) {
+        if (status && (isTodoActive(todo) || todo.inferred)) {
             changeStatus(todo, status, round);
             retainSharedPlan(byId.get(todo.id), todo);
         }

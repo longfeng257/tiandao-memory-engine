@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { archiveEditFields, archiveRecordKey, changeArchiveRecord, locateArchiveRecord } from '../archive-records.js';
 import { buildCharacterPlans } from '../character-plans.js';
 import { applyTodoChanges, canCheckTodo, editTodo, expireTodosByStoryTime, isTodoActive, isTodoOverdue,
-    mergeTodoList, normalizeTodoList, setTodoCompletion, todoForViewer, todoStatus, validateTodo } from '../todo-memory.js';
+    mergeTodoList, normalizeTodoList, sameTodoPlan, setTodoCompletion, todoForViewer, todoStatus, validateTodo } from '../todo-memory.js';
 import { applyStateChanges, buildInjectedMemoryPrompt, createEmptyMemoryData, getStateLedgerAtMessage,
     mergeStateLedger, recordStateLedger, rollbackLiveState, stampLatestL0StateSnapshot } from '../memory-engine.js';
 import { createMemoryBackup, parseMemoryBackup } from '../memory-backup.js';
@@ -234,6 +234,195 @@ test('部分人获知取消时，返回的结算文案和日期不能替换共�
             assert.match(text, /第6天/);
             assert.doesNotMatch(text, /取消|第2天/);
         }
+    }
+});
+
+test('全量与增量按唯一别名投递改期通知，重放和补通知不改变相对日期的起点', () => {
+    for (const full of [true, false]) {
+        const write = (ledger, item, round) => full
+            ? mergeStateLedger(ledger, { time: '第' + round + '天', todosAndPromises: [item] }, round)
+            : update(ledger, { time: '第' + round + '天', todosAdd: [item] }, round);
+        const first = write({ characters }, meeting, 1);
+        const movement = { id: meeting.id, text: meeting.text, time: '明天 16:00', planAwareIds: ['沈掌柜'] };
+        const second = write(first, movement, 2);
+        const repeat = write(second, movement, 3);
+        const [item] = repeat.todosAndPromises;
+        assert.equal(item.planAwareIds, undefined);
+        assert.equal(todoForViewer(item, '沈知微').time, movement.time);
+        assert.equal(todoForViewer(item, '沈知微').timeBase, '第2天');
+        assert.equal(todoForViewer(item, '小满').timeBase, '第1天');
+        const [last] = write(repeat, { id: meeting.id, text: meeting.text, planAwareIds: ['小满'] }, 4).todosAndPromises;
+        assert.equal(todoForViewer(last, '小满').timeBase, '第2天');
+        assert.equal(todoForViewer(last, '阿宁').timeBase, '第1天');
+    }
+});
+
+test('改期仅对已通知者可见，连续改期分别保留每人最后获知版本', () => {
+    const original = { ...promise, ownerId: '小满', participantIds: ['阿宁'], awareIds: ['沈知微'],
+        time: '第5天 20:00', due: '第5天闭园前' };
+    let rows = applyTodoChanges([], { todosAdd: [original] }, 1);
+    rows = applyTodoChanges(rows, { todosAdd: [{ id: original.id, time: '第6天 20:00', due: '第6天闭园前',
+        planAwareIds: ['小满'] }] }, 2);
+    assert.deepEqual(['小满', '阿宁', '沈知微'].map(id => todoForViewer(rows[0], id).time),
+        ['第6天 20:00', '第5天 20:00', '第5天 20:00']);
+
+    rows = applyTodoChanges(rows, { todosAdd: [{ id: original.id, time: '第7天 20:00', due: '第7天闭园前',
+        planAwareIds: ['阿宁'] }] }, 3);
+    assert.deepEqual(['小满', '阿宁', '沈知微'].map(id => todoForViewer(rows[0], id).time),
+        ['第6天 20:00', '第7天 20:00', '第5天 20:00']);
+    assert.equal(rows[0].time, '第7天 20:00');
+    assert.deepEqual(todoForViewer(rows[0], '沈知微').due, '第5天闭园前');
+});
+
+test('补通知清除对应人物的旧安排快照，其他人物仍只见旧版本且归档 UI 使用个人版本', () => {
+    const original = { ...promise, ownerId: '小满', participantIds: ['阿宁'] };
+    let [row] = applyTodoChanges([], { todosAdd: [original] }, 1);
+    [row] = applyTodoChanges([row], { todosAdd: [{ id: row.id, time: '第6天 20:00', planAwareIds: ['小满'] }] }, 2);
+    [row] = applyTodoChanges([row], { todosAdd: [{ id: row.id, planAwareIds: ['阿宁'] }] }, 3);
+    assert.equal(todoForViewer(row, '小满').time, '第6天 20:00');
+    assert.equal(todoForViewer(row, '阿宁').time, '第6天 20:00');
+    assert.equal(row.time, '第6天 20:00');
+
+    [row] = applyTodoChanges([row], { todosAdd: [{ id: row.id, time: '第8天 20:00', planAwareIds: ['小满'] }] }, 4);
+    const shown = buildCharacterPlans([row], characters, '阿宁', false, 4, {
+        actions(field, record) {
+            assert.equal(record.viewerId, '阿宁');
+            assert.equal(archiveRecordKey('plans', field, record), archiveRecordKey('plans', field, { note: row }));
+            return '<button>编辑' + record.note.time + '</button>';
+        },
+    });
+    assert.match(shown.tasks, /第6天 20:00/);
+    assert.match(shown.tasks, /编辑第6天 20:00/);
+    assert.doesNotMatch(shown.tasks, /第8天 20:00/);
+    assert.equal(todoForViewer(row, '小满').time, '第8天 20:00');
+    assert.equal(todoForViewer(row, '阿宁').time, '第6天 20:00');
+});
+
+test('部分改期后部分获知结算不泄露新日程，重复结算与备份往返保留各自版本', () => {
+    const original = { ...promise, ownerId: '小满', participantIds: ['阿宁'], awareIds: ['沈知微'],
+        time: '第5天 20:00', due: '第5天闭园前' };
+    let ledger = update({ characters }, { todosAdd: [original] }, 1);
+    ledger = update(ledger, { todosAdd: [{ id: original.id, time: '第6天 20:00', due: '第6天闭园前',
+        planAwareIds: ['小满'] }] }, 2);
+    ledger = update(ledger, { todosAdd: [{ id: original.id, status: 'cancelled', statusAwareIds: ['小满'] }] }, 3);
+    assert.deepEqual(['小满', '阿宁', '沈知微'].map(id => todoForViewer(ledger.todosAndPromises[0], id).time),
+        ['第6天 20:00', '第5天 20:00', '第5天 20:00']);
+    assert.deepEqual(['小满', '阿宁', '沈知微'].map(id => todoStatus(todoForViewer(ledger.todosAndPromises[0], id))),
+        ['cancelled', 'pending', 'pending']);
+    const repeated = update(ledger, { todosAdd: [{ id: original.id, status: 'cancelled', statusAwareIds: ['小满'] }] }, 4);
+    assert.deepEqual(repeated.todosAndPromises[0].viewerPlans, ledger.todosAndPromises[0].viewerPlans);
+    const restored = reload({ ...createEmptyMemoryData(), stateLedger: repeated });
+    assert.deepEqual(['小满', '阿宁', '沈知微'].map(id => todoForViewer(restored.stateLedger.todosAndPromises[0], id).time),
+        ['第6天 20:00', '第5天 20:00', '第5天 20:00']);
+});
+
+test('同轮改期和结算各用自己的通知名单，全员获知结算也不能透出新约定', () => {
+    const initial = { characters, todosAndPromises: [meeting] };
+    const revised = { id: meeting.id, text: '北门集合', time: '第6天 10:00', planAwareIds: ['沈知微'] };
+    for (const everyone of [false, true]) {
+        const item = everyone ? revised : { ...revised, statusAwareIds: ['小满'] };
+        const closed = { ...item, status: 'cancelled' };
+        for (const ledger of [
+            update(initial, { todosAdd: [closed] }, 2),
+            update(initial, { todosAdd: [item], todosCancel: [item.id] }, 2),
+            mergeStateLedger(initial, { todosAndPromises: [closed] }, 2),
+        ]) {
+            const [row] = ledger.todosAndPromises;
+            const versions = ['沈知微', '小满', '阿宁'].map(id => todoForViewer(row, id));
+            assert.deepEqual(versions.map(todo => todo.text), [revised.text, meeting.text, meeting.text]);
+            assert.deepEqual(versions.map(todo => todo.time), [revised.time, meeting.time, meeting.time]);
+            assert.deepEqual(versions.map(todoStatus), everyone
+                ? ['cancelled', 'cancelled', 'cancelled'] : ['pending', 'cancelled', 'pending']);
+        }
+    }
+});
+
+test('完整和增量兼容旧版改期知情字段，文本、相对日期和期限按各人所知显示', () => {
+    const changed = { id: meeting.id, text: '港口茶舍例会', time: '明天 14:00', due: '第6天', status: 'pending',
+        statusAwareIds: ['沈知微'] };
+    for (const full of [false, true]) {
+        const advance = (before, round, time, item) => full
+            ? mergeStateLedger(before, { time, todosAndPromises: [item] }, round)
+            : update(before, { time, todosAdd: [item] }, round);
+        const first = advance({ characters }, 1, '第1天', meeting);
+        const revised = advance(first, 2, '第2天', changed);
+        const [record] = revised.todosAndPromises;
+        const old = todoForViewer(record, '小满');
+        const current = todoForViewer(record, '沈知微');
+        assert.ok(sameTodoPlan(old, first.todosAndPromises[0]));
+        assert.ok(sameTodoPlan(current, record));
+        assert.equal(current.timeBase, '第2天');
+        assert.equal(old.timeBase, '第1天');
+        assert.equal(record.statusAwareIds, undefined);
+        assert.equal(record.planAwareIds, undefined);
+        assert.doesNotMatch(JSON.stringify([old, current]), /viewerPlans/);
+        assert.throws(() => setTodoCompletion(record, true, 3, '小满'), /请刷新/);
+        assert.ok(setTodoCompletion(record, true, 3, '沈知微').completed);
+        assert.throws(() => editTodo(old, { text: '覆盖' }, 3), /请刷新/);
+        const prompt = name => buildInjectedMemoryPrompt({ stateLedger: revised }, [], '沈知微', { roleplayNames: [name] });
+        for (const content of [prompt('小满'), prompt('阿宁'), plan([record]).quickTasks, plan([record]).tasks]) {
+            assert.match(content, /商会普通周例会/);
+            assert.match(content, /09:00/);
+            assert.doesNotMatch(content, /港口|14:00|第6天/);
+        }
+        assert.match(prompt('沈知微'), /港口茶舍例会/);
+        const together = (...roleplayNames) => buildInjectedMemoryPrompt({ stateLedger: revised }, [], '沈知微', { roleplayNames });
+        assert.match(together('小满', '阿宁'), /商会普通周例会/);
+        assert.doesNotMatch(together('小满', '沈知微'), /商会普通周例会|港口茶舍例会/);
+        assert.deepEqual(advance(revised, 3, '第3天', changed).todosAndPromises, revised.todosAndPromises);
+        const replay = { ...changed };
+        delete replay.statusAwareIds;
+        assert.deepEqual(advance(revised, 3, '第3天', replay).todosAndPromises, revised.todosAndPromises);
+        const [all] = advance(revised, 4, '第3天', { ...replay, text: '全员改在北门集合', time: '第9天' }).todosAndPromises;
+        assert.equal(all.viewerPlans, undefined);
+        assert.equal(todoForViewer(all, '小满').text, '全员改在北门集合');
+    }
+});
+
+test('获知安排和收到结算独立，重复通知不会恢复已结算项，回滚保留各人的版本', () => {
+    for (const status of ['completed', 'cancelled', 'missed']) {
+        const memory = createEmptyMemoryData();
+        memory.stateLedger.characters = structuredClone(characters);
+        save(memory, 1, { todosAdd: [meeting] });
+        save(memory, 2, { todosAdd: [{ id: meeting.id, text: '码头见面', planAwareIds: ['沈知微'] }] });
+        const notify = { id: meeting.id, status, statusAwareIds: ['小满'] };
+        save(memory, 3, { todosAdd: [notify] });
+        const stored = reload(memory);
+        const [closed] = stored.stateLedger.todosAndPromises;
+        assert.equal(todoStatus(todoForViewer(closed, '沈知微')), 'pending');
+        assert.equal(todoStatus(todoForViewer(closed, '小满')), status);
+        assert.equal(todoForViewer(closed, '小满').text, meeting.text);
+        assert.equal(todoForViewer(closed, '沈知微').text, '码头见面');
+        const followUp = { id: meeting.id, planAwareIds: ['小满'] };
+        save(stored, 4, { todosAdd: [followUp, notify, followUp] });
+        const [notified] = stored.stateLedger.todosAndPromises;
+        assert.equal(todoStatus(notified), status);
+        assert.equal(notified.completedRound, closed.completedRound);
+        assert.equal(todoForViewer(notified, '小满').text, '码头见面');
+        assert.equal(todoForViewer(notified, '阿宁').text, meeting.text);
+        assert.equal(todoStatus(todoForViewer(notified, '阿宁')), 'pending');
+        const restored = reload(stored);
+        assert.ok(rollbackLiveState(restored, 6));
+        assert.deepEqual(restored.stateLedger.todosAndPromises, [closed]);
+        assert.ok(rollbackLiveState(restored, 4));
+        const [pending] = restored.stateLedger.todosAndPromises;
+        assert.equal(todoStatus(pending), 'pending');
+        assert.equal(todoForViewer(pending, '小满').text, meeting.text);
+        assert.equal(todoForViewer(pending, '沈知微').text, '码头见面');
+    }
+});
+
+test('个人旧安排仅从存档读取，模型不能伪造，旧版本也不能嵌套状态或其他人的安排', () => {
+    const fake = { ...meeting, viewerPlans: { 小满: { text: '伪造的旧版本' } } };
+    assert.throws(() => applyTodoChanges([meeting], { todosAdd: [fake] }, 2), /viewerPlans/);
+    assert.throws(() => validateTodo(fake, { fromModel: true }), /viewerPlans/);
+    assert.equal(mergeTodoList([meeting], [fake], 2)[0].viewerPlans, undefined);
+    for (const invalid of [{ 小满: { text: '旧版本', completed: true } }, { 小满: fake },
+        { 丁: { text: '旧版本' } }, { 小满: { text: '旧版本', time: 123 } }]) {
+        assert.throws(() => validateTodo({ ...meeting, viewerPlans: invalid }), /待办/);
+    }
+    for (const invalid of ['小满', ['__proto__'], [null]]) {
+        assert.throws(() => applyTodoChanges([meeting], { todosAdd: [{ id: meeting.id, planAwareIds: invalid }] }, 2), /planAwareIds/);
     }
 });
 

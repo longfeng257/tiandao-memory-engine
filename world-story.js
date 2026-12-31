@@ -1,6 +1,6 @@
 import { characterDisplayName, characterNameIndex, normalizeGrowth } from './character-memory.js';
 import { growthSource, isPublicGrowth } from './growth-continuity.js';
-import { isTodoActive, isTodoInvolved, isTodoKnown, normalizeTodoList } from './todo-memory.js';
+import { isTodoActive, isTodoInvolved, normalizeTodoList, sameTodoPlan, todoForViewer } from './todo-memory.js';
 import { matchScenePlace } from './place-memory.js';
 import { resolvePlace } from './place-identity.js';
 import { publicEvidenceText } from './evidence-view.js';
@@ -387,9 +387,7 @@ export function worldStoryBaseline(characters = {}, factions = [], {
     const viewerKey = viewer ? characterNameIndex(characters).get(fold(viewer)) : '';
     const dated = todo => compareStoryTime(todo?.due, storyTime) !== 'incomparable';
     const deadlineOrder = (a, b) => Number(dated(b)) - Number(dated(a)) || (compareTime(a?.due, b?.due) ?? 0);
-    const todos = normalizeTodoList(todosAndPromises).filter(todo => isTodoActive(todo)
-        && (!publicOnly || (viewerKey && isTodoKnown(todo, viewerKey))))
-        .sort(deadlineOrder);
+    const todos = normalizeTodoList(todosAndPromises);
     // Observable effects do not authorize the underlying goal, motive or
     // constraints, including those inherited from a previously hidden record.
     const goals = new Map();
@@ -419,7 +417,17 @@ export function worldStoryBaseline(characters = {}, factions = [], {
         if (person.statusAndAction && Number.isSafeInteger(info.actionRound) && info.actionRound > 0) person.actionRound = info.actionRound;
         if (Number.isInteger(info.lastSeenRound) && info.lastSeenRound > 0) person.lastSeenRound = info.lastSeenRound;
         if (goals.has(name)) person.goals = goals.get(name);
-        const ownTodos = todos.filter(todo => isTodoInvolved(todo, name)).slice(0, 3).map(todo => ({
+        // 先还原当事人收到的安排再排序，未送达的改期和结算不能改变其行动优先级。
+        const ownTodos = todos.flatMap(record => {
+            if (!isTodoInvolved(record, name)) return [];
+            const todo = todoForViewer(record, name);
+            if (!isTodoActive(todo)) return [];
+            if (publicOnly) {
+                const visible = todoForViewer(record, viewerKey);
+                if (!isTodoActive(visible) || !sameTodoPlan(todo, visible)) return [];
+            }
+            return [todo];
+        }).sort(deadlineOrder).slice(0, 3).map(todo => ({
             text: todo.text.slice(0, 120), ...(usable(todo.due) ? { due: todo.due.slice(0, 80) } : {}),
         }));
         if (ownTodos.length) person.todos = ownTodos;

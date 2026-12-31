@@ -14,7 +14,7 @@ const settings = { ...DEFAULT_SETTINGS, apiUrl: 'https://example.invalid/v1', ap
     enableRetrieval: false, useEmbeddingApi: false, summaryRetryCount: 0 };
 const companion = { importance: 'supporting', importanceReason: '接下来持续同行，负责保管信件' };
 const initial = () => mergeStateLedger({}, { characters: {
-    林舟: { ...companion, aliases: ['阿舟'], wear: '白衬衫、黑色长裤', bodyStatus: '手腕有勒痕；脚踝疼痛', statusAndAction: '整理信件', inventory: ['铜钥匙'] },
+    林舟: { ...companion, present: true, aliases: ['阿舟'], wear: '白衬衫、黑色长裤', bodyStatus: '手腕有勒痕；脚踝疼痛', statusAndAction: '整理信件', inventory: ['铜钥匙'] },
     许宁: { ...companion, wear: '蓝外套', bodyStatus: '手背有擦伤', statusAndAction: '在院中浇花' },
 } }, 1);
 const appearance = info => normalizeCharacterAppearance(info);

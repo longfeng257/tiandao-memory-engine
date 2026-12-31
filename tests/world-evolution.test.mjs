@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { buildPlaceAtlas } from '../place-memory.js';
+import { applyTodoChanges } from '../todo-memory.js';
 import { createEmptyMemoryData, DEFAULT_SETTINGS, recordStateLedger, summarizeSingleTurn } from '../memory-engine.js';
 import { compareTime, currentWorldThreads, normalizeWorldNotes, worldEvolutionDetails, worldExtractionRule,
     worldProgressForPrompt, worldStoryBaseline, worldStoryHints, worldStoryRecords } from '../world-story.js';
@@ -185,6 +186,40 @@ test('offstage baselines bound actionable goals and owned todos, and expose only
     assert.doesNotMatch(baseline, /未采用|未来|已达成|私信|无归属|冗长依据|evidence|history|未证实|暂态|内心/);
     assert.doesNotMatch(worldStoryBaseline(characters, [], { ...opts, includePersonality: false }), /personality/);
     assert.deepEqual({ characters, todosAndPromises, entries }, before);
+});
+
+test('支线按当事人所知筛选和排序，公开基准仅采用读者与当事人都收到的同版安排', () => {
+    const characters = { 舟: { present: false }, 绫: { present: false },
+        青: { present: true, canonicalName: '阿青' }, 岚: { present: true }, 客: { present: true } };
+    const initial = [{ id: 'boat', ownerId: '舟', participantIds: ['绫'], awareIds: ['青', '岚'],
+        text: '南码头取船', due: '第4天' },
+    ...[5, 6, 7].map(day => ({ text: '日常' + day, ownerId: '绫', due: '第' + day + '天' }))];
+    const revised = applyTodoChanges(initial, {
+        todosAdd: [{ id: 'boat', text: '改去北岸', due: '第9天', planAwareIds: ['舟', '岚'] }],
+    }, 2);
+    const plans = (todosAndPromises, viewer) => {
+        const baseline = worldStoryBaseline(characters, [], { todosAndPromises, storyTime: '第3天',
+            viewer, publicOnly: viewer !== undefined });
+        assert.doesNotMatch(baseline, /viewerPlans|statusAwareIds|planAwareIds/);
+        return Object.fromEntries(JSON.parse(baseline.split('\n').at(-1)).offstage.map(({ name, todos }) => [name, todos]));
+    };
+    const old = { text: '南码头取船', due: '第4天' }, current = { text: '改去北岸', due: '第9天' };
+    const expected = [old, { text: '日常5', due: '第5天' }, { text: '日常6', due: '第6天' }];
+    const before = structuredClone(revised);
+    assert.deepEqual(plans(revised), { 绫: expected, 舟: [current] });
+    assert.deepEqual(plans(revised, '阿青'), { 绫: [old] });
+    assert.deepEqual(plans(revised, '岚'), { 舟: [current] });
+    for (const viewer of ['客', '', '未知']) assert.deepEqual(plans(revised, viewer), {});
+    const cancelled = applyTodoChanges(revised, {
+        todosAdd: [{ id: 'boat', status: 'cancelled', statusAwareIds: ['舟'] }],
+    }, 3);
+    assert.deepEqual(plans(cancelled), { 舟: undefined, 绫: expected });
+    assert.deepEqual(plans(cancelled, '阿青'), { 绫: [old] });
+    assert.deepEqual(plans(cancelled, '岚'), {});
+    const notified = applyTodoChanges(cancelled, { todosAdd: [{ id: 'boat', planAwareIds: ['绫'] }] }, 4);
+    assert.deepEqual(plans(notified, '岚'), { 绫: [current] });
+    assert.deepEqual(plans(notified, '阿青'), {});
+    assert.deepEqual(revised, before);
 });
 
 test('a near deadline on the last card outranks distant tasks across bounded offstage rosters', () => {

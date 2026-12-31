@@ -7,7 +7,7 @@ import { buildLedgerOverview } from '../ledger-overview.js';
 import { characterExperiences } from '../character-events.js';
 import { characterKnowledge } from '../character-memory.js';
 import { buildCharacterPlans } from '../character-plans.js';
-import { canCheckTodo, setTodoCompletion, todoForViewer, todoStatus } from '../todo-memory.js';
+import { canCheckTodo, sameTodoPlan, setTodoCompletion, todoForViewer, todoStatus } from '../todo-memory.js';
 import * as characterArchiveView from '../character-archive.js';
 import * as facts from '../long-term-memory.js';
 import * as places from '../place-memory.js';
@@ -51,7 +51,7 @@ function harness(count = 2) {
     const nodes = new Map();
     const scope = vm.createContext({ ...engine, ...facts, ...places, ...relationships, ...world, ...vectors, ...history, ...recovery, ...persistence, ...roleplayContext, ...archiveIndexCache, ...archiveRecords, ...liveArchive, ...evidence, paginateArchive,
         renderNarrativeView, normalizeNarrativeNotes, buildLedgerOverview, ...characterArchiveView, characterExperiences, characterKnowledge, buildCharacterPlans,
-        canCheckTodo, setTodoCompletion, todoForViewer, todoStatus, ...placeArchiveView,
+        canCheckTodo, sameTodoPlan, setTodoCompletion, todoForViewer, todoStatus, ...placeArchiveView,
         createSummaryTaskGate, createDebouncedTask, createPromptTextReader, isSubstantiveStoryText, AbortController, structuredClone, setTimeout, clearTimeout, console,
         document: { getElementById: id => nodes.get(id) }, window: {}, SillyTavern: { getContext: () => current },
         confirm: text => { confirmations.push(text); return true; },
@@ -91,7 +91,7 @@ function harness(count = 2) {
         globalThis.api = { getChatMemory, getPlanningMemory, overwriteMemoryData, saveChatMemory, refreshPromptInjection, showStatus,
             runFactVectorSync, scheduleFactVectorSync, extractHistoryFacts, retryPendingSummarySave, getPendingSummarySave,
             resummarizeRoundInPlace, requestSummaryTaskStop, renderLongTermFacts, bindLongTermFactsUI,
-            changeLongTermFact, registerMemoryEvents, memoryOperationBusy, bindSettingsUI, renderPlaceArchive, saveArchiveRecord, bindArchiveRecordUI,
+            changeLongTermFact, registerMemoryEvents, memoryOperationBusy, bindSettingsUI, renderPlaceArchive, saveArchiveRecord, bindArchiveRecordUI, archiveRecordActions,
             renderNarrativeArchive, renderFactionArchive, renderCharacterArchive, renderWorldStory, changeWorldDecision, processSingleAiTurn, buildLedgerHtml,
             pendingSaveCount: () => pendingSummarySaves.size + pendingStateSaves.size,
             confirm() { const ctx = getSTContext(); confirmedMemories.set(ctx.chatMetadata, clonePlainData(ctx.chatMetadata.tiandao_memory)); },
@@ -463,6 +463,32 @@ test('短时结果提示消失时一并清除标题和朗读区，后续错误�
     assert.equal(announcement.textContent, '');
 });
 
+test('人物时间线和人物卡按本人已知安排检查编辑与删除，旧视角不打开编辑框或显示新内容', async () => {
+    const h = harness(), memory = h.current().chatMetadata.tiandao_memory, listeners = new Map();
+    h.nodes.set('tiandao_tab_archive_content', { addEventListener(type, listener) { listeners.set(type, listener); } });
+    h.api.bindArchiveRecordUI();
+    const viewerId = '旅人';
+    memory.stateLedger = engine.applyStateChanges({ characters: { 旅人: {}, 守卫: {} }, todosAndPromises: [
+        { id: 'meet', ownerId: '守卫', participantIds: [viewerId], text: '码头会合' },
+    ] }, { version: 1, baseRound: 1, changes: { todosAdd: [{ id: 'meet', text: '桥头会合', planAwareIds: ['守卫'] }] } }, 2);
+    const [sourceNote] = memory.stateLedger.todosAndPromises;
+    const note = todoForViewer(sourceNote, viewerId);
+    const html = h.api.archiveRecordActions('todo', { note, sourceNote, viewerId });
+    assert.match(html, /data-todo-viewer="旅人"/);
+    assert.doesNotMatch(html, /桥头/);
+    const archiveKey = html.match(/data-archive-key="([^"]+)"/)[1];
+    for (const timeline of [true, false]) for (const action of ['edit', 'delete']) {
+        const row = { dataset: { archiveField: 'todo', archiveKey, todoViewer: timeline ? viewerId : '' }, querySelector: () => null };
+        const button = { dataset: { archiveAction: action }, closest: selector => selector === '[data-archive-key]'
+            ? row : timeline ? null : { dataset: { ledgerCard: viewerId } } };
+        await listeners.get('click')({ target: { closest: () => button } });
+        assert.match(h.status.at(-1), /无法从当前视角修改/);
+        assert.doesNotMatch(h.status.at(-1), /桥头/);
+    }
+    assert.deepEqual(h.confirmations, []);
+    assert.equal(memory.stateLedger.todosAndPromises[0].text, '桥头会合');
+});
+
 test('档案委托点击覆盖编辑取消、校验、删除确认与保存失败重试', async () => {
     const h = harness(1), memory = h.current().chatMetadata.tiandao_memory, listeners = new Map();
     h.nodes.set('tiandao_tab_archive_content', { addEventListener(type, listener) { listeners.set(type, listener); } });
@@ -802,6 +828,34 @@ test('character cards show projected relationship state without original evidenc
     assert.doesNotMatch(html, /data-ledger-jump="沈舟"/);
     assert.doesNotMatch(html, /阿绫当众信任沈舟|私下戒备沈舟|触发依据|约定以铜印为凭/);
     assert.doesNotMatch(html, /约定以铜印为凭/);
+});
+
+test('关系页同一变化只展示一次，关系与成长按钮分别操作原记录', async () => {
+    const h = harness(1), memory = h.current().chatMetadata.tiandao_memory;
+    h.settings.relationshipMemory = true;
+    const state = '愿意让沈舟保管账册';
+    memory.stateLedger.characters.阿绫 = { canonicalName: '阿绫', importance: 'core', growth: [
+        { dimension: 'relationship', target: '沈舟', key: '信任', state, sourceRound: 1 }] };
+    memory.archivePool = [{ id: 'e1', level: 0, text: '阿绫委托沈舟。', roundRange: '1', startMessageId: 0, endMessageId: 1,
+        relationNotes: [{ from: '阿绫', to: '沈舟', fromKey: '阿绫', toKey: '沈舟', kind: 'attitude', topic: '信任',
+            state, status: 'active', visibility: 'limited', knownBy: [] }] }];
+    memory.levels[0] = structuredClone(memory.archivePool);
+    const card = () => {
+        const data = h.api.getChatMemory();
+        const relations = relationships.buildRelationshipIndex(data.archivePool, data.stateLedger.characters, { includeGrowth: true });
+        return h.api.buildLedgerHtml(data, undefined, { view: 'characters', relations });
+    };
+    const html = card();
+    assert.equal(html.split(state).length, 2);
+    const relation = html.match(/data-archive-field="relationNotes" data-archive-key="([^"]+)">\s*<small>关系<\/small>/)?.[1];
+    const growth = html.match(/data-archive-field="growth" data-archive-key="([^"]+)">\s*<small>成长<\/small>/)?.[1];
+    assert.ok(relation && growth && relation !== growth);
+    await h.api.saveArchiveRecord('growth', growth, { state: '只在离城时委托保管' });
+    assert.equal(memory.archivePool[0].relationNotes[0].state, state);
+    assert.match(card(), /只在离城时委托保管/);
+    await h.api.saveArchiveRecord('relationNotes', relation, null);
+    assert.doesNotMatch(card(), /愿意让沈舟保管账册|data-archive-field="relationNotes"/);
+    assert.equal(memory.stateLedger.characters.阿绫.growth[0].state, '只在离城时委托保管');
 });
 
 test('unconfirmed identity aliases cannot activate relationship recall', async () => {

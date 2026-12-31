@@ -101,6 +101,63 @@ test('new model extraction rejects debt and promise while legacy records remain 
     assert.deepEqual(projectRelationships(index, '阿绫'), []);
 });
 
+test('同一私下态度与关系成长只显示一次，保留各自的来源、变化历程与知情范围', () => {
+    const trust = { ...summary(friend, '准许对方保管账本'), visibility: 'limited', topic: '信任', knownBy: ['小满'],
+        time: '三月十日', place: '码头' };
+    const before = { state: '仍须再次核对', sourceRound: 2 };
+    const growth = { dimension: 'relationship', key: trust.topic, target: '沈先生', state: trust.state,
+        sourceRound: 4, history: [before, { state: '仅委托小额运费', sourceRound: 3 }], time: trust.time, place: trust.place };
+    const people = { ...characters, 阿绫: { ...characters.阿绫, growth: [growth] } };
+    const archive = [entry(1, { ...trust, time: '', place: '', state: '仍有戒备' }),
+        entry(2, { ...trust, time: '', place: '', state: before.state }), { ...entry(5, trust), roundRange: '4-5' }];
+    const index = buildRelationshipIndex(archive, people, { includeGrowth: true });
+    const view = includeRecords => projectRelationships(index, '阿绫', { includeRecords })[0].private;
+    const [row] = view(true);
+    assert.equal(view(true).length, 1);
+    assert.deepEqual(row.states.map(s => s.text), ['仍有戒备', before.state, '仅委托小额运费', trust.state]);
+    assert.deepEqual(row.audience, { visibility: 'limited', knownBy: ['小满'] });
+    assert.equal(row.states[1].growthRecord.point, before);
+    assert.equal(row.states[2].record.point, growth.history[1]);
+    assert.equal(row.states.at(-1).record.note, trust);
+    assert.equal(row.states.at(-1).growthRecord.point, growth);
+    assert.deepEqual(view(false)[0].states.map(s => s.text), row.states.map(s => s.text));
+    assert.ok(view(false)[0].states.every(s => !s.record && !s.growthRecord));
+    assert.deepEqual(outgoingRelationships(index, '阿绫').map(edge => edge.history.length), [3, 3]);
+    assert.deepEqual(recallRelationships(index, '沈舟', { viewerIds: ['小满'] }).map(h => h.note.state), [trust.state]);
+    assert.deepEqual(recallRelationships(index, '沈舟', { viewerIds: ['沈舟'] }), []);
+});
+
+test('关系投影不混合公开、反向、不同事件与不同内容，关系成长的保留意见仍可见', () => {
+    const trust = { ...summary(friend, '愿意托付账本'), visibility: 'limited', topic: '信任', time: '三月十日', place: '码头' };
+    const growth = { dimension: 'relationship', key: trust.topic, target: trust.to, state: trust.state, sourceRound: 2,
+        time: trust.time, place: trust.place };
+    const view = (change = {}, point = {}) => {
+        const people = { ...characters, 阿绫: { ...characters.阿绫, growth: [{ ...growth, ...point }] } };
+        const index = buildRelationshipIndex([entry(2, { ...trust, ...change })], people, { includeGrowth: true });
+        return projectRelationships(index, '阿绫')[0];
+    };
+    const both = view({ visibility: 'public' });
+    assert.equal(both.public.length, 1);
+    assert.equal(both.private.length, 1);
+    for (const change of [{ topic: '交往' }, { state: '尚不信任' }, { status: 'ended' }, { place: '仓库' },
+        { time: '三月十一日' }, { kind: 'family' }]) assert.equal(view(change).private.length, 2);
+    assert.equal(view({}, { sourceRound: 3 }).private.length, 2);
+    assert.equal(view({}, { residue: '仍会复查' }).private.length, 2);
+    assert.equal(view({}, { sourceRound: 0 }).private.length, 1);
+    const reverse = view({ from: '沈舟', to: '阿绫', fromKey: '沈舟', toKey: '阿绫' });
+    assert.deepEqual(reverse.private.map(row => row.kind), ['growth']);
+});
+
+test('不同人物的母亲使用各自的稳定称谓，旧档中的泛称不能成为隐式匹配依据', () => {
+    const family = { ...summary(friend, '母女'), kind: 'family', topic: '亲属' };
+    const people = { ...characters, 母亲: {}, 阿绫的母亲: {}, 沈舟的母亲: {} };
+    const notes = normalizeRelationNotes([{ ...family, to: '母亲' }, { ...family, to: '阿绫的母亲' },
+        { ...family, from: '沈舟', to: '沈舟的母亲' }], { characters: people, fromModel: true });
+    assert.deepEqual(notes.map(n => [n.fromKey, n.toKey]), [['阿绫', '阿绫的母亲'], ['沈舟', '沈舟的母亲']]);
+    const named = { ...characters, 母亲: { canonicalName: '秦云', aliases: ['阿绫的母亲'] } };
+    assert.equal(normalizeRelationNotes([{ ...family, to: '阿绫的母亲' }], { characters: named, fromModel: true })[0].toKey, '母亲');
+});
+
 test('both endpoints find directed debts with separate topics and complete change history', () => {
     const index = buildRelationshipIndex([entry(1, note(), note({ topic: '银钱' })), entry(3, note({ status: 'ended', evidence: '阿绫当众将铜印还给沈舟。' }))], characters);
     assert.equal(index.people.get('沈舟').edges.length, 2);
@@ -174,6 +231,7 @@ test('relationship extraction uses the same L0 request and drops obsolete quotes
     assert.ok(calls.every(call => {
         const prompt = call.messages[0].content;
         return prompt.includes('relationNotes') && prompt.includes('禁止自动复制反向关系')
+            && prompt.includes('本人知道且能唯一识别的称谓') && prompt.includes('不重复 relationship 成长')
             && prompt.includes('每个方向独立判断 visibility 和 knownBy');
     }));
 });

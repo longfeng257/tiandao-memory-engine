@@ -1003,7 +1003,8 @@ test('host background context injects bounded persona, card and activated world 
     });
     assert.equal(requests.length, 1);
     const [systemMsg, userMsg] = requests[0];
-    assert.match(systemMsg.content, /用户以具体角色参与剧情互动且对后续有持续作用时，也应纳入 characters 账本/);
+    assert.match(systemMsg.content, /实际参与并有持续作用的玩家角色也要收录/);
+    assert.match(systemMsg.content, /纯旁白、系统、导演、场外观察者不建档/);
     assert.match(systemMsg.content, /禁止写出“称主角为……”/);
     assert.match(systemMsg.content, /严格依照背景设定或剧情原文明示的性别/);
     assert.match(userMsg.content, /维安诺是男性异端审判官/);

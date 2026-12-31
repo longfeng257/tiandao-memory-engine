@@ -8,7 +8,7 @@ import { buildLedgerOverview } from '../ledger-overview.js';
 import { characterExperiences } from '../character-events.js';
 import { characterKnowledge } from '../character-memory.js';
 import { buildCharacterPlans } from '../character-plans.js';
-import { canCheckTodo, setTodoCompletion, todoForViewer, todoStatus } from '../todo-memory.js';
+import { canCheckTodo, sameTodoPlan, setTodoCompletion, todoForViewer, todoStatus } from '../todo-memory.js';
 import * as characterArchiveView from '../character-archive.js';
 import { bindMvuReader } from '../mvu-reader.js';
 import * as cleanup from '../memory-cleanup.js';
@@ -96,7 +96,7 @@ function harness({ renderTimeline = false, nativeSync = false, events = false } 
     installStorage(current);
     const scope = vm.createContext({
         buildLedgerOverview, ...characterArchiveView, bindMvuReader, characterExperiences, characterKnowledge, buildCharacterPlans,
-        canCheckTodo, setTodoCompletion, todoForViewer, todoStatus,
+        canCheckTodo, sameTodoPlan, setTodoCompletion, todoForViewer, todoStatus,
         ...cleanup, ...engine, ...recovery, ...history, ...hostPrompt, ...stateProtocol, ...hostPersistence, ...visibility, ...bridge, ...memoryBackup, ...longTermMemory, ...factVectors, ...roleplayContext, ...archiveIndexCache, ...archiveRecords, ...liveArchive, ...world, ...evidence, createSummaryTaskGate, createDebouncedTask,
         window: {}, SillyTavern: { getContext: () => current },
         document: { getElementById: id => nodes.get(id) || null },
@@ -2209,6 +2209,35 @@ test("a revealed name is displayed while card actions keep their stable storage 
  assert.match(html,/data-char-name="戴面具的引路人"/);
  assert.match(html,/data-char-toggle="戴面具的引路人"/);
  assert.match(html,/别名\/称号: 戴面具的引路人/);
+});
+
+test('人物名录按各自所见提示私下改期、取消和补通知，重复通知不再点亮', () => {
+    const h = harness(), memory = h.current().chatMetadata.tiandao_memory;
+    memory.stateLedger.characters.守卫 = { location: '城门', importance: 'supporting', importanceReason: '长期同行，负责护送旅人' };
+    function advance(roundNumber, patch) {
+        const ledger = engine.applyStateChanges(memory.stateLedger, { version: 1, baseRound: roundNumber - 1,
+            changes: { todosAdd: [{ id: 'meet', ...patch }] } }, roundNumber);
+        engine.recordStateLedger(memory, { roundNumber, endMessageId: roundNumber * 2 - 1 }, ledger);
+        const html = h.api.buildLedgerHtml(memory, undefined, { view: 'characters' });
+        return [...html.matchAll(/data-ledger-person="([^"]+)"[^>]*data-changed="true"/g)].map(match => match[1]);
+    }
+    advance(1, { text: '会合', time: '周三', ownerId: '守卫', participantIds: ['旅人'] });
+    assert.deepEqual(advance(2, { time: '周四', planAwareIds: ['守卫'] }), ['守卫']);
+    assert.deepEqual(advance(3, { planAwareIds: ['旅人'] }), ['旅人']);
+    assert.deepEqual(advance(4, { planAwareIds: ['旅人'] }), []);
+    assert.deepEqual(advance(5, { status: 'cancelled', statusAwareIds: ['守卫'] }), ['守卫']);
+    assert.deepEqual(advance(6, { status: 'cancelled', statusAwareIds: ['旅人'] }), ['旅人']);
+});
+
+test('从未收到改期通知的角色卡勾选旧安排，保留当前安排和知情范围', async () => {
+    const h = harness(), memory = h.current().chatMetadata.tiandao_memory;
+    const item = { id: 'rescheduled', text: '桥头会合', time: '周五', ownerId: '守卫', participantIds: ['旅人'],
+        viewerPlans: { 旅人: { text: '码头会合', time: '周三' } }, completed: false, completedRound: 0, completedBy: '' };
+    memory.stateLedger.todosAndPromises = [structuredClone(item)];
+    await h.api.updateTodoCompletion(item.id, true, '旅人');
+    assert.deepEqual(memory.stateLedger.todosAndPromises, [item]);
+    await h.api.updateTodoCompletion(item.id, true, '守卫');
+    assert.equal(memory.stateLedger.todosAndPromises[0].completed, true);
 });
 
 test('尚未收到取消消息的人勾选共享事项不会改写结果或知情范围', async () => {

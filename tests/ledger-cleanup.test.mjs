@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { scanLedgerCleanup, ledgerCleanupRequest, reviewLedgerCleanup } from '../ledger-cleanup.js';
 import { applyStateChanges } from '../memory-engine.js';
+import { todoForViewer } from '../todo-memory.js';
 
 const all = new Set(['items', 'characters', 'growth', 'todos']);
 const evidence = '林舟把铜钥匙交给阿宁。';
@@ -275,4 +276,80 @@ test('结算按唯一 ID 保留参与人和旧完成项，禁止重复 ID、复�
     assert.deepEqual(shared, { ...m.stateLedger.todosAndPromises[1], completed: true, completedBy: 'model', completedRound: 3 });
     m.stateLedger.todosAndPromises.push({ id: 'shared', text: '同 ID' });
     assert.deepEqual(review(m, [source(3, edit({ todosCancel: ['shared'] }))]).rows, []);
+});
+
+test('私下改期和逐人补通知按原 ID 预览，清理请求和预览不泄露个人旧安排', () => {
+    const m = fixture();
+    m.stateLedger.characters.小满 = {};
+    Object.assign(m.stateLedger.todosAndPromises[1], { time: '旧时间', awareIds: ['小满'] });
+    const scopes = new Set(['todos']);
+    const propose = patch => review(m, [source(3, edit({ todosAdd: [{ id: 'shared', ...patch }] }, '林舟改期，随后只通知了阿宁。'))], scopes);
+    const { rows, warnings } = propose({ text: '去书馆交还', time: '周五', planAwareIds: ['林舟'] });
+    assert.deepEqual(warnings, []);
+    assert.match(rows[0].after, /仍按旧安排 阿宁、小满/);
+    rows[0].apply(m);
+    const current = () => m.stateLedger.todosAndPromises[1];
+    assert.equal(todoForViewer(current(), '林舟').time, '周五');
+    assert.equal(todoForViewer(current(), '阿宁').text, '还书');
+    const request = ledgerCleanupRequest(m, scopes);
+    assert.match(request.instruction, /planAwareIds/);
+    assert.doesNotMatch(JSON.stringify(request), /viewerPlans|还书|旧时间/);
+    const [notice] = propose({ planAwareIds: ['阿宁'] }).rows;
+    assert.match(notice.before, /仍按旧安排 阿宁、小满/);
+    assert.match(notice.after, /仍按旧安排 小满/);
+    assert.doesNotMatch(JSON.stringify(notice), /viewerPlans|还书|旧时间/);
+    const stale = propose({ planAwareIds: ['小满'] }).rows[0];
+    notice.apply(m);
+    assert.throws(() => stale.apply(m), /冲突/);
+    assert.equal(todoForViewer(current(), '阿宁').time, '周五');
+    assert.equal(todoForViewer(current(), '小满').time, '旧时间');
+    assert.deepEqual(propose({ planAwareIds: ['阿宁'] }), { rows: [], warnings: [] });
+    const [last] = propose({ planAwareIds: ['小满'] }).rows;
+    assert.doesNotMatch(last.after, /仍按旧安排/);
+    last.apply(m);
+    assert.equal(current().viewerPlans, undefined);
+});
+
+test('改期名单必须属于该事项，不能传别名、伪造旧安排或绕过独立结算命令', () => {
+    const m = fixture();
+    m.stateLedger.characters.小满 = {};
+    const invalid = [
+        { planAwareIds: '林舟' }, { planAwareIds: ['舟哥'] }, { planAwareIds: ['未知'] }, { planAwareIds: ['__proto__'] },
+        { planAwareIds: ['小满'] }, { awareIds: ['小满'], planAwareIds: ['林舟'] },
+        { id: '', text: '新事项', ownerId: '林舟', planAwareIds: ['林舟'] },
+        { viewerPlans: { 阿宁: { text: '伪造' } } }, { completedAt: '今天' }, { status: 'completed' }, { manual: true },
+    ];
+    const { rows, warnings } = review(m, [source(3, ...invalid.map(patch => edit({ todosAdd: [{ id: 'shared', time: '周五', ...patch }] })))]);
+    assert.deepEqual(rows, []);
+    assert.equal(warnings.length, invalid.length);
+    const [row] = review(m, [source(3, edit({ todosAdd: [{ id: 'shared', time: '周五', planAwareIds: [] }] }))]).rows;
+    assert.match(row.after, /仍按旧安排 林舟、阿宁/);
+    const patch = { id: 'shared', time: '周五', awareIds: ['小满'], planAwareIds: ['林舟', '小满'] };
+    const [added] = review(m, [source(3, edit({ todosAdd: [patch] }))]).rows;
+    added.apply(m);
+    assert.equal(todoForViewer(m.stateLedger.todosAndPromises[1], '小满').time, '周五');
+    assert.equal(todoForViewer(m.stateLedger.todosAndPromises[1], '阿宁').time, undefined);
+});
+
+test('已结算事项只接受原安排的补通知，不能刷新完成轮次或泄露结果', () => {
+    const m = fixture();
+    const shared = m.stateLedger.todosAndPromises[1];
+    Object.assign(shared, { completed: true, completedRound: 2, completedBy: 'player', manual: true, time: '周五',
+        statusAwareIds: ['林舟'], viewerPlans: { 阿宁: { text: '还书', time: '周一' } } });
+    const scopes = new Set(['todos']);
+    const request = ledgerCleanupRequest(m, scopes);
+    assert.deepEqual(request.context.todosAndPromises.map(t => t.id), ['shared']);
+    assert.doesNotMatch(JSON.stringify(request), /viewerPlans|周一/);
+    const notice = { id: 'shared', planAwareIds: ['阿宁'] };
+    const { rows, warnings } = review(m, [source(3, edit({ todosAdd: [notice] }),
+        edit({ todosAdd: [{ ...notice, time: '周末' }] }), edit({ todosCancel: ['shared'] }))], scopes);
+    assert.equal(rows.length, 1);
+    assert.equal(warnings.length, 2);
+    rows[0].apply(m);
+    const next = m.stateLedger.todosAndPromises[1];
+    const { viewerPlans, ...expected } = shared;
+    assert.deepEqual(next, expected);
+    assert.equal(todoForViewer(next, '阿宁').time, '周五');
+    assert.equal(todoForViewer(next, '阿宁').completed, false);
+    assert.deepEqual(ledgerCleanupRequest(m, scopes).context.todosAndPromises, []);
 });

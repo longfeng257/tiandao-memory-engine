@@ -721,7 +721,11 @@ export function settleScene(previous, ledger, sourceText, round,
             present, encounters: new Map(), stored, round, onArrival });
     if (result.sceneState) {
         ledger.sceneState = result.sceneState;
-        for (const [key, info] of Object.entries(characters)) info.present = present.has(key);
+        for (const [key, info] of Object.entries(characters)) {
+            const onScreen = present.has(key);
+            if (onScreen && info.present === false) info.lastSeenRound = round;
+            info.present = onScreen;
+        }
         for (const route of result.sceneState.routes) {
             const info = characters[route.key], old = previous?.characters?.[route.key];
             const arrival = arrivals.get(route.key);

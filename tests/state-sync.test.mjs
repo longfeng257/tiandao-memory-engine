@@ -227,9 +227,9 @@ test('a growth selector read from the injected snapshot removes only its exact s
         { key: '信任', dimension: 'values', target: '' },
     ].map(entry => ({ ...entry, state: '遇事先核实再行动', evidence: '明确表示今后先核查。' }));
     advance(memory, 1, { characters: {
-        [characterKey]: { canonicalName: '林遥', growth },
-        [target]: { canonicalName: '沈砚', importance: 'supporting', importanceReason: '持续指导林遥学习' },
-        [otherTarget]: { canonicalName: '苏晴', importance: 'supporting', importanceReason: '长期与林遥共同调查' },
+        [characterKey]: { present: true, canonicalName: '林遥', growth },
+        [target]: { present: true, canonicalName: '沈砚', importance: 'supporting', importanceReason: '持续指导林遥学习' },
+        [otherTarget]: { present: true, canonicalName: '苏晴', importance: 'supporting', importanceReason: '长期与林遥共同调查' },
     } });
     const chat = [{ is_user: true, mes: '问起往后的打算' }, { is_user: false, mes: '她决定先核查。' }, { is_user: true, mes: '继续交谈' }];
     const before = JSON.stringify(memory);

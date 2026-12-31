@@ -5,7 +5,7 @@ import { currentNarrativeRecord, narrativeGroups, stateHasEvidence } from './nar
 import { consequenceAvailable, consequenceStatus, consequenceTitle } from './story-consequences.js';
 import { buildPlaceAtlas, placeEventText, PLACE_KINDS } from './place-memory.js';
 import { buildRelationshipIndex, RELATION_KINDS } from './relationship-memory.js';
-import { isTodoActive, normalizeTodoList } from './todo-memory.js';
+import { isTodoActive, isTodoInvolved, normalizeTodoList, todoForViewer } from './todo-memory.js';
 import { compareTime, currentWorldThreads, worldEvolutionDetails, worldMessageVersions, worldStoryRecords, checkDelivery } from './world-story.js';
 import { deliveryLabels } from './world-delivery.js';
 import { compareStoryTime, parseStoryTime } from './story-clock.js';
@@ -243,9 +243,11 @@ function timeline(memory, person, index, atlas, groups, world) {
             previous = info;
         }
         for (const { n, label, row } of growthRows(chars[active], chars, active)) cards.push({ n, ...card('成长与习惯', label, row) });
-        for (const todo of normalizeTodoList(memory.stateLedger?.todosAndPromises)) {
-            if (todo.ownerId !== active && !todo.participantIds?.includes(active)) continue;
-            cards.push({ n: todo.sourceRound, ...card('约定', todo.text, editable('todo', { note: todo }, [join(isTodoActive(todo) ? '未完成' : '已结束', todo.due)])) });
+        for (const sourceNote of normalizeTodoList(memory.stateLedger?.todosAndPromises)) {
+            if (!isTodoInvolved(sourceNote, active)) continue;
+            const note = todoForViewer(sourceNote, active);
+            const row = editable('todo', { note, sourceNote, viewerId: active }, [join(isTodoActive(note) ? '未完成' : '已结束', note.due)]);
+            cards.push({ n: note.sourceRound, ...card('约定', note.text, row) });
         }
     }
     cards.sort((a, b) => (a.n || Infinity) - (b.n || Infinity));

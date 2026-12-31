@@ -15,21 +15,24 @@ const own = (obj, key) => Object.prototype.hasOwnProperty.call(obj, key);
 const growthIdentity = entry => JSON.stringify([entry.dimension, entry.target, entry.key]);
 
 export const CHARACTER_MEMORY_RULES = [
-    '场景出入：present 只表示是否在当前镜头；正文明确重新出现、抵达当前场景或与在场者互动时返回 present=true，明确离开或切换到另一地点时返回 false。人物在场外的工作、旅行、调查等行动仍可更新，不能因更新场外信息自动改为在场。离场前的瞬时动作只代表当时记录，正文写明时间跳跃后据新证据更新，明确结束时清空 statusAndAction。',
-    '人物收录：只建档对后续剧情有持续作用的人物。用户以具体角色参与剧情时持续跟进该角色，纯旁白、导演或场外观察者不建档。长期同行、持续对立、后续仍需履约、影响关键决定时可收录，即使只出场一次或暂无正式姓名也使用稳定称呼。姓名、头衔、亲属身份、出场次数、孤立状态栏和分值均不足以建档。',
-    '新人物必填 importance（core 核心人物或 supporting 重要配角）、importanceReason（具体说明对后续剧情的持续作用）和 named（有明确姓名为 true）。一次性人物不入档，既有角色暂时离场保留。仅确认旧档为背景人物时返回 incidental。',
-    'experiences 与 knowledge 独立于剧情脉络，按本人当时掌握的内容分别更新。格式均为 [{"id":"本人名下稳定事项标识","time":"时间","place":"地点","body":"简洁概述"}]。省略或 [] 沿用，明确撤销用 experiencesRemove、knowledgeRemove 列出要移除的 id。人物所有字段都只写概述，不摘录对话、原文、引文或证据字段。',
-    'experiences 只记重大个人遭遇、持续后果、限制后续选择的决定。续写用原 id 返回含已有经过与新进展的完整概述，保留起点。独立的新遭遇另起 id。普通动作、行程、传闻、相处片段、例行待办均不算经历。',
-    'knowledge 只记影响判断的所见、听闻、确信、怀疑及纠正。传闻明确写听说，怀疑确有其事才写。本人深信的事直接陈述，不用“误以为”“其实”等暗示真相。本人实际获知后才按原 id 更新相应认知，部分揭晓只补已获知部分，不替他人更新，不自动改变对人的态度。',
-    '经历用事发时地，知情用获知时地。不确定的时地省略，不套用段末场景、日期或当前时间。仅依据此人所知的名字、身份与称呼记录，不让剧情全貌进入尚未知情者的内容。',
-    '人物称呼：重要配角应有已在正文成立的姓名或独有固定称号，不长期使用“某个男人/路人/店员”等泛称。记忆提取不能凭空编造姓名；原文正式揭示姓名时更新 canonicalName、named=true，并保留旧身份称谓到 aliases，账本对象键名继续沿用。不同人物共用“队长/先生”等泛称不代表同一身份，有歧义时不得合并。身份别名与说话习惯分开：自称、敬称、主仆/亲属间称呼记在 addressing，不得把“本少爷”“少爷”“家主”等直接当成人物别名或本名。',
-    '性别与代词：严格依据参考设定或剧情原文明示的性别使用“他/她”指代各人物（含用户角色），切勿因外貌描写或职业印象混淆性别；设定与原文均未明示性别时优先直写人物姓名，不得凭空猜测。',
-    '地点连续性：location 只在明确当前位置、搬迁或行程改变时更新，区分常住地、途中与计划目的地。称呼连续性：addressing 简述稳定自称及说话者与对象的称呼，写明双方姓名或稳定称谓，不因一次玩笑更改。',
-    '角色成长 growth 按 key、dimension、target 标识。dimension 仅为 lifeStage、nature、cognition、personality、values、relationship，前两者用维度名作为 key。target 仅关系成长必填，按对象和方面分别记。state 用简洁当前状态整体替换旧状态，不逐轮追加。可填 before、trigger、time、place。若与个人经历同一转折，experienceId 填其 id。',
-    '成长删除：growthRemove 是精确身份 selector 数组，每项只允许 key、dimension、可选 target；relationship 必须填写原成长项的关系对象 target。清除错误、重复或被替代的旧项时，逐项填写其原 key、dimension、target；不按相似文案猜测合并，不连带删除其他方面或关系对象。替换旧 key 时同时给出 growthRemove 和完整的新 growth 项，先删后写。未返回 growth 或 growth=[] 都保留未明确删除的旧项；全部清空也须逐项列出 selector。growthRemove 只是本次命令，不是成长状态，不写入长期档案。',
-    'lifeStage 仅依据明确年龄、时间跳跃或发育/衰老事实；nature 记录剧情已明确的存在方式、感知和认知边界，不能仅凭“机械/人类/神明”套用刻板认知或擅自增加能力。不同存在不必遵循人类年龄阶段。',
-    '明确转折时 turningPoint=true。仅一次表现时 turningPoint=false，等不同轮次再次出现同一判断或应对方式才稳定。trigger 概述这次契机。短暂情绪、单次成功、分数波动不算成长。旧表现可能恢复，允许反复。行为习惯可概述为 behavior，适用情境用 situation，仍有保留的私人关系顾虑用 residue。',
-    '成长、经历、认知和关系各归本人。只对特定人物信任或态度的持久变化属于 relationship，不能写入普通成长或经历。不要生成 sourceRound、phase、history 或 signal。',
+    '【人物收录与身份】只建档对后续剧情有持续作用的人物。长期同行、持续对立、后续仍需履约或影响关键决定时可收录，场外人物也适用。姓名、头衔、亲属身份、出场次数、孤立状态栏或分值均不足以建档。',
+    '玩家昵称和角色卡名只是署名，结合剧情和设定辨认实际人物。实际参与并有持续作用的玩家角色也要收录，排在首位。纯旁白、系统、导演、场外观察者不建档。键名和内容都不用 User、Char、Character、玩家或主角等占位称呼。',
+    '新人物必填 importance（core 核心人物或 supporting 重要配角）、importanceReason（已发生且影响后续的具体事实）、named（有明确姓名为 true）和 present（布尔值）。旧档暂离保留，只有确认原先误收背景人物才返回 incidental。',
+    'present 只看本段结束时的当前镜头。本人实际在场或重返后留下填 true，已离开或首次建档时在场外填 false。转述、远程通话、来信、回忆均不算到场。旧档无出入变化可省略。场外行动有依据也可更新，跳时后复核，明确结束时清空 statusAndAction。',
+    '本名未知时省略 canonicalName，填 named=false，用能区分身份的稳定称谓作键，如“苏晚的母亲”“北营队长”。不编造姓名，不凭重名、泛称或疑似伪装合并人物。身份确认后沿用原键，旧键为泛称时把独有称谓补入 aliases。揭名时更新 canonicalName、named=true，保留旧的独有称谓。',
+    'aliases 只记身份别名。稳定自称、敬称和亲属间称呼记在 addressing，写明双方，如“林舟自称本少爷，阿策称林舟少爷”。严禁使用“主角”“玩家”“对方”“他/她”代替姓名或稳定称谓，禁止写出“称主角为……”。一次玩笑不改称呼。未变省略，变化时写回全部仍有效的称呼，仅全部失效时填空字符串。',
+    '严格依照背景设定或剧情原文明示的性别使用他或她，未明示时直写人名，不凭外貌或职业推断。location 只在确认当前位置或实际迁移时更新，区分常住地、途中和计划目的地。',
+    '【人物记忆分工】同一事件可影响多栏，每栏只写本栏新增的信息。用具体事实说清对象、条件、程度和后果，不抄同一段概述，不摘录对话、原文或引文，不附证据字段，不推测心理或诊断人格。如“遇到证词矛盾会先核实双方说法”，避免“更加成熟”。',
+    '个人经历 experiences 和知情 knowledge 独立于剧情脉络。每人每件事用稳定 id，续写或纠正沿用原 id，body 写完整简述。独立事件另起 id。省略或 [] 沿用，撤销用 experiencesRemove、knowledgeRemove 列出 id。时地按已知精度写，未知留空，不套用段末场景或时间。',
+    'experiences 只记有持续后果的亲身遭遇或决定。续写保留最初发生的时地，概述原经历和新进展。普通动作、行程、传闻、相处片段和例行待办不算经历。',
+    'knowledge 只记影响本人判断的见闻与认知。分清发生、传递、获知、相信。寄出不等于收到，收到不等于读过，读过不等于相信。传闻注明听说，明确怀疑才写怀疑，确信的事按本人认知直述，不用“误以为”“其实”暗示真相。',
+    '知情的 time、place 记录本人获知信息的时地。纠正沿用原 id，改用本人获知新信息的时地，未知留空。只补本人已得知的部分，沿用其当时知道的身份与称呼，不自动改变感情。私下所见只写实际获知者的 knowledge，不进公共摘要，不默认在场者或收信人知情。',
+    '【角色成长 growth】只记本人判断、应对或选择方式的变化。按 dimension、key、target 定位。dimension 仅为 lifeStage、nature、cognition、personality、values、relationship，前两者用维度名作 key。仅 relationship 需要 target，填对象的账本键。state 用简洁当前状态整体替换旧状态，不逐轮追加。',
+    'lifeStage 只依明确年龄、实际时间跳跃或发育衰老事实。nature 只记已明确的存在方式、感知和认知边界，不凭物种套用人类阶段、刻板认知或增添能力。',
+    '明确的长期决定、人生阶段改变或重大转折填 turningPoint=true。单次表现填 false，trigger 写清这次具体契机。不同轮次出现同一应对方式的独立表现时，沿用相同 key 和 state，更新 trigger，由插件判断稳定。重复总结、回忆、讨论同一事件均不算新依据。短时情绪、单次成功和分值波动不算成长，允许反复与退步。',
+    'before 写此前状态，time、place 只写明确的发生时地。与个人经历同一转折时用 experienceId 指向该经历。行为习惯可写 behavior，适用情境用 situation，关系中的私人保留用 residue。不要生成 sourceRound、phase、signal、support 或 history。',
+    '关系功能开启时，对特定人物的态度只记单向关系档案。另有持续的对人行为或决策改变才记 relationship，写清适用范围，不把只信任某人泛化为普遍性格。关系关闭时不写关系成长。',
+    'growthRemove 只用于明确失效、重复或被替代的旧项，每项仅填原 key、dimension 和关系项必填的 target。不按相似文案猜测合并，全部清空也须逐项列出 selector。换 key 时先删旧项再写完整新项。省略或 growth=[] 保留未删除的旧项。',
 ].join('\n');
 
 export const CHARACTER_CONTINUITY_RULES = [
@@ -88,7 +91,7 @@ function growthPoint(entry, { stored = true, strict = false, dimension = entry.d
     }
     if (entry.support !== undefined) {
         const support = observation(entry.support, dimension, strict);
-        if (support && point.phase === 'stable' && point.turningPoint === false && independentGrowth(support, point)) point.support = support;
+        if (support && point.phase === 'stable' && point.turningPoint === false && independentGrowth(support, point, { stored: true })) point.support = support;
         else if (strict) throw Error('角色成长缺少独立依据');
     }
     if (point.phase && (point.phase === 'stable' ? !point.turningPoint && !point.support : point.turningPoint !== false)) {

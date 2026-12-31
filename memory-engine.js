@@ -21,7 +21,7 @@ import { PLACE_EXTRACTION_RULE, normalizePlaceNotes, placeArchiveHints } from '.
 import { RELATION_EXTRACTION_RULE, normalizeRelationNotes, relationshipHints } from './relationship-memory.js';
 import { resolveWorldMode, worldExtractionRule, normalizeWorldNotes, normalizeWorldDecisions, hasTimeJump, playerNamesThrough } from './world-story.js';
 export { cleanMessageText } from "./host-prompt.js";
-import { buildStateUpdateInstruction, parseStateUpdateJson, stripStateUpdateBlocks, CURRENT_CHARACTER_STATE_RULES, TODO_RULES, GROWTH_TRANSITION_RULE, characterVariableRule, PERSONAL_RECORD_RULE, PERSONAL_FIELDS, PLAN_FIELDS } from "./state-protocol.js";
+import { buildStateUpdateInstruction, parseStateUpdateJson, stripStateUpdateBlocks, characterWritingRules, TODO_RULES, GROWTH_FIELDS, PERSONAL_FIELDS, PLAN_FIELDS } from "./state-protocol.js";
 import { safeParseJSON, SUMMARY_FACTS_ONLY_RULE, sanitizeSummaryFlourish } from "./summary-sanitizer.js";
 export { safeParseJSON, SUMMARY_FACTS_ONLY_RULE, sanitizeSummaryFlourish } from "./summary-sanitizer.js";
 import {
@@ -73,9 +73,9 @@ export {
     reconcileRawVectorsAfterDeletion,
 } from "./raw-vectors.js";
 
-import { CHARACTER_MEMORY_RULES, CHARACTER_CONTINUITY_RULES, normalizeCharacterMemory, normalizeGrowth, normalizeGrowthRemovals, mergeGrowth, formatGrowthRecall, shouldTrackCharacter, formatCharacterGrowth, rebaseGrowthStorage, isGenericCharacterAlias, characterDisplayName, characterNameIndex, characterKnowledge, mergeCharacterDetails } from "./character-memory.js";
+import { CHARACTER_CONTINUITY_RULES, normalizeCharacterMemory, normalizeGrowth, normalizeGrowthRemovals, mergeGrowth, formatGrowthRecall, shouldTrackCharacter, formatCharacterGrowth, rebaseGrowthStorage, isGenericCharacterAlias, characterDisplayName, characterNameIndex, characterKnowledge, mergeCharacterDetails } from "./character-memory.js";
 export { formatCharacterGrowth, formatGrowthTimeline, characterDisplayName } from "./character-memory.js";
-import { normalizeTodoList, pruneExpiredCompletedTodos, mergeTodoList, applyTodoChanges, isTodoActive, isTodoKnown, isTodoInvolved, isTodoOverdue, validateTodo, expireTodosByStoryTime, filterDeletedTodos, normalizeDeletedTodos, todoForViewer } from './todo-memory.js';
+import { normalizeTodoList, pruneExpiredCompletedTodos, mergeTodoList, applyTodoChanges, isTodoActive, isTodoKnown, isTodoInvolved, isTodoOverdue, validateTodo, expireTodosByStoryTime, filterDeletedTodos, normalizeDeletedTodos, todoForViewer, sameTodoPlan } from './todo-memory.js';
 export { normalizeTodoList, pruneExpiredCompletedTodos, mergeTodoList, isTodoActive, isTodoKnown, isTodoInvolved };
 import { normalizeStateVariables, normalizeVariableAtPath, MAX_VARIABLE_OPERATIONS } from './state-variables.js';
 export { normalizeStateVariables, mergeStateVariables, stateVariableRows } from './state-variables.js';
@@ -751,8 +751,8 @@ export function applyStateChanges(previous, payload, roundNumber = 0, sourceText
             continue;
         }
         const key = identity.key || name;
-        const old = knownChars[key] || {};
-        const incoming = { present: old.present !== false, ...normalizeCharacterMemory(change, { strict: true, sourceText }) };
+        const old = identity.key ? knownChars[key] : null;
+        const incoming = normalizeCharacterMemory(change, { strict: true, sourceText });
         if (change.growthRemove !== undefined) incoming.growthRemove = normalizeGrowthRemovals(change.growthRemove, { strict: true });
         for (const field of ['variablesRemove', 'experiencesRemove', 'knowledgeRemove']) {
             if (change[field] !== undefined) incoming[field] = change[field];
@@ -777,11 +777,11 @@ export function applyStateChanges(previous, payload, roundNumber = 0, sourceText
             throw Error('同一物品不能同时新增为随身和放置状态');
         }
         incoming.inventory = uniqueLedgerItems([
-            ...filterRemovedLedgerItems(old.inventory || [], [...removeTargets, ...placedAdds]),
+            ...filterRemovedLedgerItems(old?.inventory || [], [...removeTargets, ...placedAdds]),
             ...inventoryAdds,
         ]);
         incoming.placedItems = uniqueLedgerItems([
-            ...filterRemovedLedgerItems(old.placedItems || [], [...placedRemoveTargets, ...inventoryAdds]),
+            ...filterRemovedLedgerItems(old?.placedItems || [], [...placedRemoveTargets, ...inventoryAdds]),
             ...placedAdds,
         ], true);
         incoming.removedItemsLock = list(change.removedItemsLockAdd, 'removedItemsLockAdd');
@@ -840,9 +840,12 @@ function extractionLedger(ledger, settings) {
         }
         return [name, record];
     }));
-    const todosAndPromises = normalizeTodoList(ledger.todosAndPromises).filter(todo => isTodoActive(todo) || todo.inferred
-        || (todo.statusAwareIds && [todo.ownerId, ...todo.participantIds || [], ...todo.awareIds || []]
-            .some(id => isTodoActive(todoForViewer(todo, id)))));
+    // 保留待补通知的原 ID，个人旧安排只供本地按视角读取。
+    const todosAndPromises = normalizeTodoList(ledger.todosAndPromises)
+        .filter(todo => isTodoActive(todo) || todo.inferred || todo.viewerPlans
+            || (todo.statusAwareIds && [todo.ownerId, ...todo.participantIds || [], ...todo.awareIds || []]
+                .some(id => isTodoActive(todoForViewer(todo, id)))))
+        .map(({ viewerPlans, ...todo }) => todo);
     return { ...ledger, characters, todosAndPromises };
 }
 
@@ -3550,8 +3553,11 @@ function resolveTodoPeople(items, characters) {
         if (!isPlainObject(item)) return item;
         const todo = { ...item };
         if (todo.ownerId) todo.ownerId = resolve(todo.ownerId);
-        for (const field of ['participantIds', 'awareIds', 'statusAwareIds']) {
+        for (const field of ['participantIds', 'awareIds', 'statusAwareIds', 'planAwareIds']) {
             if (Array.isArray(todo[field])) todo[field] = [...new Set(todo[field].map(resolve))];
+        }
+        if (isPlainObject(todo.viewerPlans)) {
+            todo.viewerPlans = Object.fromEntries(Object.entries(todo.viewerPlans).map(([id, plan]) => [resolve(id), plan]));
         }
         return todo;
     });
@@ -3633,7 +3639,8 @@ function mergeCharacterRecord(previousName, oldInfo, incoming, incomingName, rou
         previousName,
     ])].filter(alias => alias && alias !== canonicalName && !isGenericCharacterAlias(alias));
     const seenRound = numOr(roundNumber, 0);
-    const present = typeof incoming?.present === 'boolean' ? incoming.present : oldInfo?.present !== false;
+    // 新档缺少出场信息时先按场外处理。旧档未存 present 时沿用历史默认值。
+    const present = typeof incoming?.present === 'boolean' ? incoming.present : oldInfo != null && oldInfo.present !== false;
     const lastSeenRound = present && seenRound > 0
         ? seenRound
         : numOr(oldInfo?.lastSeenRound, 0);
@@ -3645,7 +3652,7 @@ function mergeCharacterRecord(previousName, oldInfo, incoming, incomingName, rou
     const proposed = asString(incoming?.location, previousLocation);
     const location = /^(?:即将|准备|计划|打算|预计|将要|拟)(?:前往|去|到达|抵达)/u.test(proposed) ? previousLocation : proposed;
     const locationRound = location !== previousLocation ? seenRound : numOr(oldInfo?.locationRound, 0);
-    const addressing = asString(incoming?.addressing, asString(oldInfo?.addressing, ''), 500);
+    const addressing = incoming?.addressing === '' ? '' : asString(incoming?.addressing, asString(oldInfo?.addressing, ''), 500);
     const addressingRound = addressing !== (oldInfo?.addressing || '') ? seenRound : numOr(oldInfo?.addressingRound, 0);
     const characterMemory = {
         ...normalizeCharacterMemory({ ...oldInfo, ...incoming, variables: undefined, statusVariablePaths: undefined,
@@ -3925,22 +3932,10 @@ export async function summarizeSingleTurn(settings, memoryData, turnInfo) {
 请阅读【上一段实体状态账本】与【本次待归档的连续 ${roundCount} 轮剧情原文】，输出严格的 JSON 格式结果。
 ${buildCustomSummaryInstruction(settings)}
 
-身份识别与性别原则（极其重要）：
-- “玩家昵称”只是输入者署名，“角色卡名”只是当前卡片的名称；二者可能对应剧情中的具体人物，也可能只是群像卡/旁白署名，须结合设定参考与剧情原文确认实际姓名。
-- 用户以具体角色参与剧情互动且对后续有持续作用时，也应纳入 characters 账本并置于第一位。
-- 仅当用户明确作为纯粹旁白、系统、导演或完全不在场的场外观察者时，才不建档，不要为了排序强行添加旁白条目。
-- 在场和离场人物都须有明确持续作用，注明具体收录原因。优先使用剧情内最稳定、最明确的称呼作为键名。
-- 严禁在键名、摘要、状态或 addressing 中使用“User”“Char”“Character”“玩家”“主角”等代称（禁止写出“称主角为……”）；必须使用剧情中的真实姓名或稳定称谓。
-- 性别与人称（他/她）：严格依照背景设定或剧情原文明示的性别使用“他/她”指代各人物（包括用户角色），不得仅凭外貌、气质或身份印象混淆性别；设定和原文均未明示时直接写出人名，不得凭空猜测。
-- 若同一人物有本名、称号、昵称或别名，请沿用上一段账本的键名，并在 aliases 中记录本段出现的身份称呼；canonicalName 保持最稳定的本名。敬称、自称、主仆/亲属间叫法写入 addressing，不得混进 aliases。
-- present 表示本段结束时该个体是否仍在场；暂时离开但仍会回归的人物保留条目并标记 present=false，不要直接删除。
-
 核心要求：
 ${SUMMARY_FACTS_ONLY_RULE}
 
-${CHARACTER_MEMORY_RULES}
-
-${CURRENT_CHARACTER_STATE_RULES}
+${characterWritingRules(settings)}
 
 1. **纯叙事时间线微摘要 (l0_summary)**：
    - 必须采用清楚的事实型时间线口吻（拒绝任何代码感或“第X楼”等机械字眼）。
@@ -3949,29 +3944,18 @@ ${CURRENT_CHARACTER_STATE_RULES}
    - ${STORY_TIME_RULE}
 ${l0SelectionAndLengthRule}
    - 提取 3~5 个关键词 (keywords)。
-   - 尚未公开的私密视角只写入对应角色的 knowledge，不要写进 l0_summary、公共时间线或其他角色条目。
-2. **按重要人物追踪物理状态与长期成长 (characters)**：
-   - 仅收录上方人物收录规则允许的个体。重要的无名人物必须注明持续主线作用；背景人物只在摘要中叙述必要事件。
-   - importance、importanceReason、named 按实际身份和剧情分量填写；growth 只返回本段有明确依据的新状态或变化项，state 简洁表达当前结果，不追加成长经过。省略的旧成长继续保留；growthRemove 用旧项的 dimension、target、key 精确移除被替代、重复或失效的项，先删除再写入新状态。
-   - ${GROWTH_TRANSITION_RULE}
-   - ${characterVariableRule(settings)}
-   - ${PERSONAL_RECORD_RULE}
-   - 同一人物沿用上一段账本中的键名；上一段账本中的条目若本段未明确离场，应继续增量更新，不要无故删除。
-     * **location**：该个体当前具体所在的地点/房间；只在原文明示当前所在或明确迁移时更新，区分常住地、临时所在和计划目的地。
-     * **addressing**：稳定的自称及说话者对对象的称呼关系，必须明确写出双方姓名或稳定称谓（例如“林舟自称「本少爷」；阿策称林舟「少爷」”），严禁写成“称主角为……”“主角自称……”或只写单方称呼。不要把它当作身份别名。
-     * **bodyStatus**：按上述身体状态规则逐项复核，跳时后剔除过期反应，恢复时一并移除同一伤处的关联旧症状；返回仍有效的完整结果，全部消退时返回空字符串。
-     * **statusAndAction**：当前可观察且仍在持续的动作或行动；完成的旧行动不保留，无持续行动时返回空字符串，不推测心理，不写“尚未回应/等待玩家”等收尾。
-     * **wear**：当前身上实际穿着的完整衣着与佩戴（根据剧情穿脱实时更新），同件只写一项；已脱下的物品不写进 wear，皮肤伤痕等写入 bodyStatus。
+2. **人物状态与成长 (characters)**：
+   - 只返回符合收录条件的新人物及本段变化的字段，未变省略。完整值字段有变化时须保留其余仍有效的内容。背景人物只在摘要中叙述必要事件。行动不写“尚未回应/等待玩家”等收尾。
      * **removedItemsLock（卸下状态防回滚）**：
        - 记录当前这身穿着中已脱下/摘下、尚未重新穿戴的衣物或饰品，注明最新状态；这不是随身道具清单。
        - 每件实物只保留一条，沿用“衣服名：介绍”，名称保持稳定，冒号后只更新最新位置、持有人或状态，不追加括号标签；同一件外套从衣架移到别人手中时更新原条目，禁止另加一条。不得同时放进 inventory 和 removedItemsLock；不要合并确为不同的两件实物。
        - 剧情明确描写重新戴上某件物品时，把该物品写入同一个体的 unlockedItems 数组，并在 wear 中写明。换上整套新衣后，上一身脱下的衣物由插件自动清除；眼镜、首饰等配饰在明确重新戴上前保持锁定。
      * **inventory**：只记录角色当前携带的非穿戴类道具；每项用“稳定物品名：当前介绍”表示，颜色、编号等真实区别保留在名称中。明确放下/存放时移出 inventory 并写入 placedItems；取回时移出 placedItems 并写回 inventory。衣物、鞋袜和佩戴饰品只写入 wear 或 removedItemsLock。不要按固定条数裁剪；本段未明确消耗、丢弃或转交的旧道具应保留。
      * **placedItems**：只记录角色明确放下或存放、且后续剧情需要追踪的非穿戴实物；每项用“稳定物品名：具体位置与当前状态”表示。同一实物只属于随身或放置其中一栏，更新介绍不另建新物品；普通环境摆设不收录。
-3. **todosAndPromises**：只返回新增或变化的事项，沿用原 id，新条目 id 留空。省略保留旧条目和历史。
+3. **todosAndPromises**：只返回新增或变化的事项，原条目包括补通知都须带 id 和完整 text，新条目 id 留空。省略保留旧条目和历史。
    - ${TODO_RULES}
 
-请严格按以下 JSON 结构返回：
+请按以下 JSON 结构返回，示例值须按实际剧情填写，未变化字段省略：
 {
   "l0_summary": "有依据的具体剧情时间锚点或起止时间 + 剧情事实；无时间依据可省略锚点",
   "keywords": ["关键词1", "关键词2"],
@@ -3979,33 +3963,32 @@ ${l0SelectionAndLengthRule}
     "time": "原文或归档区间对应账本有依据的剧情时间；无依据时为未知时间",
     "characters": {
       "剧情内实际称呼": {
-        "canonicalName": "该个体最稳定的本名",
+        "canonicalName": "正式揭示的姓名",
         "aliases": ["本段出现的别名/称号/昵称"],
         "importance": "supporting",
         "importanceReason": "已发生的持续主线作用、稳定关系或后续可用事实",
         "named": true,
-        "growth": [{"key":"该方面稳定名称","dimension":"cognition","target":"","before":"变化前状态","state":"简洁的当前判断与选择方式","trigger":"促成改变的事件","time":"明示的剧情时间","turningPoint":false,"place":"","experienceId":""}],
+        "growth": [${JSON.stringify(GROWTH_FIELDS)}],
         "growthRemove": [],
         ${JSON.stringify(PERSONAL_FIELDS).slice(1, -1)},
         "variables": {},
         "variablesRemove": [],
         "location": "人物最后一次有依据的所在地点，单独提到住处或计划目的地时沿用旧值",
-        "addressing": "稳定自称及说话者—对象称呼关系；未变化时沿用旧账本",
-        "bodyStatus": "仍有效的身体状态；全部消退时清空",
+        "addressing": "全部仍有效的稳定自称及称呼约定",
+        "bodyStatus": "当前仍有效的身体状态，全部消退时返回空字符串",
         "statusAndAction": "当前仍在持续的可观察行动；结束时清空",
         "wear": "衣服名：介绍，当前衣着与佩戴，不含身体痕迹",
         "removedItemsLock": ["衣服名：介绍，摘下或脱下后尚未重新穿戴的饰品或衣物及最新去向"],
         "unlockedItems": ["本段明确重新戴上的物品；没有则留空数组"],
         "inventory": ["非穿戴类当前随身物品，格式为稳定名称：当前介绍"],
         "placedItems": ["已放下/存放的非穿戴实物，格式为稳定名称：位置与当前状态"],
-        "present": true
+        "present": false
       }
     },
     "todosAndPromises": [
       {
-        "id": "沿用上一段的 id；新条目留空",
-        ${JSON.stringify(PLAN_FIELDS).slice(1, -1)},
-        "completed": false
+        "id": "",
+        ${JSON.stringify(PLAN_FIELDS).slice(1, -1)}
       }
     ]
   }
@@ -4155,7 +4138,7 @@ ${dialogueText}
                 } else if (!summaryOnly && parsed.stateLedger?.todosAndPromises !== undefined) {
                     const tasks = parsed.stateLedger.todosAndPromises;
                     if (!Array.isArray(tasks)) throw Error("待办必须为数组");
-                    for (const task of tasks) validateTodo(task);
+                    for (const task of tasks) validateTodo(task, { fromModel: true });
                 }
                 break;
             }
@@ -4846,7 +4829,7 @@ export function buildInjectedMemoryPrompt(
     const activeTodos = normalizeTodoList(resolveTodoPeople(ledger.todosAndPromises, chars))
         .flatMap(record => {
             const versions = viewers.map(id => todoForViewer(record, id));
-            if (!versions.length || !versions.every(isTodoActive)) return [];
+            if (!versions.length || !versions.every(isTodoActive) || !versions.every(v => sameTodoPlan(v, versions[0]))) return [];
             const [todo] = versions;
             if (todo.permanent && !matchesCharacterTopic(todo.text, tokens)) return [];
             return [todo];
