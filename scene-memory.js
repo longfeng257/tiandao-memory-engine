@@ -2,7 +2,8 @@ import { characterDisplayName, isGenericCharacterAlias } from './character-memor
 import { publicEvidenceText } from './evidence-view.js';
 import { normalizePlaceNotes } from './place-memory.js';
 import { placeMentions, resolvePlace } from './place-identity.js';
-import { RELATION_KINDS } from './relationship-memory.js';
+import { knowsRelationship, publicRelationship, RELATION_KINDS } from './relationship-memory.js';
+import { compareStoryTime } from './story-clock.js';
 import { cachedBuildPlaceAtlas, cachedBuildRelationshipIndex } from './archive-index-cache.js';
 import { getArchiveReadView } from './live-archive.js';
 import { MAX_PAST_PLACES, normalizeSceneState } from './scene-journeys.js';
@@ -175,13 +176,19 @@ function departures(archive, names, candidates, placesAt) {
     return history;
 }
 
-function publicContext(key, partners, left, archive, names, relationships, placesAt) {
+function publicContext(key, partners, left, archive, names, relationships, placesAt, viewerIds, storyTime) {
     const lines = [];
-    for (const edge of relationships()?.edges.values() || []) {
+    const index = relationships();
+    for (const edge of index?.edges.values() || []) {
         if (!(edge.from.id === key && partners.has(edge.to.id)) && !(edge.to.id === key && partners.has(edge.from.id))) continue;
-        const atParting = edge.history.findLast(record => record.endMessageId <= left.endMessageId)?.note;
-        if (edge.latest.note.visibility !== 'public' || atParting?.visibility !== 'public' || atParting.status !== 'active') continue;
-        lines.push(`当时公开${RELATION_KINDS[atParting.kind]}：${atParting.from} → ${atParting.to} · ${atParting.topic}`);
+        const current = edge.history.findLast(row => compareStoryTime(row.note.time, storyTime) !== 'after');
+        const record = edge.history.findLast(row => row.endMessageId <= left.endMessageId && compareStoryTime(row.note.time, storyTime) !== 'after');
+        if (!record || !publicRelationship(current) || !publicRelationship(record) || record.note.status !== 'active'
+            || !knowsRelationship(index, edge, record, viewerIds) || !knowsRelationship(index, edge, current, viewerIds)
+            || edge.kind === 'anniversary') continue;
+        const atParting = record.note;
+        const label = edge.kind === 'interaction' ? '曾有的相处经历（仅限当时）' : '当时公开' + RELATION_KINDS[edge.kind];
+        lines.push(`${label}：${atParting.from} → ${atParting.to} · ${atParting.topic}`);
         if (lines.length >= 2) break;
     }
     const shared = ids => ids.includes(key) && ids.some(id => id !== key && partners.has(id));
@@ -207,7 +214,7 @@ function publicContext(key, partners, left, archive, names, relationships, place
     return lines;
 }
 
-function reunionNotes({ archive, sync, names, characters, encounters, partners, relationships, placesAt, end }) {
+function reunionNotes({ archive, sync, names, characters, encounters, partners, relationships, placesAt, end, viewerIds, storyTime }) {
     // A newly archived return can be followed by a pronoun-only reply. Check only the latest
     // one-turn window for an explicit arrival before replaying any older state.
     for (const entry of [...archive, ...list(sync?.entries)]) {
@@ -239,7 +246,7 @@ function reunionNotes({ archive, sync, names, characters, encounters, partners, 
             && (end - left.endMessageId <= 4 || /片刻|一会儿|转眼|几分钟|刚才/.test(row.text));
         const roundRange = String(left.roundRange || '?');
         const lines = [`${characterDisplayName(key, info)} · ${short ? '短时离场后返回' : '重逢'}，上次分别记录在第 ${roundRange} 轮${exit ? `，离开${exit.name}` : ''}。`];
-        if (!short) lines.push(...publicContext(key, partners, left, archive, names, relationships, placesAt));
+        if (!short) lines.push(...publicContext(key, partners, left, archive, names, relationships, placesAt, viewerIds, storyTime));
         results.push({ key, text: lines.join('\n'), roundRange, endMessageId: left.endMessageId });
         if (results.length >= 3) break;
     }
@@ -272,7 +279,7 @@ function archiveHints(archive, text, settings, names, locations, terms, characte
             }
         }
         if (settings.relationshipMemory === true) for (const note of list(entry.relationNotes)) {
-            if (note?.visibility !== 'public') continue;
+            if (!note || !publicRelationship({ note, sourceVisibility: entry.visibility })) continue;
             noteName(note.from);
             noteName(note.to);
             if (label(note.topic) && text.includes(fold(note.topic))) topicHit = true;
@@ -746,7 +753,7 @@ export function settleScene(previous, ledger, sourceText, round,
 
 // The caller supplies the bounded, host-filtered narrative AND the ledger at that same inclusive cutoff.
 // In particular, generationEnd is already reduced for continue/impersonate. Never fall back to memory.stateLedger.
-export function buildSceneContext({ memory, ledger, ledgerEnd = -1, primaryName, messages, continuation, query, generationEnd, settings = {} } = {}) {
+export function buildSceneContext({ memory, ledger, ledgerEnd = -1, primaryName, viewerIds = [], messages, continuation, query, generationEnd, settings = {} } = {}) {
     const end = Number.isSafeInteger(generationEnd) ? generationEnd : -1;
     const result = { query: '', people: [], places: [], loaded: [], reasons: {}, reunions: [] };
     if (end < 0) return Object.defineProperties(result, {
@@ -815,14 +822,14 @@ export function buildSceneContext({ memory, ledger, ledgerEnd = -1, primaryName,
         }
         if (topicHit) for (const { latest, from, to } of relationships().edges.values()) {
             const note = latest.note;
-            if (note.visibility !== 'public' || !label(note.topic) || !text.includes(fold(note.topic))) continue;
+            if (!publicRelationship(latest) || !label(note.topic) || !text.includes(fold(note.topic))) continue;
             terms.add(note.topic);
             for (const id of [from.id, to.id]) if (Object.hasOwn(characters, id)) add(id, '公开关系话题');
         }
         if (enabled) {
             result.directQuery = result.query;
             result.reunions = reunionNotes({ archive, sync: memory?.stateSync, names, characters, encounters,
-                partners: result.sceneState ? present : partners, relationships, placesAt, end }).filter(hit => present.has(hit.key));
+                partners: result.sceneState ? present : partners, relationships, placesAt, end, viewerIds, storyTime: ledger?.time }).filter(hit => present.has(hit.key));
             for (const { key } of result.reunions) reasons.set(key, '重逢 · 历史离场后再见');
             const context = [...people].map(key => characterDisplayName(key, characters[key])).filter(usableName);
             const userText = fold(result.query);

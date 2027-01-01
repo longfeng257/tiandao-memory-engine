@@ -178,6 +178,7 @@ function verifyLedger(before, after, scopes) {
 export function applyMemoryCleanup(memory, plan, selected) {
     const { scopes, rows } = plan;
     const draft = copy({ stateLedger: memory.stateLedger, archivePool: memory.archivePool });
+    if (scopes.has('relations') && memory.stateSync) draft.stateSync = copy(memory.stateSync);
     for (const index of new Set(selected)) {
         if (!Number.isInteger(index) || !rows[index]) throw Error('请重新检查所选建议');
         rows[index].apply(draft);
@@ -185,7 +186,7 @@ export function applyMemoryCleanup(memory, plan, selected) {
     verifyLedger(memory.stateLedger, draft.stateLedger, scopes);
     const allowed = Object.keys(archiveFields).filter(key => scopes.has(key)).map(key => archiveFields[key]);
     if (draft.archivePool.length !== memory.archivePool.length) throw Error('整理不能增删剧情归档');
-    let changed = false;
+    let changed = !!draft.stateSync && !same(draft.stateSync, memory.stateSync);
     for (const [i, entry] of draft.archivePool.entries()) {
         const old = memory.archivePool[i];
         if (same(old, entry)) continue;
@@ -195,7 +196,7 @@ export function applyMemoryCleanup(memory, plan, selected) {
     // Keep every other top-level field from the latest memory, including independently updated vectors.
     const next = { ...memory, ...draft, levels: { ...memory.levels, 0: copy(memory.levels[0]) } };
     if (!same(memory.stateLedger, next.stateLedger)) {
-        if (memory.stateSync) next.stateSync = copy(memory.stateSync);
+        if (memory.stateSync && !draft.stateSync) next.stateSync = copy(memory.stateSync);
         stampLatestL0StateSnapshot(next);
         changed = true;
     }

@@ -327,7 +327,7 @@ export function buildChatHistoryReplacement(memory, fullChat, coreChat, settings
     // Keep the ledger, archive queries, growth context and impersonation at their old cutoff.
     const continuation = options.generationType === 'continue'
         ? raw.findLast(item => item.sourceIndex === generationEnd)?.message : undefined;
-    const scene = buildSceneContext({ memory, ledger, ledgerEnd: ledgerSource.endMessageId, primaryName, messages: sceneMessages, generationEnd: narrativeEnd,
+    const scene = buildSceneContext({ memory, ledger, ledgerEnd: ledgerSource.endMessageId, primaryName, viewerIds: viewers, messages: sceneMessages, generationEnd: narrativeEnd,
         continuation, query: query || sceneMessages.findLast(message => message.is_user)?.mes || '', settings: { ...settings, sceneMemory: sceneEnabled } });
     const sceneQuery = sceneEnabled ? scene.query : '';
     const participants = scene.present || [];
@@ -361,10 +361,14 @@ export function buildChatHistoryReplacement(memory, fullChat, coreChat, settings
         ? recallRelationships(cachedBuildRelationshipIndex(archiveReadView, relationshipCharacters, { generationEnd: narrativeEnd }, memory.archivePool),
             relationshipQuery, { viewerIds: viewers, storyTime: ledger?.time }) : [];
     for (const { note, roundRange, endMessageId } of relationshipHits) {
-        const text = '【人物关系 · 第 ' + roundRange + ' 轮】\n' + note.from + ' → ' + note.to + ' · '
-            + RELATION_KINDS[note.kind] + ' · ' + note.topic + ' · ' + (note.status === 'ended' ? '已结束' : '当时成立')
-            + ' · ' + [note.time, note.place, note.state].filter(Boolean).join(' · ')
-            + '\n仅表示主体对对象的单向关系，不推断反向关系，也不默认对象或玩家知情。后续正文的关系变化优先。';
+        const past = note.kind === 'interaction', date = note.kind === 'anniversary';
+        const label = past || date ? RELATION_KINDS[note.kind] : '人物关系';
+        const guide = past ? '仅为当时的相处经历。一次行动不代表长期身份、态度或持续授权。'
+            : date ? '仅为本人赋予的纪念意义，不默认双方已有庆祝约定。'
+                : '仅表示主体对对象的单向关系，后续正文的变化优先。';
+        const text = '【' + label + ' · 第 ' + roundRange + ' 轮】\n' + note.from + ' → ' + note.to + ' · '
+            + [!past && !date && RELATION_KINDS[note.kind], note.topic, note.time, note.place, note.state].filter(Boolean).join(' · ')
+            + '\n' + guide + '不推断反向关系，也不默认对象或玩家知情。';
         events.push({ position: endMessageId + 0.35, sequence: events.length, message: narrator(text, 'relationship', roundRange) });
     }
     const worldMode = resolveWorldMode(settings);
@@ -543,7 +547,7 @@ export function buildChatHistoryReplacement(memory, fullChat, coreChat, settings
             ...scene.reunions.map(hit => ({ roundRange: hit.roundRange, reason: '重逢 · ' + hit.key, retainedRaw: hit.endMessageId >= rawStart })),
             ...narrativeHits.map(hit => ({ roundRange: hit.roundRange, reason: '剧情脉络', retainedRaw: hit.endMessageId >= rawStart })),
             ...facts.map(fact => ({ id: fact.id, roundRange: fact.source?.roundRange || fact.sources?.at(-1)?.roundRange || '?', reason: '长期事实 · ' + (fact.subjects || []).join('、'), retainedRaw: false })),
-            ...relationshipHits.map(hit => ({ roundRange: hit.roundRange, reason: '人物关系 · ' + hit.names.join('、'), retainedRaw: hit.endMessageId >= rawStart })),
+            ...relationshipHits.map(hit => ({ roundRange: hit.roundRange, reason: '人物往来 · ' + hit.names.join('、'), retainedRaw: hit.endMessageId >= rawStart })),
             ...[...placeGroups.values()].map(hits => ({ roundRange: hits[0].roundRange,
                 reason: [...new Set(hits.map(hit => hit.reason))].join('、'), retainedRaw: hits[0].endMessageId >= rawStart })),
             ...details.filter(item => retrievedL0s.includes(item) && parseRoundRange(item.roundRange).end <= pastRound)

@@ -1,19 +1,28 @@
 import { characterDisplayName, isGenericCharacterAlias } from './character-memory.js';
-import { compareStoryTime, parseStoryTime } from './story-clock.js';
+import { compareParsedStoryTime, parseStoryTime } from './story-clock.js';
 import { containsEvidence, containsPublicEvidence } from './evidence-view.js';
 
 export const RELATION_KINDS = Object.freeze({ debt: '债务', promise: '承诺', attitude: '态度', family: '亲属',
-    allegiance: '隶属', other: '其他关系', interaction: '相处过程', anniversary: '纪念日' });
+    allegiance: '隶属', other: '其他身份', interaction: '相处经历', anniversary: '纪念日' });
+
+export const RELATION_WRITING_RULE = [
+    '用自己的话概述事实，不摘录原话，不写引文或证据字段。所有人物往来字段都不标注来源轮次。time 和 place 只记剧情中已知的事发时地，未知留空。',
+    '先分内容，再定知情范围。公开、限定知情只表示谁能知道，不决定内容分类。不要按发生地点判断是否公开。',
+    '当前关系只写已确立且持续的身份，family 亲属、allegiance 隶属、other 其他身份（如师徒、搭档、秘密盟友）。other 不能收纳杂事。',
+    'attitude 写本人对特定对象明确的态度与情感、适用范围和变化。沿用同一面向的 topic，如「信任」，state 只写新的状态。不同面向可并存。得知真相不等于原谅。',
+    'interaction 写两人有后续意义的相处经历，如初遇、共同成果、冲突和解、重要托付，概述经过与结果。一次托付只说明当次安排，不能据此推断长期信任或身份改变。例行叮嘱、寒暄、普通动作不收录。',
+    '同一经历续写沿用原 topic，不同经历使用不同 topic。若同时造成明确的身份或态度变化，另记变化本身，不重复经过。仅在人物明确赋予纪念意义且日期明确时写 anniversary，沿用对应经历的 topic，state 只写纪念名称。',
+].join('\n');
 
 export const RELATION_EXTRACTION_RULE = [
-    '人物关系档案开启。relationNotes 按剧情顺序记本段有持续作用的关系变化，没有则 []，最多 32 项。',
+    '人物往来档案开启。relationNotes 按剧情顺序记录有持续意义的往来，没有则 []，最多 32 项。',
     '{"from":"当前认知主人","to":"本人所知的对象称呼","kind":"attitude","topic":"信任","state":"信任对方看管货物的能力，对其账目仍有疑虑","status":"active","visibility":"limited","knownBy":["其他明确知情者"],"time":"时间","place":"地点"}',
     '未具名人物沿用本人知道且能唯一识别的称谓，如“苏晚的母亲”。不用“母亲”“队长”等泛称，不凭称呼猜身份或提前透露真名。',
-    '每项只记单向关系，禁止自动复制反向关系。每个方向独立判断 visibility 和 knownBy。from 按其当时的认知陈述，to 及其他人不自动知情。公开关系 public 和私下关系 limited 可同时存在。只写确已获知的人，未明示的范围一律 limited。',
-    'kind 为 attitude 态度、family 亲属、allegiance 隶属、other 其他身份、interaction 相处过程、anniversary 纪念日。topic 是稳定的面向或事件标识。变化沿用原 topic，仅更新本方向本层。status 取 active，明确解除时才用 ended。得知真相不等于改变感情。',
+    '每项只记单向关系，禁止自动复制反向关系。每个方向独立判断 visibility 和 knownBy。from 按其当时的认知陈述，to 及其他人不自动知情。public 公开、limited 限定知情，可同时存在。只写确已获知的人，未明示的范围一律 limited。',
+    RELATION_WRITING_RULE,
+    'topic 是稳定的面向或事件标识。两人对同一经历沿用同一 topic，各写各人所知。变化仅更新本方向本层。status 取 active，明确解除时才用 ended。',
     'attitude 只概述对该人的态度和适用范围，不重复 relationship 成长中另有依据的长期行为或选择变化。',
-    'interaction 只记首次相遇、结盟、决裂、和解、共同重要成果等转折。两人的同一事件使用同一 topic，分别写各人所知。仅在人物明确赋予纪念意义且日期明确时写 anniversary，已记相处过程则沿用该 topic，state 只写纪念名称。',
-    'state 用简短概述，不摘录原话，不写引文或证据字段。time 和 place 仅写已知的事发时地。不得从一次行动猜测关系、分数或另一方态度。待办与约定另记。',
+    'state 用简短概述。不得从一次行动猜测关系、分数或另一方态度。待办与约定另记。',
 ].join('\n');
 
 const fold = text => text.trim().normalize('NFKC').toLowerCase();
@@ -23,6 +32,25 @@ const actionLabel = /亲吻|接吻|唇吻|拥吻|舌吻|牵手|拥抱|抚摸|上
 const semanticLabel = /知心好友|挚友|好朋友|好友|朋友|陌生人|熟人|家人|亲人|亲属|兄妹|姐弟|兄弟|姐妹|父女|父子|母女|母子|夫妻|恋人|伴侣|师徒|同伴|盟友|敌人|敌对|敌视|有点好感|好感|信赖|不信任|信任|戒备|依赖|亲近|疏远|爱慕|暗恋|厌恶|轻蔑|尊敬|敬重|忠诚|效忠|隶属|绝交/u;
 const milestones = new Set(['interaction', 'anniversary']);
 const legacyKinds = new Set(['debt', 'promise']);
+// Conservative fallback for writers that used "other" or "attitude" as an event log.
+// Keep the actual record intact until the user confirms a category in the editor.
+const instruction = /叮嘱|嘱咐|叮咛|叮囑/u;
+const handover = /(?:交给|交予|递给|交到|交出|移交|交由|托付给)/u;
+const oneOff = /今晚|今夜|当晚|当日|当天|这次|此次|本次|一晚|这回|本轮|期间|当天晚上/u;
+const lasting = /从此|长期|一直|今后|此后|永久|日后|不再|每次|一向|往后|依旧|始终|每逢|只要|反复|经常|逐渐|愿意|开始信|仍然|合作伙伴|搭档|师徒|同僚|同事|结盟|婚约|主仆|忠于|爱上|喜欢|憎恨|怀疑|防备|担心|在意|放心|放心不下|愿将|认可|认定|习惯/u;
+
+function episode(note) {
+    if (!['attitude', 'other', 'interaction'].includes(note.kind) || note.status !== 'active' || !note.state
+        || semanticLabel.test(note.state) || lasting.test(note.state)) return '';
+    if (instruction.test(note.state) || (instruction.test(note.topic) && /要求|提醒|务必|避免|不要|须|必须/u.test(note.state))) return 'instruction';
+    if ((handover.test(note.state) && oneOff.test(note.state))
+        || /(?:首次|初次|第一次)(?:见面|相遇|约会|出行|合作|共同|一起)|共同(?:夺得|赢得|拿下|完成)/u.test(note.state)) return 'event';
+    return '';
+}
+
+export function effectiveRelationKind(note) {
+    return !note.manualKind && episode(note) ? 'interaction' : note.kind;
+}
 function legacyState(note) {
     if (actionLabel.test(note.topic) || typeof note.evidence !== 'string') return '';
     return note.evidence.match(semanticLabel)?.[0] || '';
@@ -52,8 +80,8 @@ function personKey(owners, name) {
     return matches.size === 1 ? matches.values().next().value : null;
 }
 
-export function normalizeRelationNotes(value, { characters, strict = false, fromModel = false, allowLegacyKinds = false,
-    sourceText, publicText } = {}) {
+export function normalizeRelationNotes(value, { characters, strict = false, fromModel = false, allowLegacyKinds = false, preserveKind = false,
+    sourceText, publicText, onSkip } = {}) {
     const invalid = () => { if (strict) throw Error('人物关系档案格式无效'); };
     if (!Array.isArray(value) || value.length > 32) { invalid(); return []; }
     const owners = characterNames(characters), notes = [];
@@ -62,7 +90,10 @@ export function normalizeRelationNotes(value, { characters, strict = false, from
             || !plainText(raw.topic, 80) || !['active', 'ended'].includes(raw.status)
             || !['public', 'limited'].includes(raw.visibility) || !Array.isArray(raw.knownBy) || raw.knownBy.length > 16
             || !raw.knownBy.every(usableName)) { invalid(); continue; }
-        const legacy = legacyKinds.has(raw.kind), event = milestones.has(raw.kind);
+        const legacy = legacyKinds.has(raw.kind);
+        const action = fromModel && !preserveKind && typeof raw.state === 'string' && episode(raw);
+        const kind = action ? 'interaction' : raw.kind;
+        const event = milestones.has(kind);
         if (fromModel && !allowLegacyKinds && (legacy || (!event && actionLabel.test(raw.topic)))) continue;
         // Older writers may still include a quote. Check its audience before
         // discarding it, without requiring quotes for current summaries.
@@ -75,14 +106,21 @@ export function normalizeRelationNotes(value, { characters, strict = false, from
         if ((!legacy || state) && !plainText(state, 300)) { invalid(); continue; }
         if (fromModel && !event && !legacy && actionLabel.test(state)) continue;
         if ((raw.time && !plainText(raw.time, 100)) || (raw.place && !plainText(raw.place, 200))
-            || (raw.kind === 'anniversary' && !plainText(raw.time, 100))) { invalid(); continue; }
+            || (raw.kind === 'anniversary' && (!plainText(raw.time, 100) || (fromModel && !validAnniversaryDate(raw.time))))) { invalid(); continue; }
         const from = raw.from.trim(), to = raw.to.trim();
         const knownBy = [...new Set(raw.knownBy.map(name => name.trim()))];
         // A model supplies story names only. The plugin owns identity keys, taken from the ledger at this L0.
         const fromKey = fromModel || raw.fromKey === undefined ? personKey(owners, from) : raw.fromKey;
         const toKey = fromModel || raw.toKey === undefined ? personKey(owners, to) : raw.toKey;
         if (!plainText(fromKey, 200) || !plainText(toKey, 200) || fold(fromKey) === fold(toKey) || fold(from) === fold(to)) { invalid(); continue; }
-        const note = { from, to, fromKey, toKey, kind: raw.kind, topic: raw.topic.trim(), status: raw.status,
+        if (action === 'instruction' && !allowLegacyKinds
+            && /例行|日常|晨课|早课|失仪|准时|穿戴|按时|吃饭|添衣|休息/u.test(raw.topic + raw.state)
+            && !/因此|导致|以致|使得|结果|救下|改变|托付|诀别|临终|最后|遗言|约定|首次|初次|第一次/u.test(raw.topic + raw.state)) {
+            onSkip?.();
+            continue;
+        }
+        const note = { from, to, fromKey, toKey, kind, topic: raw.topic.trim(), status: raw.status,
+            ...(!fromModel && raw.manualKind === true ? { manualKind: true } : {}),
             visibility: raw.visibility, knownBy, ...(state ? { state: state.trim() } : {}),
             ...(raw.time ? { time: raw.time.trim() } : {}), ...(raw.place ? { place: raw.place.trim() } : {}) };
         notes.push(note);
@@ -113,14 +151,15 @@ export function buildRelationshipIndex(archive, characters = {}, { generationEnd
     for (const id of Object.keys(characters)) ensurePerson(id, id);
     const add = (record, fromKey, toKey, source) => {
         if (!fromKey || !toKey || fromKey === toKey) return;
-        const id = JSON.stringify([source, fromKey, toKey, record.note.kind, fold(record.note.topic)]);
+        const kind = effectiveRelationKind(record.note);
+        const id = JSON.stringify([source, fromKey, toKey, kind, fold(record.note.topic)]);
         const from = ensurePerson(fromKey, record.note.from), to = ensurePerson(toKey, record.note.to);
-        if (source === 'archive' && record.note.visibility === 'public') {
+        if (source === 'archive' && publicRelationship(record)) {
             publicNames.add(fold(record.note.from));
             publicNames.add(fold(record.note.to));
         }
         if (!edges.has(id)) {
-            const edge = { from, to, source, history: [] };
+            const edge = { from, to, source, kind, history: [] };
             edges.set(id, edge);
             from.outgoing.push(edge);
             // The two endpoint references serve legacy lookup, never a second direction.
@@ -217,7 +256,9 @@ export function projectRelationships(index, personId, { includeRecords = false }
         const buckets = new Map();
         for (const record of edge.history) {
             const current = record.note;
-            const bucket = milestones.has(current.kind) ? current.kind : current.visibility === 'public' ? 'public' : 'private';
+            // A single past event may be corrected to a narrower audience. Keep
+            // each revision in its history, with the original audience on it.
+            const bucket = milestones.has(edge.kind) ? edge.kind : current.visibility === 'public' ? 'public' : 'private';
             const text = current.state || legacyState(current);
             if (!text) continue;
             if (!buckets.has(bucket)) buckets.set(bucket, []);
@@ -229,17 +270,21 @@ export function projectRelationships(index, personId, { includeRecords = false }
                 roundRange: record.roundRange || '', ...(includeRecords ? { record } : {}) };
             // Keep edit/delete attached to the most recent copy, not a stale shadow.
             if (previous?.text === text && previous.status === current.status && previous.time === current.time
-                && previous.place === current.place) states.pop();
+                && previous.place === current.place && JSON.stringify(previous.audience) === JSON.stringify(state.audience)) states.pop();
             states.push(state);
         }
         for (const [bucket, states] of buckets) {
             const latest = states.at(-1);
             group[bucket].push({ from: { id: edge.from.id, name: edge.from.name }, to: group.target,
-                kind: note.kind, topic: note.topic, status: latest.status, states, audience: { ...latest.audience,
+                kind: edge.kind, topic: note.topic, status: latest.status, states, audience: { ...latest.audience,
                     knownBy: latest.audience.knownBy.slice() } });
         }
     }
-    for (const group of groups.values()) group.private = combinePrivateChanges(group.private, includeRecords);
+    for (const group of groups.values()) {
+        group.private = combinePrivateChanges(group.private, includeRecords);
+        const recent = row => Number(String(row.states.at(-1).roundRange).split('-').at(-1)) || 0;
+        group.interaction.sort((a, b) => recent(b) - recent(a));
+    }
     return [...groups.values()].filter(group => group.public.length || group.private.length || group.interaction.length || group.anniversary.length);
 }
 
@@ -269,20 +314,46 @@ function mentionedPeople(index, text) {
     return matches;
 }
 
-function anniversaryNear(time, storyTime) {
-    const current = parseStoryTime(storyTime);
-    const match = String(time || '').match(/(?:^|年|[-/.])(\d{1,2})(?:月|[-/.])(\d{1,2})日?(?:$|\s)/u);
-    if (current?.calendar !== 'gregorian' || !match) return false;
+// Preserve the original spelling in the archive. Only an explicit year establishes
+// a first occurrence. A leap year lets us validate a recurring February 29.
+function anniversaryDate(time) {
+    if (typeof time !== 'string') return null;
+    const date = fold(time).replace(/\s*([年月])\s*/gu, '$1').replace(/\s*[日号]/gu, '日');
+    const match = date.match(/^(?:(\d{4})[年./-])?(\d{1,2})[月./-](\d{1,2})日?(?:(?:\s+|t|(?<=日))(\d{1,2}:\d{2}))?$/u);
+    if (match) {
+        const [, year, month, day, clock] = match;
+        const monthDay = month + '-' + day;
+        const point = parseStoryTime((year || '2000') + '-' + monthDay + (clock ? ' ' + clock : ''));
+        return point && { monthDay, point: year ? point : null };
+    }
+    const point = parseStoryTime(date);
+    if (point?.calendar === 'ordinal') return { point };
+    // Named calendars can be recalled by topic, never inferred as Gregorian dates.
+    const named = date.match(/^(.+)月([初廿卅一二三四五六七八九十]+|初?\d{1,2})日?(?:$|\s)/u);
+    if (named && /\p{Script=Han}/u.test(named[1].replace('年', '') + named[2])) return {};
+    return null;
+}
+
+export function validAnniversaryDate(time) {
+    return Boolean(anniversaryDate(time));
+}
+
+function anniversaryNear(date, current) {
+    if (current?.calendar !== 'gregorian' || !date?.monthDay) return false;
     const year = new Date(current.day * 86400000).getUTCFullYear();
     return [year - 1, year, year + 1].some(y => {
-        const day = parseStoryTime(y + '-' + match[1] + '-' + match[2])?.day;
+        const day = parseStoryTime(y + '-' + date.monthDay)?.day;
         return day !== undefined && Math.abs(current.day - day) <= 3;
     });
 }
 
-function knowsRelationship(index, edge, record, viewers) {
-    const { note, sourceVisibility } = record;
-    const open = note.visibility === 'public' && (!sourceVisibility || sourceVisibility === 'public');
+export function publicRelationship({ note, sourceVisibility }) {
+    return note.visibility === 'public' && (!sourceVisibility || sourceVisibility === 'public');
+}
+
+export function knowsRelationship(index, edge, record, viewers) {
+    const { note } = record;
+    const open = publicRelationship(record);
     if (!viewers.length) return open;
     if (viewers.length > 1 && !open) return false;
     const allowed = new Set([edge.from.id]);
@@ -295,43 +366,54 @@ function knowsRelationship(index, edge, record, viewers) {
 
 export function recallRelationships(index, query, { viewerIds = [], storyTime = '' } = {}) {
     const viewers = [...new Set(viewerIds)];
-    const matches = mentionedPeople(index, query), hits = [], events = new Set();
-    const past = /当年|当时|记得|曾经|过去|从前|后来|往事|回忆|重逢|往来|相处|矛盾|冲突|决裂|和好|和解|第一次|怎么认识/u.test(query);
+    const current = parseStoryTime(storyTime);
+    const matches = mentionedPeople(index, query), hits = [], events = new Map();
+    const past = /当年|当时|记得|曾经|过去|从前|往事|回忆|想起|重逢|久别|好久不见|往来|相处|矛盾|冲突|决裂|和好|和解|第一次|怎么认识|如何认识|初遇|那次|那晚|以前/u.test(query);
+    const celebrating = /纪念|庆祝|周年/u.test(query);
+    const asked = fold(query);
     for (const edge of index.edges.values()) {
-        if (edge.source !== 'archive' || legacyKinds.has(edge.latest.note.kind)) continue;
-        // The public and personal aspects coexist. An ending on either lane
-        // supersedes just that lane and must not revive its earlier active state.
+        const { kind } = edge;
+        if (edge.source !== 'archive' || legacyKinds.has(kind)) continue;
+        const names = [matches.get(edge.from.id), matches.get(edge.to.id)].filter(Boolean);
+        if (!names.length) continue;
+        // Public and private attitudes coexist. An event has only one latest
+        // revision, even when a correction narrows who can recall it.
         const lanes = new Map();
         for (const row of edge.history) {
-            if (compareStoryTime(row.note.time, storyTime) === 'after') continue;
-            const lane = milestones.has(row.note.kind) ? row.note.kind : row.note.visibility;
-            lanes.set(lane, row);
+            const date = kind === 'anniversary' ? anniversaryDate(row.note.time) : null;
+            const point = date ? date.point : parseStoryTime(row.note.time);
+            if (compareParsedStoryTime(point, current) === 'after') continue;
+            lanes.set(milestones.has(kind) ? kind : row.note.visibility, { latest: row, date });
         }
-        for (const latest of lanes.values()) {
+        for (const { latest, date } of lanes.values()) {
             const note = latest.note;
             if (note.status === 'ended' || !knowsRelationship(index, edge, latest, viewers)) continue;
-            const names = [matches.get(edge.from.id), matches.get(edge.to.id)].filter(Boolean);
-            if (!names.length) continue;
-            const topic = note.topic.length > 1 && fold(query).includes(fold(note.topic));
-            if (note.kind === 'interaction' && !past && !topic) continue;
-            if (note.kind === 'anniversary' && !topic && !/纪念|庆祝|周年/u.test(query) && !anniversaryNear(note.time, storyTime)) continue;
+            const topic = note.topic.length > 1 && asked.includes(fold(note.topic));
+            const near = kind === 'anniversary' && anniversaryNear(date, current);
+            if (kind === 'interaction' && !past && !topic) continue;
+            if (kind === 'anniversary' && !topic && !celebrating && !near) continue;
             const state = note.state || legacyState(note);
             if (!state) continue;
-            const safe = { from: note.from, to: note.to, kind: note.kind, topic: note.topic, state, status: note.status,
+            const safe = { from: note.from, to: note.to, kind, topic: note.topic, state, status: note.status,
                 ...(note.time ? { time: note.time } : {}), ...(note.place ? { place: note.place } : {}) };
-            if (milestones.has(note.kind)) {
-                const id = JSON.stringify([edge.from.id, edge.to.id, note.topic]);
-                if (events.has(id)) continue;
-                events.add(id);
+            const hit = { ...latest, note: safe, names };
+            if (!milestones.has(kind)) hits.push(hit);
+            else {
+                // A celebration and its underlying event share a topic. Choose one
+                // only after applying audience and time limits to each candidate.
+                const id = JSON.stringify([edge.from.id, edge.to.id, fold(note.topic)]);
+                const priority = kind === 'interaction' ? 1 : celebrating || (near && !past) ? 2 : 0;
+                if (!events.has(id) || priority > events.get(id).priority) events.set(id, { priority, hit });
             }
-            hits.push({ ...latest, note: safe, names });
         }
     }
-    return hits.sort((a, b) => b.names.length - a.names.length || b.endMessageId - a.endMessageId).slice(0, 8);
+    for (const { hit } of events.values()) hits.push(hit);
+    const relevant = hit => Number(hit.note.topic.length > 1 && asked.includes(fold(hit.note.topic)));
+    return hits.sort((a, b) => b.names.length - a.names.length || relevant(b) - relevant(a) || b.endMessageId - a.endMessageId).slice(0, 8);
 }
 
 export function relationshipHints(archive, characters, dialogue, startMessageId) {
     const index = buildRelationshipIndex(archive, characters, { generationEnd: startMessageId - 1 });
     const hints = recallRelationships(index, dialogue).map(({ note }) => [note.from, note.to, note.kind, note.topic]);
-    return hints.length ? '\n【既有公开关系：[主体,对象,类别,事项]。仅供同方向沿用事项名，不推断反向或知情范围】\n' + JSON.stringify(hints) : '';
+    return hints.length ? '\n【既有公开往来 [主体,对象,类别,事项]。仅供同方向沿用事项名，不推断反向或知情范围】\n' + JSON.stringify(hints) : '';
 }

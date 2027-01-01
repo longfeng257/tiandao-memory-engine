@@ -77,9 +77,9 @@ function graph(index, person) {
     const active = index.people.get(person)?.edges.length ? person : '';
     const edges = active ? index.people.get(active).edges.slice() : [...index.edges.values()];
     edges.sort((a, b) => b.latest.endMessageId - a.latest.endMessageId);
-    const cards = edges.map(({ from, to, latest, history }) => {
+    const cards = edges.map(({ from, to, latest, history, kind }) => {
         const { note } = latest;
-        const label = join(RELATION_KINDS[note.kind] || '关系成长', note.topic);
+        const label = join(RELATION_KINDS[kind] || '关系成长', note.topic);
         return { ...card('', join(from.name, label, to.name), relationRow(latest)),
             edge: { from, to, label, active }, keywords: list([...from.names, ...to.names]),
             history: history.slice(0, -1).reverse(), row: relationRow, label: '此前关系' };
@@ -227,7 +227,7 @@ function timeline(memory, person, index, atlas, groups, world) {
     for (const edge of index.people.get(active)?.edges || []) {
         if (edge.source !== 'archive') continue;
         for (const r of edge.history) cards.push({ n: parseRoundRange(r.roundRange).end,
-            ...card(RELATION_KINDS[r.note.kind], join(`${edge.from.name} → ${edge.to.name}`, r.note.topic), relationRow(r)) });
+            ...card(RELATION_KINDS[edge.kind], join(`${edge.from.name} → ${edge.to.name}`, r.note.topic), relationRow(r)) });
     }
     if (active) {
         let previous;

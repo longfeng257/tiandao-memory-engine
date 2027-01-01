@@ -77,7 +77,7 @@ import { hostRoleplayNames } from './roleplay-context.js';
 import { clearDryRunPrompts, publishDryRunPrompts } from "./prompt-bridge.js";
 import { buildWidgetMarkup } from "./widget-template.js";
 import { bindLedgerOverview, buildLedgerOverview } from './ledger-overview.js';
-import { bindCharacterArchive, characterCard, characterDirectory, characterIcon, characterItems, characterRelations, renderCharacterEmpty } from './character-archive.js';
+import { bindCharacterArchive, characterCard, characterDirectory, characterIcon, characterItems, characterRelations, characterStamp, characterSummary, renderCharacterEmpty } from './character-archive.js';
 import { normalizeNarrativeNotes } from './narrative-memory.js';
 import { buildLiveArchiveSource, getArchiveReadView, invalidateNarrativeArchiveRange, liveArchiveId } from './live-archive.js';
 import { buildEvidenceView, publicEvidenceText } from './evidence-view.js';
@@ -88,7 +88,7 @@ import { updatePlanEditor } from './character-plans.js';
 import { characterKnowledge } from './character-memory.js';
 import { characterExperiences } from './character-events.js';
 import { bindMvuReader } from './mvu-reader.js';
-import { archiveRecordKey, locateArchiveRecord, changeArchiveRecord, archiveEditFields, growthRecord,
+import { archiveRecordKey, locateArchiveRecord, changeArchiveRecord, archiveEditFields, relationHistoryKeys, growthRecord,
     playerArchiveView, roundArchiveChanges } from './archive-records.js';
 import { bindArchiveHelp, paginateArchive } from "./archive-view-ui.js";
 import { cleanupPages, scanMemoryCleanup, reviewMemoryCleanup, applyMemoryCleanup } from './memory-cleanup.js';
@@ -4960,7 +4960,7 @@ function archiveRecordActions(field, record, label = '') {
     </div>`;
 }
 
-function archiveRecordEditor(target) {
+function archiveRecordEditor(target, historyCount = 0) {
     const fields = archiveEditFields(target).map(({ name, label, max, initial, choices }) => {
         const attr = `data-archive-input="${name}" class="tiandao-input" maxlength="${max}"`;
         const value = escapeHTML(initial);
@@ -4968,35 +4968,59 @@ function archiveRecordEditor(target) {
             .map(([id, text]) => `<option value="${id}"${initial === id ? ' selected' : ''}>${text}</option>`).join('')}</select>`
             : ['event', 'activity', 'state', 'text', 'observable'].includes(name)
                 ? `<textarea ${attr} rows="2">${value}</textarea>` : `<input ${attr} value="${value}">`;
-        return `<label>${label}${input}</label>`;
+        const scope = name === 'kind' && historyCount ? `<label class="sw-record-history" hidden>修改范围
+            <select class="tiandao-select" data-relation-scope>
+                <option value="">请选择修改范围</option>
+                <option value="one">仅改本条</option>
+                <option value="history">连同此前 ${historyCount} 条一起改</option>
+            </select>
+            <small>仅改本条时，旧分类里的上一条记录可能重新生效。一起修改时，此前记录只改分类。</small>
+        </label>` : '';
+        return `<label>${label}${input}</label>${scope}`;
     });
     return `<div class="sw-record-fields">${fields.join('')}<div role="alert"></div>
         <button type="button" class="tiandao-btn tiandao-btn-sm tiandao-btn-primary" data-archive-action="save">保存</button>
         <button type="button" class="tiandao-btn tiandao-btn-sm" data-archive-action="cancel">取消</button></div>`;
 }
 
-async function saveArchiveRecord(field, key, patch) {
+async function saveArchiveRecord(field, key, patch, historyKeys) {
     if (memoryOperationBusy() || isHostGenerating()) throw Error('请等待当前任务完成后再修改档案');
     const ctx = getSTContext(), memory = getChatMemory();
     const isActive = captureChatSaveIdentity(ctx, ctx.chatMetadata || window.chat_metadata);
     const before = clonePlainData(memory), draft = clonePlainData(memory);
-    changeArchiveRecord(draft, getStateSaveKey(ctx), field, key, patch, ledgerUserNames(ctx));
+    const updatedKey = changeArchiveRecord(draft, getStateSaveKey(ctx), field, key, patch, ledgerUserNames(ctx), historyKeys);
     if (field === 'growth' || field === 'todo') {
         stampLatestL0StateSnapshot(draft);
         const latest = draft.archivePool.findLast(entry => entry.level === 0);
         if (latest) draft.levels[0] = draft.levels[0].map(item => item.id === latest.id ? latest : item);
     }
-    const checkpoint = checkpointBeforeChange(patch ? '编辑档案条目' : '删除档案条目', memory);
+    const checkpoint = checkpointBeforeChange(historyKeys?.length ? '批量修改往来分类' : patch ? '编辑档案条目' : '删除档案条目', memory);
     if (!checkpoint) throw Error('未能建立恢复点，本次修改未保存');
     await saveCheckpointedEdit(checkpoint, () => overwriteMemoryData(memory, draft), () => overwriteMemoryData(memory, before));
     if (isActive()) {
         lastCharacterArchiveHtml = '';
         discardCleanupPreview();
     }
-    await reportSavedMemoryChange(isActive, checkpoint, patch ? '档案条目已更新' : '档案条目已删除');
+    const message = historyKeys?.length ? `已修改 ${historyKeys.length + 1} 条往来分类`
+        : patch ? '档案条目已更新' : '档案条目已删除';
+    await reportSavedMemoryChange(isActive, checkpoint, message);
+    // The widget redraw above is queued for the next animation frame.
+    if (updatedKey && field === 'relationNotes') window.requestAnimationFrame?.(() => {
+        if (!isActive()) return;
+        const panel = document.getElementById('tiandao_characters_panel');
+        const row = panel?.querySelector(`[data-ledger-card]:not([hidden]) [data-cast-pane="relations"]:not([hidden]) [data-archive-key="${updatedKey}"]`);
+        if (row && !panel.closest('[hidden]')) {
+            // A reclassified entry may now sit inside a different, closed group.
+            for (let fold = row.closest('details'); fold && panel.contains(fold); fold = fold.parentElement.closest('details')) fold.open = true;
+            row.querySelector('[data-archive-action="edit"]')?.focus({ preventScroll: true });
+            row.closest('.sw-cast-entry')?.scrollIntoView({ block: 'nearest' });
+        }
+    });
 }
 
 function bindArchiveRecordUI() {
+    // Keep the exact history the user was offered, even if the archive changes before save.
+    const historyEditors = new WeakMap();
     document.getElementById('tiandao_tab_archive_content')?.addEventListener('click', async event => {
         const button = event.target.closest?.('[data-archive-action]');
         const row = button?.closest('[data-archive-key]');
@@ -5011,7 +5035,8 @@ function bindArchiveRecordUI() {
             return;
         }
         try {
-            const target = locateArchiveRecord(getChatMemory(), getStateSaveKey(getSTContext()), field, key);
+            const memory = getChatMemory(), scope = getStateSaveKey(getSTContext());
+            const target = locateArchiveRecord(memory, scope, field, key);
             const viewer = row.dataset.todoViewer || button.closest('[data-ledger-card]')?.dataset.ledgerCard;
             if (field === 'todo' && viewer) {
                 const visible = todoForViewer(target.value, viewer);
@@ -5019,9 +5044,27 @@ function bindArchiveRecordUI() {
                 target.value = visible;
             }
             if (action === 'edit') {
+                const keys = field === 'relationNotes' && !['debt', 'promise'].includes(target.value.kind)
+                    ? relationHistoryKeys(memory, scope, key) : [];
                 for (const child of row.children) child.hidden = true;
-                row.insertAdjacentHTML('beforeend', archiveRecordEditor(target));
-                if (field === 'todo') updatePlanEditor(row.querySelector('.sw-record-fields'));
+                row.insertAdjacentHTML('beforeend', archiveRecordEditor(target, keys.length));
+                const form = row.querySelector('.sw-record-fields');
+                if (field === 'todo') updatePlanEditor(form);
+                if (keys.length) {
+                    const kind = form.querySelector('[data-archive-input="kind"]');
+                    const choice = form.querySelector('[data-relation-scope]');
+                    const initial = kind.value;
+                    historyEditors.set(form, { keys, initial, choice });
+                    kind.addEventListener('change', () => {
+                        choice.parentElement.hidden = kind.value === initial;
+                        choice.required = kind.value !== initial;
+                        choice.value = '';
+                        form.querySelector('[role="alert"]').textContent = '';
+                    });
+                    choice.addEventListener('change', () => {
+                        form.querySelector('[role="alert"]').textContent = '';
+                    });
+                }
                 row.querySelector('[data-archive-input]').focus();
                 return;
             }
@@ -5031,8 +5074,18 @@ function bindArchiveRecordUI() {
                 .map(node => [node.dataset.archiveInput, node.value])) : null;
             // A participant may still see an earlier status until the news reaches them.
             if (field === 'todo' && patch && patch.status === todoStatus(target.value)) delete patch.status;
+            let historyKeys;
+            const history = historyEditors.get(editor);
+            if (history && patch && patch.kind !== history.initial) {
+                if (!history.choice.value) {
+                    editor.querySelector('[role="alert"]').textContent = '请选择仅改本条，或连同此前记录一起修改分类';
+                    history.choice.focus();
+                    return;
+                }
+                if (history.choice.value === 'history') historyKeys = history.keys;
+            }
             button.disabled = true;
-            await saveArchiveRecord(field, key, patch);
+            await saveArchiveRecord(field, key, patch, historyKeys);
         } catch (error) {
             const text = memoryOperationError(error);
             if (editor) editor.querySelector('[role="alert"]').textContent = text;
@@ -5126,26 +5179,11 @@ function renderCharacterArchive(planningMemory = null, memoryData = null) {
 
 function buildCharacterRelationships(index, name, characters, enabled, variableEntries) {
     const rows = index ? projectRelationships(index, name, { includeRecords: true }) : [];
-    const lane = (label, items) => !items.length ? '' : '<div class="sw-relation-lane"><b>' + label + '</b>'
-        + items.map(({ states, status, topic }) => {
-            const describe = state => {
-                const { record } = state;
-                const { note, growth } = record;
-                const stamp = [note.time, note.place].filter(Boolean).map(escapeHTML).join('　');
-                const title = !['interaction', 'anniversary'].includes(note.kind) && topic !== state.text ? escapeHTML(topic) + '　' : '';
-                const linked = state.growthRecord;
-                const actions = growth ? archiveRecordActions('growth', growthRecord(name, growth, record.point))
-                    : archiveRecordActions('relationNotes', record, linked ? '关系' : '')
-                        + (linked ? archiveRecordActions('growth', growthRecord(name, linked.growth, linked.point), '成长') : '');
-                return '<article class="sw-cast-entry"><div>' + (stamp ? '<small class="sw-cast-stamp">' + stamp + '</small>' : '')
-                    + title + escapeHTML(state.text) + ((state.status || status) === 'ended' ? ' · 已结束' : '') + '</div>' + actions + '</article>';
-            };
-            const history = states.slice(0, -1).reverse();
-            return '<div class="sw-relation-state">' + describe(states.at(-1))
-                + (history.length ? '<details data-fold="' + escapeHTML(label + ':' + topic) + '"><summary>关系历程 · ' + history.length + ' 条</summary>'
-                    + history.map(describe).join('') + '</details>' : '') + '</div>';
-        }).join('') + '</div>';
-    return characterRelations(name, characters, rows, variableEntries, enabled, lane);
+    const actions = (record, linked) => record.growth
+        ? archiveRecordActions('growth', growthRecord(name, record.growth, record.point))
+        : archiveRecordActions('relationNotes', record, linked ? '关系' : '')
+            + (linked ? archiveRecordActions('growth', growthRecord(name, linked.growth, linked.point), '成长') : '');
+    return characterRelations(name, characters, rows, variableEntries, enabled, actions);
 }
 
 let worldViewScope = '', worldPage = 0;
@@ -5845,7 +5883,7 @@ function archiveFieldProgress(sources, field, throughRound, { explicitOnly = fal
 }
 
 function getArchiveSyncProgress(memoryData, settings, throughRound) {
-    const labels = { placeNotes: '地点', relationNotes: '关系', narrativeNotes: '剧情', worldNotes: '世界' };
+    const labels = { placeNotes: '地点', relationNotes: '往来', narrativeNotes: '剧情', worldNotes: '世界' };
     const enabled = [settings.placeMemory === true && 'placeNotes', settings.relationshipMemory === true && 'relationNotes',
         settings.narrativeMemory === true && 'narrativeNotes', settings.worldMode && settings.worldMode !== 'off' && 'worldNotes']
         .filter(Boolean);
@@ -5925,6 +5963,7 @@ function captureLedgerDisclosureState(root, scope) {
     const directory = root.querySelector('.sw-ledger-directory');
     const scroll = directory && [directory.scrollTop, directory.scrollLeft];
     const key = node => JSON.stringify([node.closest('[data-ledger-card]')?.dataset.ledgerCard,
+        node.closest('[data-towards]')?.dataset.towards,
         node.dataset.fold || node.classList[0], node.closest('[data-ledger-task]')?.dataset.ledgerTask]);
     const folds = new Map();
     if (sameChat) for (const node of root.querySelectorAll('details')) folds.set(key(node), node.open);
@@ -6012,11 +6051,13 @@ function characterSection(title, symbol, rows) {
     return rows ? '<section class="sw-cast-block"><h4>' + characterIcon(symbol) + title + '</h4>' + rows + '</section>' : '';
 }
 
-function characterEntry({ time, place, body, trigger }, actions = '') {
-    const stamp = [time, place].filter(Boolean).map(escapeHTML).join('　');
+function characterEntry({ time, place, body: rawBody, trigger: rawTrigger }, actions = '') {
+    const body = characterSummary(rawBody), trigger = characterSummary(rawTrigger);
+    if (!body && !trigger && !actions) return '';
+    const content = escapeHTML(body) + (trigger ? '<small class="sw-cast-stamp">契机　' + escapeHTML(trigger) + '</small>' : '');
+    const stamp = [time, place].map(characterStamp).filter(Boolean).map(escapeHTML).join('　');
     return '<article class="sw-cast-entry"><div>' + (stamp ? '<small class="sw-cast-stamp">' + stamp + '</small>' : '')
-        + escapeHTML(body) + (trigger ? '<small class="sw-cast-stamp">契机　' + escapeHTML(trigger) + '</small>' : '')
-        + '</div>' + actions + '</article>';
+        + content + '</div>' + actions + '</article>';
 }
 
 function buildLedgerGrowthTimeline(info, chars, name) {
@@ -7690,7 +7731,7 @@ function bindSettingsUI() {
         updateStatusBar(enabled ? '地点档案已开启，从下一次归档开始记录' : '地点档案已暂停，仍可在「档案 → 地点」查看已有记录');
     });
     bindCheck('tiandao_relationship_memory', 'relationshipMemory', () => {
-        invalidateActiveSummaryWork('人物关系开关已变更');
+        invalidateActiveSummaryWork('人物往来开关已变更');
         refreshPromptInjection('', { allowNetwork: false }).catch(() => {});
         renderCharacterArchive();
     });

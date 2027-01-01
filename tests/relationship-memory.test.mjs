@@ -1,9 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { buildRelationshipIndex, normalizeRelationNotes, outgoingRelationships, projectRelationships, recallRelationships, relationshipHints } from '../relationship-memory.js';
+import { buildRelationshipIndex, normalizeRelationNotes, outgoingRelationships, projectRelationships, recallRelationships, relationshipHints, validAnniversaryDate } from '../relationship-memory.js';
 import { createEmptyMemoryData, DEFAULT_SETTINGS, summarizeSingleTurn, rollbackMemoryFromMessageIndex } from '../memory-engine.js';
 import { createMemoryBackup, parseMemoryBackup } from '../memory-backup.js';
 import { buildChatHistoryReplacement } from '../history-builder.js';
+import { buildLiveArchiveSource } from '../live-archive.js';
 
 const note = (extra = {}) => ({ from: '阿绫', to: '沈舟', fromKey: '阿绫', toKey: '沈舟', kind: 'debt', topic: '铜印',
     status: 'active', visibility: 'public', knownBy: ['阿绫', '沈舟'], evidence: '阿绫当众向沈舟借走铜印。', ...extra });
@@ -15,6 +16,112 @@ const friend = note({ kind: 'attitude', topic: '看待对方', knownBy: ['阿绫
 const enemy = note({ from: '沈舟', to: '阿绫', fromKey: '沈舟', toKey: '阿绫', kind: 'attitude', topic: friend.topic,
     visibility: 'limited', knownBy: ['沈舟'], evidence: '沈舟心里却把阿绫当作敌人。' });
 const summary = ({ evidence, ...record }, state) => ({ ...record, state });
+
+const staff = { from: '维安诺', to: '阿斯塔', kind: 'other', topic: '晨课执杖叮嘱', status: 'active',
+    state: '要求其在四刻钟晨课期间稳定把持纯银十字权杖避免失仪', visibility: 'public', knownBy: [] };
+const key = { ...staff, kind: 'attitude', topic: '奖励与主导权', visibility: 'limited',
+    state: '将锁具钥匙交给阿斯塔，允许并默许由阿斯塔主导今晚的行动', time: '2026.01.27', place: '寝居' };
+const cast = { 维安诺: {}, 阿斯塔: {} };
+
+test('旧档的执杖提醒和交钥匙只作经历展示，原文可定位，长期态度仍按原方向独立生效', () => {
+    const trust = { ...key, state: '从此信任阿斯塔，愿意长期交由他主导' };
+    const archive = [entry(1, trust, key), entry(2, staff)], before = structuredClone(archive);
+    const index = buildRelationshipIndex(archive, cast);
+    const [rows] = projectRelationships(index, '维安诺', { includeRecords: true });
+    assert.deepEqual(rows.interaction.map(row => row.states[0].record.note), [staff, key]);
+    assert.equal(rows.interaction[0].states[0].record.note, staff);
+    assert.deepEqual(rows.public, []);
+    assert.deepEqual(rows.private.map(r => r.states[0].text), [trust.state]);
+    assert.deepEqual(projectRelationships(index, '阿斯塔'), []);
+    assert.deepEqual(archive, before);
+    const recall = (text, viewerIds = ['维安诺'], storyTime = '') =>
+        recallRelationships(index, text, { viewerIds, storyTime }).map(hit => hit.note.state);
+    assert.deepEqual(recall('阿斯塔'), [trust.state]);
+    assert.deepEqual(recall('阿斯塔以前的往事', []), [staff.state]);
+    assert.deepEqual(recall('阿斯塔回忆', ['阿斯塔']), []);
+    assert.deepEqual(recall('两人重逢，阿斯塔', ['维安诺', '阿斯塔']), []);
+    assert.deepEqual(recall('阿斯塔当时', ['维安诺'], '2026.01.26'), [staff.state]);
+    assert.deepEqual(recall('阿斯塔的奖励与主导权'), [trust.state, key.state]);
+    assert.equal(relationshipHints(archive, cast, '阿斯塔', 4), '');
+    assert.match(relationshipHints(archive, cast, '阿斯塔记得晨课执杖叮嘱', 4), /interaction/);
+});
+
+test('同一经历收窄知情范围后不回退旧的公开版本，旧时点和此前记录仍可查', () => {
+    const first = { ...key, visibility: 'public', time: '2026.01.20' };
+    const index = buildRelationshipIndex([entry(1, first), entry(2, key)], cast);
+    const query = '阿斯塔记得那次吗';
+    assert.deepEqual(recallRelationships(index, query), []);
+    assert.equal(recallRelationships(index, query, { storyTime: '2026.01.25' })[0].note.time, first.time);
+    assert.equal(recallRelationships(index, query, { viewerIds: ['维安诺'] })[0].note.time, key.time);
+    const [row] = projectRelationships(index, '维安诺')[0].interaction;
+    assert.deepEqual(row.states.map(s => s.audience.visibility), ['public', 'limited']);
+});
+
+test('写入排除日常提醒，保留有后果的互动，模型无法自行锁定分类', () => {
+    const model = records => normalizeRelationNotes(records, { fromModel: true, characters: cast });
+    const consequence = { ...staff, state: staff.state + '，因此救下同行者' };
+    assert.deepEqual(model([staff, { ...staff, kind: 'interaction' }]), []);
+    const live = buildLiveArchiveSource({ archive: { relationNotes: [staff] } }, { relationshipMemory: true },
+        { startMessageId: 0, endMessageId: 1, roundRange: '1', sourceText: staff.state, characters: cast });
+    assert.deepEqual(live.processed, ['relationNotes']);
+    assert.equal(live.archiveIssues, undefined);
+    assert.equal(live.relationNotes, undefined);
+    const fresh = model([{ ...key, manualKind: true }, consequence, { ...key, state: '愿意今后一直让他主导' }]);
+    assert.deepEqual(fresh.map(n => n.kind), ['interaction', 'interaction', 'attitude']);
+    assert.ok(fresh.every(n => !Object.hasOwn(n, 'manualKind')));
+    assert.deepEqual(model([{ ...key, kind: 'anniversary', time: '日后' }]), []);
+    const limited = { ...entry(1, staff), visibility: 'private' };
+    assert.deepEqual(recallRelationships(buildRelationshipIndex([limited], cast), '维安诺回忆晨课执杖叮嘱'), []);
+});
+
+test('演绎遇到明确回忆才用经历，同主题纪念日按日期或庆祝场景选取且不重复', () => {
+    const memory = createEmptyMemoryData();
+    const date = { ...staff, kind: 'anniversary', time: '1月27日', state: '执杖纪念日' };
+    memory.archivePool = [entry(1, staff, date)];
+    const index = buildRelationshipIndex(memory.archivePool, cast);
+    assert.deepEqual(recallRelationships(index, '维安诺', { storyTime: '2026-01-25' }).map(h => h.note.kind), ['anniversary']);
+    assert.deepEqual(recallRelationships(index, '维安诺', { storyTime: '2026-01-20' }), []);
+    const render = query => {
+        const chat = [true, false, true].map(is_user => ({ is_user, mes: query }));
+        return buildChatHistoryReplacement(memory, chat, chat, { ...DEFAULT_SETTINGS, relationshipMemory: true,
+            autoHideOldMessages: false, sceneMemory: false }, [], '', { generationEnd: 2, relationshipQuery: query,
+            relationshipLedger: { characters: cast } }).messages.filter(m => m.extra?.suwei_kind === 'relationship').map(m => m.mes);
+    };
+    assert.deepEqual(render('维安诺'), []);
+    const past = render('维安诺记得晨课执杖叮嘱吗');
+    assert.equal(past.length, 1);
+    assert.match(past[0], /【相处经历[\s\S]*一次行动不代表长期身份/);
+    assert.doesNotMatch(past[0], /当时成立|纪念日/);
+    const celebration = render('维安诺庆祝晨课执杖叮嘱周年');
+    assert.equal(celebration.length, 1);
+    assert.match(celebration[0], /【纪念日[\s\S]*不默认双方已有庆祝约定/);
+});
+
+test('纪念日校验和周年触发共用日期规则，保留原写法且不提前透露首次发生时间', () => {
+    const anniversary = time => ({ ...staff, kind: 'anniversary', time, state: '执杖纪念日' });
+    const recall = (time, storyTime, query = '维安诺') =>
+        recallRelationships(buildRelationshipIndex([entry(1, anniversary(time))], cast), query, { storyTime });
+    for (const time of ['4月3号', '4 月 3 日', '４月３日', '04/03', '2026年4月3号', '2026-04-03T21:00']) {
+        assert.ok(validAnniversaryDate(time), time);
+        assert.equal(recall(time, '2027-04-03')[0]?.note.time, time);
+        assert.equal(recall(time, '2027-03-31').length, 1, time);
+        assert.deepEqual(recall(time, '2027-04-07'), [], time);
+    }
+    for (const time of ['2月31号', '4月333日', '13月1号', '2025年2月29号', '2026-04-03T25:00']) {
+        assert.equal(validAnniversaryDate(time), false, time);
+        assert.deepEqual(normalizeRelationNotes([anniversary(time)], { characters: cast, fromModel: true }), [], time);
+    }
+    assert.deepEqual(recall('2028 年 4 月 3 号', '2027-04-03', '维安诺庆祝周年'), []);
+    assert.deepEqual(recall('2026-04-03T21:00', '2026-04-03 20:59', '维安诺庆祝周年'), []);
+    assert.equal(recall('2月29号', '2028-02-29').length, 1);
+    assert.deepEqual(recall('2月29号', '2027-02-28'), []);
+    assert.equal(recall('1月1号', '2027-12-30').length, 1);
+    for (const time of ['霜月二日', '教历四二七年腊月廿三日 07:00', '新历三年4月3日', '4月初三', '第3天']) {
+        assert.ok(validAnniversaryDate(time), time);
+        assert.deepEqual(recall(time, '2027-01-02'), []);
+        assert.equal(recall(time, '2027-01-02', '维安诺庆祝周年')[0]?.note.time, time);
+    }
+});
 
 test('outgoing lookup uses stable subject keys, includes empty ledger people and never mirrors a note', () => {
     const ledger = { a: characters.阿绫, b: characters.沈舟, c: { canonicalName: '苏云', aliases: ['沈先生'] } };

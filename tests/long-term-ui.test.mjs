@@ -233,7 +233,7 @@ test('人物数值保留零与布尔值，总览只列变化的子键且转义�
     engine.recordStateLedger(memory, { endMessageId: 3, roundNumber: 2 }, ledger(0));
     const card = h.api.buildLedgerHtml(memory, undefined, { view: 'characters' });
     assert.match(card, /状态数值[\s\S]*体力<\/span><code>0<\/code>/);
-    assert.match(card, /data-ledger-jump="林舟"[\s\S]*信任<\/span><code>0<\/code>[\s\S]*同盟<\/span><code>否<\/code>/);
+    assert.match(card, /data-towards="林舟"[\s\S]*信任<\/span><code>0<\/code>[\s\S]*同盟<\/span><code>否<\/code>[\s\S]*data-ledger-jump="林舟"/);
     assert.equal(memory.stateLedger.characters.旅人.variables.relationships.林舟.同盟, false);
     assert.doesNotMatch(card, /<img src=x>|<b>0<\/b>/);
     const overview = h.api.buildLedgerHtml(memory, undefined, { view: 'overview' });
@@ -250,7 +250,7 @@ test('人物档案在同一张人物卡中同时保留经历、时间线、关�
     ledger.todosAndPromises = [{ id: 'apply', ownerId: '旅人', text: '补办通行证' }];
     engine.recordStateLedger(memory, { endMessageId: 1, roundNumber: 1 }, ledger);
     const card = h.api.buildLedgerHtml(memory, undefined, { view: 'characters' });
-    for (const heading of ['个人经历', '失去通行证', '知情范围', '听说渡口已开放', '个人时间线', '人物关系', '人物待办', '当前穿着', '随身道具']) {
+    for (const heading of ['个人经历', '失去通行证', '知情范围', '听说渡口已开放', '个人时间线', '人物往来', '人物待办', '当前穿着', '随身道具']) {
         assert.match(card, new RegExp(heading));
     }
     assert.doesNotMatch(card, /tiandao_character_view|人物视图|衣物与随身记录/);
@@ -487,6 +487,53 @@ test('人物时间线和人物卡按本人已知安排检查编辑与删除，�
     }
     assert.deepEqual(h.confirmations, []);
     assert.equal(memory.stateLedger.todosAndPromises[0].text, '桥头会合');
+});
+
+test('有历史的往来改分类要明确选择范围，改回原分类会清空选择，整组只保存一次', async () => {
+    const h = harness(), memory = h.current().chatMetadata.tiandao_memory;
+    const base = { from: '小满', to: '沈知微', fromKey: '小满', toKey: '沈知微', kind: 'other', topic: '城门托付',
+        status: 'active', visibility: 'public', knownBy: [] };
+    memory.stateLedger.characters = { 小满: {}, 沈知微: {} };
+    memory.archivePool = ['把钥匙留给沈知微', '只托她看管一晚'].map((state, i) => ({ id: 'group-' + i, level: 0,
+        roundRange: String(i + 1), startMessageId: i * 2, endMessageId: i * 2 + 1, text: state, relationNotes: [{ ...base, state }] }));
+    memory.levels[0] = structuredClone(memory.archivePool);
+    h.settings.relationshipMemory = true;
+    const latest = h.api.getChatMemory().archivePool.at(-1);
+    const html = h.api.archiveRecordActions('relationNotes', { ...latest, sourceId: latest.id, note: latest.relationNotes[0] });
+    const archiveKey = html.match(/data-archive-key="([^"]+)"/)[1];
+    const events = {}, alert = {}, control = value => ({ value, parentElement: { hidden: true },
+        focus() { this.focused = true; }, addEventListener(type, fn) { this[type] = fn; } });
+    const kind = { ...control('other'), dataset: { archiveInput: 'kind' } }, choice = control('');
+    const form = { querySelectorAll: () => [kind], querySelector: selector => ({
+        '[data-archive-input="kind"]': kind, '[data-relation-scope]': choice, '[role="alert"]': alert,
+    })[selector] };
+    const row = { dataset: { archiveField: 'relationNotes', archiveKey }, children: [],
+        insertAdjacentHTML(_pos, content) { this.content = content; },
+        querySelector(selector) { return selector === '.sw-record-fields' ? this.content && form : kind; } };
+    h.nodes.set('tiandao_tab_archive_content', { addEventListener(type, listener) { events[type] = listener; } });
+    h.api.bindArchiveRecordUI();
+    const click = action => events.click({ target: { closest: () => ({ dataset: { archiveAction: action }, closest: () => row }) } });
+    await click('edit');
+    assert.ok(row.content, h.status.at(-1));
+    assert.match(row.content, /class="sw-record-history" hidden[\s\S]*?连同此前 1 条一起改/);
+    kind.value = 'interaction'; kind.change();
+    assert.equal(choice.parentElement.hidden, false);
+    await click('save');
+    assert.equal(choice.focused, true);
+    assert.match(alert.textContent, /请选择/);
+    assert.equal(h.saves(), 0);
+    choice.value = 'history'; choice.change();
+    assert.equal(alert.textContent, '');
+    kind.value = 'other'; kind.change();
+    assert.equal(choice.parentElement.hidden, true);
+    assert.equal(choice.value, '');
+    kind.value = 'interaction'; kind.change();
+    choice.value = 'history'; choice.change();
+    await click('save');
+    assert.equal(h.saves(), 1);
+    assert.ok(memory.archivePool.every(row => row.relationNotes[0].kind === 'interaction'));
+    assert.equal(memory.archivePool[0].relationNotes[0].state, '把钥匙留给沈知微');
+    assert.deepEqual(memory.levels[0], memory.archivePool);
 });
 
 test('档案委托点击覆盖编辑取消、校验、删除确认与保存失败重试', async () => {
@@ -817,17 +864,130 @@ test('character cards show projected relationship state without original evidenc
     const data = h.api.getChatMemory();
     const index = relationships.buildRelationshipIndex(memory.archivePool, data.stateLedger.characters);
     const html = h.api.buildLedgerHtml(data, undefined, { view: 'characters', relations: index, characterQuery: '' });
-    assert.match(html, /人物关系/);
-    assert.match(html, /沈舟/);
-    assert.match(html, /公开关系[\s\S]*?信任\s+仍然信任/);
-    assert.match(html, /关系历程 · 1 条/);
-    assert.match(html, /私下关系/);
-    assert.match(html, /戒备\s+已不再戒备/);
-    assert.match(html, /· 已结束/);
+    assert.match(html, /人物往来/);
+    assert.match(html, /data-towards="沈舟">\s*<details data-fold="contact" open>\s*<summary><h4>/);
+    assert.match(html, /data-fold="态度与情感" open>\s*<summary><h5>态度与情感<small>1 条/);
+    assert.match(html, /<h6>信任<\/h6><span data-audience="public">公开[\s\S]*?<p>仍然信任<\/p>/);
+    assert.match(html, /此前记录 · 1 条/);
+    assert.doesNotMatch(html, /私下关系|公开关系|data-fold="(?:当前关系|相处经历|纪念日)"/);
+    assert.match(html, /data-fold="已结束的往来">\s*<summary><h5>已结束的往来<small>1 条/);
+    assert.match(html, /<small class="sw-contact-origin">态度与情感<\/small><h6>戒备<\/h6>[\s\S]*?未记录其他知情人[\s\S]*?<p>已不再戒备<\/p>/);
     assert.match(html, /阿绫的视角/);
     assert.doesNotMatch(html, /data-ledger-jump="沈舟"/);
-    assert.doesNotMatch(html, /阿绫当众信任沈舟|私下戒备沈舟|触发依据|约定以铜印为凭/);
-    assert.doesNotMatch(html, /约定以铜印为凭/);
+    assert.doesNotMatch(html, /阿绫当众信任沈舟|私下戒备沈舟|阿绫仍然信任沈舟|触发依据|约定以铜印为凭|来源于|第\s*\d+\s*轮/);
+});
+
+test('往来按对象、分类与事项分层，长列表先折叠，空分类省略，零值在分类之前', () => {
+    const h = harness(1), memory = h.current().chatMetadata.tiandao_memory;
+    h.settings.relationshipMemory = true;
+    const characters = { 阿绫: { variables: { relationships: { 沈舟: { 信任: 0 } } } }, 沈舟: {}, 苏晚: {} };
+    memory.stateLedger.characters = characters;
+    const notes = ['other', 'attitude', 'interaction', 'interaction', 'interaction', 'anniversary'].map((kind, i) => ({
+        from: '阿绫', to: '沈舟', kind, topic: '事项' + i, state: '记录' + i, time: '3月1日',
+        status: 'active', visibility: 'public', knownBy: [],
+    }));
+    const relations = relationships.buildRelationshipIndex([{ level: 0, startMessageId: 0, endMessageId: 1,
+        relationNotes: [...notes, ...notes.slice(2, 5).map(item => ({ ...item, to: '苏晚' }))] }], characters);
+    const html = h.api.buildLedgerHtml(memory, undefined, { view: 'characters', relations });
+    assert.match(html, /data-cast-tab="relations"[^>]*>[\s\S]*?往来<small>2<\/small>/);
+    const [, first, other] = html.split(/<article class="sw-cast-edge"/);
+    assert.match(first, /data-fold="contact" open>[\s\S]*?<code>0<\/code>[\s\S]*?data-fold="当前关系" open>/);
+    assert.deepEqual([...first.matchAll(/<h5>([^<]+)<small>(\d+) 条/g)].map(m => m.slice(1)),
+        [['当前关系', '1'], ['态度与情感', '1'], ['相处经历', '3'], ['纪念日', '1']]);
+    assert.equal(first.match(/class="sw-contact-group" data-fold="[^"]+" open/g).length, 1);
+    assert.match(other, /data-towards="苏晚">\s*<details data-fold="contact">/);
+    assert.match(other, /data-fold="相处经历">\s*<summary><h5>相处经历<small>3 条/);
+    assert.doesNotMatch(other, /data-fold="(?:当前关系|态度与情感|纪念日)"/);
+});
+
+test('限定知情按各版原称谓显示，排除本人，不从对方身份推断知情', () => {
+    const chars = { 阿绫: { aliases: ['绫姑娘'] }, 沈舟: {}, 秦伯: { canonicalName: '秦章' } };
+    const base = { from: '阿绫', to: '沈舟', kind: 'attitude', topic: '信任', state: '愿意让他保管账册',
+        status: 'active', visibility: 'limited', knownBy: ['阿绫', '绫姑娘'] };
+    const archive = [
+        { level: 0, startMessageId: 0, endMessageId: 1, roundRange: '1', relationNotes: [base] },
+        { level: 0, startMessageId: 2, endMessageId: 5, roundRange: '2-3',
+            relationNotes: [{ ...base, time: '八月初二', knownBy: ['绫姑娘', '秦伯'] }] },
+    ];
+    const rows = relationships.projectRelationships(relationships.buildRelationshipIndex(archive, chars), '阿绫', { includeRecords: true });
+    const { content } = characterArchiveView.characterRelations('阿绫', chars, rows, [], true, () => '');
+    const [latest, previous] = content.split('此前记录 · 1 条');
+    assert.match(latest, /<summary data-audience="limited">限定知情/);
+    assert.match(latest, /另有秦伯知情<\/div>/);
+    assert.match(latest, /<span>八月初二<\/span>/);
+    assert.doesNotMatch(content, /另有沈舟|绫姑娘|秦章|来源于|第\s*[\d-]+\s*轮/);
+    assert.match(previous, /未记录其他知情人/);
+    assert.doesNotMatch(previous, /秦伯|sw-cast-stamp/);
+    const keys = [...content.matchAll(/class="sw-contact-audience" data-fold="([^"]+)"/g)].map(match => match[1]);
+    assert.equal(new Set(keys).size, 2);
+});
+
+test('旧往来的时地和正文过滤来源及附带引文，保留剧情日期、概述和原始存档', () => {
+    const chars = { 阿绫: {}, 沈舟: {} };
+    const base = { from: '阿绫', to: '沈舟', kind: 'interaction', topic: '第二轮谈判', status: 'active',
+        visibility: 'public', knownBy: [], place: '北岸', evidence: '隐去的对话证据' };
+    const archive = [
+        { level: 0, startMessageId: 0, endMessageId: 1, roundRange: '1', relationNotes: [{ ...base, time: '第1轮', state: '商议交接。（原文：“一定要来。”）' }] },
+        { level: 0, startMessageId: 2, endMessageId: 5, roundRange: '2-3', relationNotes: [{ ...base, time: '第三天（来源于第 2–3 轮）',
+            status: 'ended', state: '确认交接。引文：到时见。' }] },
+    ];
+    const before = structuredClone(archive);
+    const rows = relationships.projectRelationships(relationships.buildRelationshipIndex(archive, chars), '阿绫', { includeRecords: true });
+    const { lead, content } = characterArchiveView.characterRelations('阿绫', chars, rows, [], true, () => '');
+    assert.equal(lead, '');
+    assert.match(content, /第二轮谈判[\s\S]*<span>第三天<\/span><span>北岸<\/span>[\s\S]*确认交接。<\/p>/);
+    assert.match(content, /此前记录[\s\S]*<span>北岸<\/span>[\s\S]*商议交接。<\/p>/);
+    assert.doesNotMatch(content, /来源|第\s*\d|隐去的对话证据|原文|引文|一定要来|到时见/);
+    assert.deepEqual(archive, before);
+});
+
+test('近况优先最近有效对象，已结束的事项按原分类保留历史和编辑入口', () => {
+    const chars = { 阿绫: {}, 沈舟: {}, 苏晚: {}, 林钰: {} };
+    const base = { from: '阿绫', to: '沈舟', kind: 'other', topic: '同盟', state: '已结盟',
+        status: 'active', visibility: 'public', knownBy: [] };
+    const notes = [base, { ...base, to: '林钰', state: '共同经营书铺' },
+        { ...base, to: '苏晚', kind: 'interaction', topic: '交钥匙', state: '托她照看书铺。另有一件事。' },
+        { ...base, status: 'ended', state: '同盟解除' }];
+    const archive = notes.map((note, i) => ({ level: 0, startMessageId: i, endMessageId: i, roundRange: String(i + 1), relationNotes: [note] }));
+    const render = entries => {
+        const rows = relationships.projectRelationships(relationships.buildRelationshipIndex(entries, chars), '阿绫', { includeRecords: true });
+        return characterArchiveView.characterRelations('阿绫', chars, rows, [{ path: ['relationships', '沈舟', '好感'], value: 0 }],
+            true, record => '<button data-id="' + record.endMessageId + '">编辑</button>');
+    };
+    const { content, lead } = render(archive);
+    assert.match(lead, /data-contact-target="苏晚"/);
+    assert.doesNotMatch(lead, /托她照看书铺|另有一件事|林钰|沈舟/);
+    assert.doesNotMatch(content, /来源于|第\s*\d+\s*轮/);
+    const [, first, second, last] = content.split('<article class="sw-cast-edge"');
+    assert.match(first, /data-towards="苏晚">\s*<details data-fold="contact" open>[\s\S]*?data-contact-latest/);
+    assert.match(second, /data-towards="林钰"/);
+    assert.match(last, /data-towards="沈舟"[\s\S]*?<code>0<\/code>/);
+    assert.match(last, /data-fold="已结束的往来">[\s\S]*?sw-contact-origin">原有关系[\s\S]*?data-id="3">编辑[\s\S]*?此前记录 · 1 条[\s\S]*?data-id="0">编辑/);
+    assert.doesNotMatch(last, /data-contact-latest|data-fold="当前关系"/);
+    assert.equal(render([archive[0], archive[3]]).lead, '');
+    assert.match(render([]).lead, /好感 <strong>0<\/strong>/);
+});
+
+test('近况直达会打开被折叠的对象和分类，普通往来标签保留折叠状态', () => {
+    const clicks = [], scroller = { scrollTop: 60 }, contact = { open: false }, group = { open: false };
+    let focused = false, scrolled = false;
+    const latest = { closest: () => group, focus: () => { focused = true; }, scrollIntoView: () => { scrolled = true; } };
+    const edge = { dataset: { towards: '苏晚' }, querySelector: selector => selector === 'details' ? contact : latest };
+    const card = { dataset: { ledgerCard: '阿绫', tab: 'now' }, querySelector: () => scroller,
+        querySelectorAll: selector => selector === '[data-towards]' ? [edge] : [] };
+    const picker = { addEventListener() {}, querySelector: () => picker };
+    const root = { closest: () => picker, querySelectorAll: () => [card],
+        addEventListener(type, fn) { if (type === 'click') clicks.push(fn); } };
+    characterArchiveView.bindCharacterArchive(root);
+    const click = dataset => {
+        const button = { dataset, closest: selector => selector === '[data-ledger-card]' ? card : null };
+        for (const fn of clicks) fn({ target: { closest: () => button } });
+    };
+    click({ castTab: 'relations' });
+    assert.deepEqual([contact.open, group.open, focused, scrolled], [false, false, false, false]);
+    click({ castTab: 'now' });
+    click({ castOpen: 'relations', contactTarget: '苏晚' });
+    assert.deepEqual([contact.open, group.open, focused, scrolled], [true, true, true, true]);
 });
 
 test('关系页同一变化只展示一次，关系与成长按钮分别操作原记录', async () => {
@@ -846,7 +1006,8 @@ test('关系页同一变化只展示一次，关系与成长按钮分别操作�
         return h.api.buildLedgerHtml(data, undefined, { view: 'characters', relations });
     };
     const html = card();
-    assert.equal(html.split(state).length, 2);
+    assert.equal(html.split('data-cast-pane="relations"')[1].split(state).length, 2);
+    assert.doesNotMatch(html.split('data-cast-pane="relations"')[0], /愿意让沈舟保管账册|阿绫委托沈舟/);
     const relation = html.match(/data-archive-field="relationNotes" data-archive-key="([^"]+)">\s*<small>关系<\/small>/)?.[1];
     const growth = html.match(/data-archive-field="growth" data-archive-key="([^"]+)">\s*<small>成长<\/small>/)?.[1];
     assert.ok(relation && growth && relation !== growth);

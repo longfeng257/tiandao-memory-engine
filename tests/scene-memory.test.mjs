@@ -156,6 +156,25 @@ test('重逢取实际离场的增量时点，保留当时公开单向承诺和�
     assert.deepEqual(buildSceneContext(input).reunions, []);
 });
 
+test('重逢中的旧互动只作为当时的经历，不带出未触发的纪念日和限定记录', () => {
+    const input = fixture();
+    input.memory.archivePool[0].relationNotes = [
+        relation('交钥匙', { kind: 'other', state: '将钥匙交给沈舟，允许他主导今晚的行动' }),
+        relation('私下交谈', { kind: 'interaction', visibility: 'limited' }),
+        relation('庆功日', { kind: 'anniversary', time: '10月1日' }),
+    ];
+    const text = buildSceneContext(input).reunions[0].text;
+    assert.match(text, /相处经历（仅限当时）.*交钥匙/);
+    assert.doesNotMatch(text, /私下交谈|庆功日|当时公开其他身份/);
+    input.viewerIds = ['沈舟'];
+    assert.doesNotMatch(buildSceneContext(input).reunions[0].text, /交钥匙/);
+    input.memory.archivePool[0].relationNotes[0].knownBy = ['沈舟'];
+    assert.match(buildSceneContext(input).reunions[0].text, /交钥匙/);
+    input.ledger.time = '2026.03.01';
+    input.memory.archivePool[0].relationNotes[0].time = '2026.03.10';
+    assert.doesNotMatch(buildSceneContext(input).reunions[0].text, /交钥匙/);
+});
+
 test('重逢回忆引用手改后的地点事件，避免再次播报未修改的原文', () => {
     const input = fixture();
     input.memory.archivePool[0].placeNotes[0].event = '一起重修码头';

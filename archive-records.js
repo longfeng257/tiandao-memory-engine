@@ -4,7 +4,7 @@ import { normalizePlaceNotes, isPlaceEvent, placeEventText } from './place-memor
 import { worldStoryRecords, normalizeWorldNotes, filterWorldArchive, worldEvolutionDetails, involvesPlayer, worldPlayerNames } from './world-story.js';
 import { normalizeNarrativeNotes } from './narrative-memory.js';
 import { consequenceStatus, consequenceTitle, consequenceTypes } from './story-consequences.js';
-import { normalizeRelationNotes } from './relationship-memory.js';
+import { buildRelationshipIndex, effectiveRelationKind, normalizeRelationNotes, RELATION_KINDS, validAnniversaryDate } from './relationship-memory.js';
 import { normalizeGrowth } from './character-memory.js';
 import { editTodo, normalizeTodoList, rememberTodoDeletion, todoEditFields } from './todo-memory.js';
 import { getStateLedgerCursor, todoViewerId } from './memory-engine.js';
@@ -12,7 +12,7 @@ import { getActiveFacts } from './long-term-memory.js';
 
 const validators = { placeNotes: normalizePlaceNotes, worldNotes: normalizeWorldNotes,
     narrativeNotes: normalizeNarrativeNotes, relationNotes: normalizeRelationNotes };
-const labels = { placeNotes: '地点', worldNotes: '支线', narrativeNotes: '脉络', relationNotes: '关系',
+const labels = { placeNotes: '地点', worldNotes: '支线', narrativeNotes: '脉络', relationNotes: '往来',
     growth: '成长', todo: '待办' };
 const canonical = value => JSON.stringify(value, (_, item) => item && typeof item === 'object' && !Array.isArray(item)
     ? Object.fromEntries(Object.keys(item).sort().map(key => [key, item[key]])) : item);
@@ -37,13 +37,20 @@ function liveSources(memory) {
 }
 
 export function locateArchiveRecord(memory, scope, field, key) {
-    const matches = [];
+    return locateArchiveRecords(memory, scope, field, [key])[0];
+}
+
+function locateArchiveRecords(memory, scope, field, keys) {
+    const wanted = new Set(keys), matches = new Map();
+    if (wanted.size !== keys.length) changed();
     function visit(record, source) {
-        if (archiveRecordKey(scope, field, record) !== key) return;
+        const key = archiveRecordKey(scope, field, record);
+        if (!wanted.has(key)) return;
+        if (matches.has(key)) changed();
         const { note, point } = record;
         const value = field !== 'growth' || point === 'current' ? note
             : point === 'signal' ? note.signal : note.history[point];
-        matches.push({ ...record, value, source, field, label: labels[field] });
+        matches.set(key, { ...record, value, source, field, label: labels[field] });
     }
     if (field === 'todo') {
         for (const note of normalizeTodoList(memory.stateLedger.todosAndPromises)) visit({ note });
@@ -60,8 +67,31 @@ export function locateArchiveRecord(memory, scope, field, key) {
             }
         }
     }
-    if (matches.length !== 1) changed();
-    return matches[0];
+    if (matches.size !== wanted.size) changed();
+    return keys.map(key => matches.get(key));
+}
+
+export function relationHistoryKeys(memory, scope, key) {
+    return earlierRelationKeys(memory, scope, locateArchiveRecord(memory, scope, 'relationNotes', key));
+}
+
+function earlierRelationKeys(memory, scope, target) {
+    // Resolve overlapping per-turn copies against the full archive before slicing
+    // the history. A later summary may already own an earlier per-turn note.
+    const index = buildRelationshipIndex(getArchiveReadView(memory), memory.stateLedger?.characters || {},
+        { generationEnd: target.endMessageId });
+    for (const { source, kind, history } of index.edges.values()) {
+        if (source !== 'archive' || kind === 'debt' || kind === 'promise') continue;
+        const position = history.findIndex(row => row.note === target.note && row.sourceId === target.sourceId
+            && row.endMessageId === target.endMessageId && row.roundRange === target.roundRange);
+        if (position < 0) continue;
+        // An event has one revision history. Ordinary states have independent
+        // public and limited histories, even for the same people and topic.
+        const event = kind === 'interaction' || kind === 'anniversary';
+        return history.slice(0, position).filter(row => event || row.note.visibility === target.note.visibility)
+            .map(row => archiveRecordKey(scope, 'relationNotes', row));
+    }
+    return [];
 }
 
 export function archiveEditFields({ field, value }) {
@@ -72,13 +102,13 @@ export function archiveEditFields({ field, value }) {
         input('event', '事件', 120, true, value.event || placeEventText(value)),
         ...(value.stateKey ? [input('stateKey', '变迁事项', 60, true), input('state', '持续状态', 120, true)] : []),
     ];
-    if (field === 'relationNotes' && ['interaction', 'anniversary'].includes(value.kind)) {
-        const anniversary = value.kind === 'anniversary';
-        return [input('time', anniversary ? '日期' : '时间', 100, anniversary), input('place', '地点', 200),
-            input('state', anniversary ? '纪念事项' : '内容', 300, true)];
-    }
     if (field === 'relationNotes') return [
-        input('topic', '关系面向', 80, true), input('state', '关系状态', 300, true, value.state || value.topic),
+        ...(['debt', 'promise'].includes(value.kind) ? [] : [input('kind', '分类', 0, true, effectiveRelationKind(value), {
+            family: '当前关系 · 亲属', allegiance: '当前关系 · 隶属', other: '当前关系 · 其他身份',
+            attitude: '态度与情感', interaction: '相处经历', anniversary: '纪念日',
+        })]),
+        input('topic', '事项或面向', 80, true), input('time', '时间或纪念日期', 100), input('place', '地点', 200),
+        input('state', '内容', 300, true, value.state || value.topic),
         input('status', '进展', 0, true, value.status, { active: '有效', ended: '已结束' }),
     ];
     if (field === 'narrativeNotes' && value.kind === 'consequence') return [
@@ -115,6 +145,10 @@ function editedValue(target, patch) {
         if ((required && !text) || (max && text.length > max) || /[<>\u0000-\u001f]/u.test(text)
             || (choices && !Object.hasOwn(choices, text))) throw Error(label + '格式无效，请检查内容或长度');
         next[name] = name === 'people' ? [...new Set(text.split(/[、,，]/).map(s => s.trim()).filter(Boolean))] : text;
+    }
+    if (field === 'relationNotes') {
+        if (next.kind === 'anniversary' && !validAnniversaryDate(next.time)) throw Error('请填写明确的纪念日期，如 4月3日');
+        if (Object.hasOwn(patch, 'kind') && !['debt', 'promise'].includes(value.kind)) next.manualKind = true;
     }
     if (field === 'placeNotes' && next.state !== value.state) next.manualState = true;
     if (field === 'placeNotes' && next.event && next.event !== value.event) next.manualEvent = true;
@@ -167,8 +201,13 @@ function updateGrowth(memory, target, next) {
 
 // Mutate a disposable draft only. Keep both L0 representations and any overlapping
 // live copy in sync, without changing summary text, coverage, or the state cursor.
-export function changeArchiveRecord(memory, scope, field, key, patch, playerNames) {
-    const target = locateArchiveRecord(memory, scope, field, key);
+export function changeArchiveRecord(memory, scope, field, key, patch, playerNames, historyKeys) {
+    if (historyKeys !== undefined && (field !== 'relationNotes' || !Array.isArray(historyKeys))) changed();
+    const [target, ...previous] = locateArchiveRecords(memory, scope, field, [key, ...(historyKeys || [])]);
+    if (historyKeys !== undefined) {
+        const expected = earlierRelationKeys(memory, scope, target);
+        if (expected.length !== historyKeys.length || expected.some((id, i) => id !== historyKeys[i])) changed();
+    }
     if (field === 'todo') {
         const ledger = memory.stateLedger;
         const { round } = getStateLedgerCursor(memory);
@@ -188,32 +227,56 @@ export function changeArchiveRecord(memory, scope, field, key, patch, playerName
         throw Error('支线只记录玩家未参与的场外事件，请检查人物和事件内容');
     }
     if (field === 'growth') return updateGrowth(memory, target, next);
-    const { source, note } = target;
     const live = liveSources(memory);
+    const pending = new Map(), deletedIds = new Set();
+    if (previous.length && next && Object.hasOwn(patch, 'kind') && next.kind !== effectiveRelationKind(target.note)) {
+        const category = { kind: next.kind };
+        for (const prior of previous) {
+            if (next.kind === 'anniversary' && !validAnniversaryDate(prior.note.time)) {
+                throw Error('此前记录缺少有效的纪念日期，请先补齐日期或仅修改本条');
+            }
+            planArchiveUpdate(memory, prior, category, editedValue(prior, category), live, pending, deletedIds);
+        }
+    }
+    planArchiveUpdate(memory, target, patch, next, live, pending, deletedIds);
+    // Validate all originals and suppressed copies before changing any of them.
+    for (const [item, changes] of pending) {
+        const updated = item[field].filter(row => changes.get(row) !== null).map(row => changes.get(row) || row);
+        if (updated.length) item[field] = updated;
+        else delete item[field];
+    }
+    // Legacy approvals may live on a later L0. Never reassign one after an ID collision.
+    if (deletedIds.size) {
+        const sources = new Set([...memory.archivePool, ...(memory.levels?.[0] || []), ...live]);
+        const remainingIds = new Set([...sources].flatMap(item => (item.worldNotes || []).map(row => row.id)));
+        for (const item of sources) {
+            if (item.worldDecisions) item.worldDecisions = item.worldDecisions.filter(change =>
+                !deletedIds.has(change.id) || remainingIds.has(change.id));
+        }
+    }
+    if (field === 'relationNotes' && next) return archiveRecordKey(scope, field, { ...target, note: next });
+}
+
+function planArchiveUpdate(memory, target, patch, next, live, pending, deletedIds) {
+    const { source, note, field } = target;
     const owners = new Set(source.stateArchiveSource
         ? live.filter(item => liveArchiveId(item) === source.id)
         : [...memory.archivePool, ...(memory.levels?.[0] || [])].filter(item => item.level === 0 && item.id === source.id
             && item.startMessageId === source.startMessageId && item.endMessageId === source.endMessageId));
     if (!owners.size) changed();
     const identity = archiveNoteIdentity(field, note);
-    const deletedIds = new Set();
+    const original = canonical(note);
     function update(item, isShadow) {
-        const updated = [];
         let hits = 0;
         for (const row of item[field] || []) {
-            if (isShadow ? archiveNoteIdentity(field, row) !== identity : canonical(row) !== canonical(note)) {
-                updated.push(row);
-                continue;
-            }
+            if (isShadow ? archiveNoteIdentity(field, row) !== identity : canonical(row) !== original) continue;
             hits++;
             // A shadow can have its own world ID, visibility, evidence metadata or decision.
-            if (next) updated.push(isShadow ? editedValue({ field, value: row }, patch) : next);
-            else if (field === 'worldNotes') deletedIds.add(row.id);
+            if (!pending.has(item)) pending.set(item, new Map());
+            pending.get(item).set(row, isShadow && next ? editedValue({ field, value: row }, patch) : next);
+            if (!next && field === 'worldNotes') deletedIds.add(row.id);
         }
         if (!isShadow && hits !== 1) changed();
-        if (!hits) return;
-        if (updated.length) item[field] = updated;
-        else delete item[field];
     }
     for (const item of owners) update(item, false);
     if (!source.stateArchiveSource) {
@@ -225,15 +288,6 @@ export function changeArchiveRecord(memory, scope, field, key, patch, playerName
             .filter(item => item.level === 0 && item.startMessageId <= source.startMessageId
                 && item.endMessageId >= source.endMessageId);
         for (const item of new Set(legacy)) update(item, true);
-    }
-    // Legacy approvals may live on a later L0. Never reassign one after an ID collision.
-    if (deletedIds.size) {
-        const sources = new Set([...memory.archivePool, ...(memory.levels?.[0] || []), ...live]);
-        const remainingIds = new Set([...sources].flatMap(item => (item.worldNotes || []).map(row => row.id)));
-        for (const item of sources) {
-            if (item.worldDecisions) item.worldDecisions = item.worldDecisions.filter(change =>
-                !deletedIds.has(change.id) || remainingIds.has(change.id));
-        }
     }
 }
 
@@ -253,8 +307,9 @@ export function roundArchiveChanges(memory, cursor, names, view = playerArchiveV
                 join(note.time, note.kind === 'resolved' && '约定结束'));
         }
         for (const note of entry.relationNotes || []) {
-            add('关系', join(note.from + ' → ' + note.to, note.topic), note.state || note.topic,
-                join(note.status === 'ended' && '已结束', note.visibility === 'limited' && '私下关系'));
+            add('往来', join(note.from + ' → ' + note.to, note.topic), note.state || note.topic,
+                join(RELATION_KINDS[effectiveRelationKind(note)], note.status === 'ended' && '已结束',
+                    note.visibility === 'limited' ? '限定知情' : '公开'));
         }
         for (const note of entry.narrativeNotes || []) {
             if (note.kind === 'consequence') {

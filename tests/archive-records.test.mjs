@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { archiveRecordKey, changeArchiveRecord, locateArchiveRecord, growthRecord,
+import { archiveRecordKey, archiveEditFields, changeArchiveRecord, locateArchiveRecord, relationHistoryKeys, growthRecord,
     playerArchiveView, roundArchiveChanges } from '../archive-records.js';
 import { createEmptyMemoryData, recordStateLedger, getStateLedgerCursor, normalizeMemoryData, DEFAULT_SETTINGS } from '../memory-engine.js';
 import { buildChatHistoryReplacement } from '../history-builder.js';
@@ -72,6 +72,133 @@ test('手改关系后仅知情者召回新状态，存档不保留旧引文', ()
     assert.doesNotMatch(text, /信赖/);
     assert.equal(relationText('旅人'), '');
     assert.equal(loaded.stateSync.archives[0].relationNotes[0].evidence, undefined);
+});
+
+test('纠正往来分类同步原档、活动层和逐轮副本，保留知情范围与手动选择', () => {
+    const memory = fixture(), live = memory.stateSync.archives[0];
+    const old = { ...live.relationNotes[0], kind: 'other', topic: '移交钥匙', state: '把钥匙交给杨柳，交由他主导今晚的行动',
+        visibility: 'limited', knownBy: ['旅人'] };
+    live.relationNotes = [structuredClone(old)];
+    const source = { id: 'l0-1', level: 0, text: '原文总结保持不变', startMessageId: 0, endMessageId: 1,
+        roundRange: '1', relationNotes: [structuredClone(old)] };
+    memory.archivePool = [source];
+    memory.levels[0] = structuredClone(memory.archivePool);
+    const record = () => ({ sourceId: source.id, endMessageId: 1, roundRange: '1', note: source.relationNotes[0] });
+    const key = keyFor('relationNotes', record());
+    const fields = archiveEditFields(locateArchiveRecord(memory, 'fixture', 'relationNotes', key));
+    assert.equal(fields.find(f => f.name === 'kind').initial, 'interaction');
+    assert.equal(source.relationNotes[0].kind, 'other');
+    assert.throws(() => edit(memory, 'relationNotes', key, { kind: 'promise' }), /分类/);
+    for (const time of ['', '明天', '2月31日']) {
+        assert.throws(() => edit(memory, 'relationNotes', key, { kind: 'anniversary', time }), /纪念日期/);
+    }
+    edit(memory, 'relationNotes', key, { kind: 'interaction', time: '霜月二日', place: '城门', from: '杨柳',
+        to: '石头', knownBy: [], visibility: 'public' });
+    const corrected = { ...old, kind: 'interaction', manualKind: true, time: '霜月二日', place: '城门' };
+    for (const copy of [live, source, memory.levels[0][0]]) assert.deepEqual(copy.relationNotes, [corrected]);
+    assert.throws(() => edit(memory, 'relationNotes', key, null), /已变更/);
+    edit(memory, 'relationNotes', keyFor('relationNotes', record()), { kind: 'other' });
+    const restored = reload(memory);
+    assert.equal(restored.archivePool[0].text, source.text);
+    const projection = projectRelationships(buildRelationshipIndex(getArchiveReadView(restored), chars), '石头')[0];
+    assert.equal(projection.private[0].kind, 'other');
+    assert.equal(projection.interaction.length, 0);
+    assert.equal(restored.stateSync.archives[0].relationNotes[0].manualKind, true);
+    assert.equal(getArchiveReadView(restored).flatMap(row => row.relationNotes || []).length, 1);
+    edit(memory, 'relationNotes', keyFor('relationNotes', record()), { kind: 'anniversary', time: '4 月 3 日' });
+    assert.equal(source.relationNotes[0].kind, 'anniversary');
+    edit(memory, 'relationNotes', keyFor('relationNotes', record()), null);
+    for (const copy of [live, source, memory.levels[0][0]]) assert.equal(copy.relationNotes, undefined);
+});
+
+function correspondenceFixture(kind = 'other') {
+    const memory = fixture(), live = memory.stateSync.archives[0];
+    const first = { ...live.relationNotes[0], kind, topic: '城门托付', state: '把钥匙留给杨柳',
+        time: '4月2日', place: '城门', knownBy: ['旅人'] };
+    live.relationNotes = [first];
+    const source = (round, ...relationNotes) => ({ id: 'l0-' + round, level: 0, roundRange: String(round),
+        startMessageId: 2 * round - 2, endMessageId: 2 * round - 1, relationNotes });
+    memory.archivePool = [source(1, structuredClone(first)), source(2,
+        { ...first, visibility: 'limited', knownBy: [], state: '私下托付' },
+        { ...first, from: '杨柳', fromKey: '杨柳', to: '石头', toKey: '石头' },
+        { ...first, kind: 'family' }, { ...first, topic: '另一件事' },
+        { ...first, state: '请其代管', time: '当晚', status: 'ended' }),
+    source(3, { ...first, state: '只托他看管一晚', time: '4月3日' })];
+    memory.levels[0] = structuredClone(memory.archivePool);
+    const key = (i, j = 0) => {
+        const entry = memory.archivePool[i];
+        return keyFor('relationNotes', { ...entry, sourceId: entry.id, note: entry.relationNotes[j] });
+    };
+    return { memory, live, key };
+}
+
+test('连同此前记录只改同向同公开范围的分类，保留原内容并同步逐轮副本', () => {
+    const { memory, live, key } = correspondenceFixture();
+    const before = structuredClone(memory.archivePool), current = key(2);
+    const history = relationHistoryKeys(memory, 'fixture', current);
+    assert.deepEqual(history, [key(0), key(1, 4)]);
+    assert.deepEqual(relationHistoryKeys(memory, 'fixture', key(1, 4)), [key(0)]);
+    const patch = { kind: 'interaction', state: '托杨柳保管到明早', time: '4月4日', place: '南门' };
+    const updated = changeArchiveRecord(memory, 'fixture', 'relationNotes', current, patch, [], history);
+    assert.equal(updated, key(2));
+    const reclassified = note => ({ ...note, kind: 'interaction', manualKind: true });
+    const [first, second, latest] = memory.archivePool;
+    assert.deepEqual(first.relationNotes, before[0].relationNotes.map(reclassified));
+    assert.deepEqual(live.relationNotes, first.relationNotes);
+    assert.deepEqual(second.relationNotes.slice(0, 4), before[1].relationNotes.slice(0, 4));
+    assert.deepEqual(second.relationNotes[4], reclassified(before[1].relationNotes[4]));
+    assert.deepEqual(latest.relationNotes, [{ ...reclassified(before[2].relationNotes[0]), ...patch }]);
+    assert.deepEqual(memory.levels[0], memory.archivePool);
+    const [view] = projectRelationships(buildRelationshipIndex(getArchiveReadView(memory), chars), '石头');
+    assert.equal(view.interaction[0].states.length, 3);
+    assert.ok(!view.public.some(row => row.topic === '城门托付' && row.kind === 'other'));
+});
+
+test('同一次经历跨知情范围和逐轮来源，改分类不把当前内容写回历史', () => {
+    const { memory, live, key } = correspondenceFixture('interaction');
+    const current = key(2), next = key(1, 4), privateKey = key(1);
+    memory.archivePool.shift();
+    memory.levels[0].shift();
+    const entry = getArchiveReadView(memory)[0];
+    const first = keyFor('relationNotes', { ...entry, sourceId: entry.id, note: live.relationNotes[0] });
+    const history = relationHistoryKeys(memory, 'fixture', current);
+    assert.deepEqual(history, [first, privateKey, next]);
+    changeArchiveRecord(memory, 'fixture', 'relationNotes', current, { kind: 'attitude', topic: '信任' }, [], history);
+    assert.equal(live.relationNotes[0].kind, 'attitude');
+    const limited = memory.archivePool[0].relationNotes[0];
+    assert.equal(limited.kind, 'attitude');
+    assert.equal(limited.topic, '城门托付');
+    assert.equal(limited.visibility, 'limited');
+    assert.deepEqual(limited.knownBy, []);
+    assert.equal(memory.archivePool.at(-1).relationNotes[0].topic, '信任');
+});
+
+test('单条修改、保留同分类与删除都不会批量覆盖历史', () => {
+    for (const patch of [{ kind: 'interaction' }, { kind: 'other', state: '调整措辞' }, null]) {
+        const { memory, key } = correspondenceFixture();
+        const before = structuredClone(memory.archivePool.slice(0, 2));
+        const history = patch?.kind === 'interaction' ? undefined : relationHistoryKeys(memory, 'fixture', key(2));
+        changeArchiveRecord(memory, 'fixture', 'relationNotes', key(2), patch, [], history);
+        assert.deepEqual(memory.archivePool.slice(0, 2), before);
+    }
+});
+
+test('历史列表过期、不完整、日期不明或活动层不一致时，不写入任何一条', () => {
+    const { memory, key } = correspondenceFixture();
+    const current = key(2), history = relationHistoryKeys(memory, 'fixture', current);
+    const save = (keys, kind = 'interaction') => changeArchiveRecord(memory, 'fixture', 'relationNotes', current, { kind }, [], keys);
+    const original = structuredClone(memory);
+    for (const keys of [[], [key(0)], [key(0), key(1)], [...history].reverse(), [key(0), key(0)]]) {
+        assert.throws(() => save(keys), /已变更/);
+    }
+    assert.throws(() => save(history, 'anniversary'), /此前记录.*纪念日期/);
+    assert.deepEqual(memory, original);
+    memory.levels[0][2].relationNotes[0].state = '活动层另有修改';
+    const conflicting = structuredClone(memory);
+    assert.throws(() => save(history), /已变更/);
+    assert.deepEqual(memory, conflicting);
+    memory.archivePool[0].relationNotes[0].state = '原档已修改';
+    assert.throws(() => save(history), /已变更/);
 });
 
 test('旧称仅在实际使用后生效，隐藏重名记录不会给另一条支线错误授权', () => {
@@ -421,7 +548,8 @@ test('总览按当前档案来源和实际审批时间取全量，不重复旧�
     for (const i of [1, 2]) applyFactChanges(memory, [{ op: 'add', text: '事实' + i }], {
         kind: 'history', roundRange: String(i), startMessageId: 2 * i - 2, endMessageId: 2 * i - 1, signature: String(i) });
     const rows = roundArchiveChanges(memory, getStateLedgerCursor(memory), ['旅人']);
-    assert.deepEqual(rows.map(row => row.category).sort(), ['关系', '地点', '线索', '篇章', '势力', '个人经历', '支线', '事实'].sort());
+    assert.deepEqual(rows.map(row => row.category).sort(), ['往来', '地点', '线索', '篇章', '势力', '个人经历', '支线', '事实'].sort());
+    assert.match(rows.find(row => row.category === '往来').detail, /态度 · 公开/);
     assert.equal(rows.find(row => row.category === '支线').detail.includes('已采用'), true);
     assert.doesNotMatch(JSON.stringify(rows), /雕像|事实1|真伪|杨柳已买到/);
     assert.match(JSON.stringify(rows), /事实2/);

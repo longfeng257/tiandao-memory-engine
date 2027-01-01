@@ -1,8 +1,8 @@
-import { characterDisplayName } from './character-memory.js';
+import { characterDisplayName, characterNameIndex } from './character-memory.js';
 import { renderCharacterArt } from './character-art.js';
 import { renderEncounterArt } from './character-empty.js';
 import { bindArchiveHelp, renderArchiveEmpty } from './archive-view-ui.js';
-import { characterTimeline } from './character-timeline.js';
+import { characterTimeline, characterSummary, characterStamp } from './character-timeline.js';
 import { bindCharacterPlans } from './character-plans.js';
 
 // All actions address stable keys, even after a name is revealed.
@@ -87,8 +87,63 @@ function characterItems({ key, bodyId, groups, busy }) {
     }).join('') + '</section>';
 }
 
-function characterRelations(name, chars, records, values, enabled, lane) {
+function contactAudience(state, key, isOwner) {
+    if (state.audience.visibility === 'public') return '<span data-audience="public">公开</span>';
+    // Retain the names and audience from this revision. Neither the addressee
+    // nor a character's later identity implies that they knew about it.
+    const others = state.audience.knownBy.filter(person => !isOwner(person, state.record?.note));
+    const message = others.length ? '另有' + others.map(html).join('、') + '知情' : '未记录其他知情人';
+    return `<details class="sw-contact-audience" data-fold="${html(key)}">
+        <summary data-audience="limited">限定知情${icon('chevron-down')}</summary>
+        <div class="sw-contact-known">${message}</div>
+    </details>`;
+}
+
+function correspondenceGroup(label, items, expanded, actions, isOwner, latest) {
+    const body = items.map(item => {
+        const { states, kind, audience, origin } = item;
+        const topic = characterSummary(item.topic);
+        const key = JSON.stringify([label, kind, topic, audience.visibility]);
+        const describe = (state, index) => {
+            const { record, status, time, place } = state;
+            const text = characterSummary(state.text);
+            const stamp = [time, place].map(characterStamp).filter(Boolean).map(value => `<span>${html(value)}</span>`).join('');
+            const scope = contactAudience(state, key + ':' + index, isOwner);
+            const heading = topic && index === states.length - 1 && topic !== text ? `<h6>${html(topic)}</h6>` : '';
+            const category = origin && index === states.length - 1 ? `<small class="sw-contact-origin">${origin === '当前关系' ? '原有关系' : origin}</small>` : '';
+            return `<article class="sw-cast-entry">
+                <div class="sw-contact-meta">${category}${heading}${scope}${status === 'ended' && !category ? '<small>已结束</small>' : ''}</div>
+                ${actions(record, state.growthRecord)}
+                ${stamp ? `<div class="sw-cast-stamp">${stamp}</div>` : ''}
+                ${text ? `<p>${html(text)}</p>` : ''}</article>`;
+        };
+        const previous = states.slice(0, -1);
+        const history = previous.length ? `<details class="sw-contact-history" data-fold="${html(key)}">
+            <summary>${icon('chevron-down')}此前记录 · ${previous.length} 条</summary>
+            ${previous.map(describe).reverse().join('')}</details>` : '';
+        const anchor = item === latest ? ' data-contact-latest tabindex="-1"' : '';
+        return `<div class="sw-relation-state"${anchor}>${describe(states.at(-1), states.length - 1)}${history}</div>`;
+    }).join('');
+    return `<details class="sw-contact-group" data-fold="${label}"${expanded ? ' open' : ''}>
+        <summary><h5>${label}<small>${items.length} 条</small>${icon('chevron-down')}</h5></summary>
+        ${body}</details>`;
+}
+
+// Use the last archived turn, not a story date that may refer to a flashback.
+function recentContact(a, b) {
+    const round = state => Number(String(state?.roundRange).split('-').at(-1)) || 0;
+    return round(b) - round(a) || (b.record?.endMessageId ?? -1) - (a.record?.endMessageId ?? -1);
+}
+
+function characterRelations(name, chars, records, values, enabled, actions) {
     const display = key => Object.hasOwn(chars, key) ? characterDisplayName(key, chars[key]) : key;
+    let names;
+    const isOwner = (person, note) => {
+        const value = fold(person);
+        if (value === fold(name) || value === fold(note?.from || '')) return true;
+        names ||= characterNameIndex(chars);
+        return names.get(value) === name;
+    };
     const edges = new Map();
     for (const { path: [, target, ...keys], value } of values) {
         if (target === name) continue;
@@ -102,31 +157,62 @@ function characterRelations(name, chars, records, values, enabled, lane) {
         if (target.id === name) continue;
         const edge = edges.get(target.id) || { target: target.id, fields: [] };
         edge.label = target.name;
-        edge.detail = lane('公开关系', open) + lane('私下关系', limited)
-            + lane('相处过程', interaction) + lane('纪念日', anniversary);
+        const states = [...open, ...limited];
+        const attitude = row => row.kind === 'attitude' || row.kind === 'growth';
+        const rows = [['当前关系', states.filter(row => !attitude(row))], ['态度与情感', states.filter(attitude)],
+            ['相处经历', interaction], ['纪念日', anniversary]];
+        const groups = [], ended = [];
+        let latest;
+        for (const [label, items] of rows) {
+            const active = [];
+            for (const item of items) {
+                const state = item.states.at(-1);
+                if (state.status === 'ended') {
+                    ended.push({ ...item, origin: label });
+                    continue;
+                }
+                active.push(item);
+                if (!latest || recentContact(state, edge.latest) < 0) {
+                    latest = item;
+                    edge.latest = state;
+                }
+            }
+            if (active.length) groups.push([label, active]);
+        }
+        const firstShort = groups.findIndex(([, items]) => items.length <= 2);
+        if (ended.length) groups.push(['已结束的往来', ended]);
+        edge.detail = groups.map(([label, items], i) => correspondenceGroup(label, items, i === firstShort, actions, isOwner, latest)).join('');
         edges.set(target.id, edge);
     }
     // Use the owner's recorded address, never an identity learned by somebody else.
     const targetName = edge => html(edge.label || edge.target);
     const direction = edge => `<span class="sw-cast-direction"><span>${html(display(name))}</span> → <strong>${targetName(edge)}</strong>${edge.stage ? `<em>${html(edge.stage)}</em>` : ''}</span>`;
-    const rows = [...edges.values()];
-    const list = rows.map(edge => {
+    // Keep score-only cards as a fallback, but don't promote stale scores on a closed contact.
+    const priority = edge => edge.latest ? 0 : edge.detail ? 2 : 1;
+    const rows = [...edges.values()].sort((a, b) => priority(a) - priority(b)
+        || (a.latest && b.latest ? recentContact(a.latest, b.latest) : 0));
+    const list = rows.map((edge, index) => {
         const link = Object.hasOwn(chars, edge.target) ? button(`data-ledger-jump="${html(edge.target)}" aria-label="看${targetName(edge)}的视角"`, `看对方视角 ${icon('chevron-right')}`) : '';
+        const fields = edge.fields.length ? measures(edge.fields) : '';
         return `<article class="sw-cast-edge" data-towards="${html(edge.target)}">
-            <div class="sw-cast-row">${direction(edge)}${link}</div>
-            ${edge.fields.length ? measures(edge.fields) : ''}${edge.detail || ''}</article>`;
+            <details data-fold="contact"${index === 0 ? ' open' : ''}>
+                <summary><h4>${direction(edge)}${icon('chevron-down')}</h4></summary>
+                ${fields || link ? `<div class="sw-cast-row">${fields}${link}</div>` : ''}
+                ${edge.detail || ''}
+            </details></article>`;
     }).join('');
-    const first = rows[0];
+    const first = rows.find(edge => edge.latest || !edge.detail);
     const primary = first?.fields[0];
     const score = primary ? `<span class="sw-cast-score">${html(primary.label)} <strong>${html(primary.value)}</strong></span>` : '';
-    const lead = first ? `<div class="sw-cast-lead">${button('data-cast-open="relations"', direction(first) + score + icon('chevron-right'))}</div>` : '';
-    return { count: rows.length, lead, content: `<section aria-label="人物关系">${title('link', html(display(name)) + '的视角')}
-        ${list || empty(enabled ? '暂无明确的关系变化' : '暂无关系数值，关系档案未开启')}</section>` };
+    const lead = first ? `<div class="sw-cast-lead">${button(`data-cast-open="relations" data-contact-target="${html(first.target)}"`,
+        direction(first) + score + icon('chevron-right'))}</div>` : '';
+    return { count: rows.length, lead, content: `<section aria-label="人物往来 · ${html(display(name))}的视角">
+        ${list || empty(enabled ? '暂无往来记录' : '暂无关系数值，人物往来未开启')}</section>` };
 }
 
 function characterCard({ key, displayName = key, selected, away, expanded, bodyId, identity, place, action, actionLabel, fields, variables,
     wearHtml, clothing, relations, tasks, taskCount, quickTasks, experience, growth, progress }) {
-    const tabs = [['now', '近况', 'user'], ['wear', '衣物', 'shirt'], ['relations', '关系', 'link', relations.count],
+    const tabs = [['now', '近况', 'user'], ['wear', '衣物', 'shirt'], ['relations', '往来', 'link', relations.count],
         ['tasks', '待办', 'list-check', taskCount], ['timeline', '时间线', 'clock']];
     const nav = tabs.map(([id, label, symbol, count]) => button(`data-cast-tab="${id}" aria-pressed="${id === 'now'}" aria-controls="${bodyId}-${id}"`,
         `${icon(symbol)}${label}${count || id === 'tasks' ? `<small>${count}</small>` : ''}`)).join('');
@@ -347,6 +433,7 @@ function bindCharacterArchive(root, themeIcons) {
             const anchor = reverse || section;
             anchor.insertAdjacentHTML('afterbegin', button(`data-cast-return="${html(returnTo.key)}"`, message + icon('arrow-left') + ' 返回上一视角'));
             if (remount) return;
+            if (reverse) reverse.querySelector('details').open = true;
             const back = anchor.firstElementChild;
             back.focus({ preventScroll: true });
             back.scrollIntoView({ block: 'nearest' });
@@ -392,6 +479,18 @@ function bindCharacterArchive(root, themeIcons) {
         if (d.castTab || d.castOpen) {
             active = d.castTab || d.castOpen;
             for (const item of visible()) show(item, active);
+            if (d.contactTarget) {
+                const edge = [...card.querySelectorAll('[data-towards]')].find(row => row.dataset.towards === d.contactTarget);
+                if (edge) {
+                    edge.querySelector('details').open = true;
+                    const item = edge.querySelector('[data-contact-latest]');
+                    if (item) item.closest('.sw-contact-group').open = true;
+                    const target = item || edge.querySelector('summary');
+                    target.focus({ preventScroll: true });
+                    target.scrollIntoView({ block: 'nearest' });
+                    return;
+                }
+            }
             if (d.castOpen) {
                 card.querySelector('.sw-cast-scroll').scrollTop = 0;
                 card.querySelector('[data-cast-tab][aria-pressed=true]').focus({ preventScroll: true });
@@ -450,4 +549,4 @@ function bindCharacterArchive(root, themeIcons) {
     } };
 }
 
-export { characterCard, characterDirectory, characterItems, characterRelations, bindCharacterArchive, icon as characterIcon };
+export { characterCard, characterDirectory, characterItems, characterRelations, characterSummary, characterStamp, bindCharacterArchive, icon as characterIcon };

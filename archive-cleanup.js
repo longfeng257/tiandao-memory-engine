@@ -1,11 +1,12 @@
-import { RELATION_KINDS, buildRelationshipIndex, normalizeRelationNotes } from './relationship-memory.js';
+import { RELATION_KINDS, RELATION_WRITING_RULE, buildRelationshipIndex, effectiveRelationKind, normalizeRelationNotes } from './relationship-memory.js';
+import { archiveNoteIdentity, getArchiveReadView, liveArchiveId } from './live-archive.js';
 import { PLACE_KINDS, PLACE_EXTRACTION_RULE, normalizePlaceNotes } from './place-memory.js';
 import { normalizeWorldNotes, involvesPlayer, worldPlayerNames } from './world-story.js';
 import { stripStateUpdateBlocks } from './state-protocol.js';
 
 const fields = [
-    { scope: 'relations', key: 'relationNotes', label: '关系', max: 32,
-        rule: 'from、to、kind(attitude/family/allegiance/other/interaction/anniversary)、topic、state、time、place、status(active/ended)、visibility(public/limited)、knownBy(明确知情者数组)。仅写 from 当时所知的简述，不写引文。相处过程和纪念日分别用 interaction、anniversary。旧 debt、promise 仅可修正原记录。仅同方向同类别同一事项沿用旧 topic，公开性不明用 limited，对象不自动知情，不补反向。' },
+    { scope: 'relations', key: 'relationNotes', label: '往来', max: 32,
+        rule: 'from、to、kind(attitude/family/allegiance/other/interaction/anniversary)、topic、state、time、place、status(active/ended)、visibility(public/limited)、knownBy(明确知情者数组)。仅写 from 当时所知的简述，不写引文。旧 debt、promise 仅可修正原记录。仅同方向同类别同一事项沿用旧 topic，公开性不明用 limited，对象不自动知情，不补反向。不改变已手动指定的分类。' + RELATION_WRITING_RULE },
     { scope: 'places', key: 'placeNotes', label: '地点', max: 24,
         rule: PLACE_EXTRACTION_RULE },
     { scope: 'world', key: 'worldNotes', label: '正文支线', max: 12,
@@ -13,6 +14,7 @@ const fields = [
 ];
 const selected = scopes => fields.filter(field => scopes.has(field.scope));
 const list = value => Array.isArray(value) ? value : [];
+const liveSources = sync => [...list(sync?.archives), ...list(sync?.entries).map(row => row.archiveSource)].filter(Boolean);
 const fold = value => String(value ?? '').trim().normalize('NFKC').toLowerCase();
 const round = entry => `第${entry.roundRange ?? entry.id ?? entry.endMessageId}轮`;
 const characters = (memory, entry) => entry?.postStateSnapshot?.characters ?? memory.stateLedger?.characters ?? {};
@@ -50,13 +52,22 @@ function archiveTarget(memory, entry, field) {
     return {
         label: `${round(entry)} · ${field.label}`,
         notes: list(entry[field.key]),
-        update(draft, change) {
+        update(draft, change, before, after) {
             const current = draft.archivePool?.[index];
             if (!current || !same(identity(current), id)) conflict(field.label);
             const notes = current[field.key] ?? [];
             if (!Array.isArray(notes)) conflict(field.label);
             const next = change(notes);
             if (next !== notes) draft.archivePool[index] = { ...current, [field.key]: next };
+            // Keep suppressed per-turn copies from resurfacing under the old classification.
+            if (field.scope === 'relations' && before && next !== notes && !next.some(row => same(row, before))) {
+                const id = archiveNoteIdentity(field.key, before);
+                for (const source of liveSources(draft.stateSync)) {
+                    if (!source?.relationNotes || source.startMessageId < current.startMessageId || source.endMessageId > current.endMessageId) continue;
+                    source.relationNotes = source.relationNotes.map(row =>
+                        archiveNoteIdentity(field.key, row) === id ? structuredClone(after) : row);
+                }
+            }
         },
     };
 }
@@ -95,7 +106,7 @@ function editRow(rows, target, index, after, action, count = 1) {
                 const next = notes.slice();
                 next.splice(run.start, count, structuredClone(after));
                 return next;
-            });
+            }, before, after);
         } });
 }
 
@@ -141,7 +152,7 @@ function person(owners, name) {
 
 function direction(note, owners) {
     const from = person(owners, note.fromKey ?? note.from), to = person(owners, note.toKey ?? note.to);
-    return from && to && from !== to ? JSON.stringify([from, to, note.kind]) : null;
+    return from && to && from !== to ? JSON.stringify([from, to, effectiveRelationKind(note)]) : null;
 }
 
 function similar(a, b) {
@@ -153,6 +164,35 @@ function similar(a, b) {
     return short.length >= 2 && (x.includes(y) || y.includes(x));
 }
 
+// Per-turn notes may be the only saved source even after a summary covers the round.
+// Offer only local category corrections on those originals. Never create a second L0 copy.
+function scanLiveEpisodes(memory, entries, rows) {
+    if (!memory.stateSync || !entries.length) return;
+    const selected = { archivePool: entries, stateSync: memory.stateSync };
+    let i = 0;
+    for (const source of getArchiveReadView(selected, entries.at(-1).endMessageId)) {
+        if (!source.stateArchiveSource || !source.relationNotes?.length) continue;
+        while (i < entries.length && entries[i].endMessageId < source.endMessageId) i++;
+        if (!entries[i] || source.startMessageId < entries[i].startMessageId) continue;
+        const label = `${round(source)} · 逐轮往来`;
+        for (const [index, note] of source.relationNotes.entries()) {
+            const kind = effectiveRelationKind(note);
+            if (note.kind === kind) continue;
+            const next = { ...withoutQuote(note), kind };
+            addRow(rows, { title: `${label} #${index + 1} · 改为相处经历（待核对）`,
+                before: describe(note), after: describe(next), safe: false, evidence: '',
+                apply(draft) {
+                    const copies = liveSources(draft.stateSync).filter(row => liveArchiveId(row) === source.id);
+                    if (!copies.length) conflict(label);
+                    for (const copy of copies) {
+                        if (!list(copy.relationNotes).some(item => same(item, note))) conflict(label);
+                        copy.relationNotes = copy.relationNotes.map(item => same(item, note) ? structuredClone(next) : item);
+                    }
+                } });
+        }
+    }
+}
+
 function scanTopics(memory, entries, rows, warnings) {
     const { owners } = buildRelationshipIndex([], characters(memory));
     const groups = new Map();
@@ -161,6 +201,13 @@ function scanTopics(memory, entries, rows, warnings) {
         for (const { start } of runs(target.notes, note => note?.topic)) {
             const note = target.notes[start], key = direction(note, owners);
             if (!key) { warnings.push(`${target.label} #${start + 1} 人物指向有歧义，未统一事项`); continue; }
+            const kind = effectiveRelationKind(note);
+            if (kind !== note.kind) {
+                editRow(rows, target, start, { ...withoutQuote(note), kind }, '改为相处经历（待核对）');
+                continue;
+            }
+            // Similar event titles can describe separate meetings.
+            if (kind === 'interaction' || kind === 'anniversary') continue;
             if (!groups.has(key)) groups.set(key, new Map());
             const topics = groups.get(key), name = fold(note.topic);
             if (topics.has(name)) { topics.get(name).latest = note; continue; }
@@ -184,6 +231,7 @@ export function scanArchiveCleanup(memory, scopes, rows, warnings, pool = memory
     if (scopes.has('relations')) {
         if (includeLive) scanGrowth(memory, rows);
         scanTopics(memory, entries, rows, warnings);
+        scanLiveEpisodes(memory, entries, rows);
     }
 }
 
@@ -201,7 +249,8 @@ function hints(memory, entry, field) {
     const seen = new Set(), result = [];
     for (const item of prior) for (const note of list(item[field.key]).slice().reverse()) {
         if (!editable(field, note)) continue;
-        const { from, to, kind, topic, name, region, actor, thread } = note;
+        const { from, to, topic, name, region, actor, thread } = note;
+        const kind = field.scope === 'relations' ? effectiveRelationKind(note) : note.kind;
         const hint = field.scope === 'relations' ? { from, to, kind, topic }
             : field.scope === 'places' ? { name, region, thread } : { actor, thread };
         const id = field.scope === 'relations' ? [note.fromKey ?? from, note.toKey ?? to, kind, fold(topic)] : hint;
@@ -251,10 +300,12 @@ function normalize(field, raw, old, entry, sourceText, ledger, owners, userName)
     if (field.scope === 'places') return normalizePlaceNotes([raw], { sourceText, fromModel: true })[0];
     // Optional legacy quotations still constrain the audience. The normalizer
     // discards them after checking the source, including on corrections.
-    const [note] = normalizeRelationNotes([raw], { sourceText, characters: ledger, fromModel: true, allowLegacyKinds: !!old });
+    const [note] = normalizeRelationNotes([raw], { sourceText, characters: ledger, fromModel: true,
+        allowLegacyKinds: !!old, preserveKind: old?.manualKind === true });
     if (!note || note.knownBy.some(name => !person(owners, name))) return;
     if (!old && (!Object.hasOwn(ledger, note.fromKey) || !Object.hasOwn(ledger, note.toKey))) return;
     if (old) {
+        if (old.manualKind) note.manualKind = true;
         if (!direction(old, owners) || direction(old, owners) !== direction(note, owners)) return;
         if (old.visibility !== 'public' && note.visibility !== 'limited') return;
         if (note.knownBy.some(name => !list(old.knownBy).includes(name))) return;

@@ -271,10 +271,10 @@ export function buildWidgetMarkup() {
                                     <button type="button" id="tiandao_cleanup_all" class="tiandao-btn tiandao-btn-sm">全部</button>
                                 </div>
                             </div>
-                            <p class="tiandao-cleanup-hint">默认最近 10 条归档，可改起止轮次。① 选段后自动做本地扫描，不调用 API（只查明显重复）；② 点击「按原文核对」对照原文生成补缺与纠错预览；③ 勾选建议后点「应用所选」才会真正写入存档。长期事实请到「档案 → 事实」处理。</p>
+                            <p class="tiandao-cleanup-hint">默认最近 10 条归档，可改起止轮次。选段后本地扫描，不调用 API。勾选「往来」可检查误记成关系的相处经历。需要对照原文时点「按原文核对」。勾选建议后点「应用所选」才会写入存档。长期事实请到「档案 → 事实」处理。</p>
                             <div class="tiandao-cleanup-scopes" role="group" aria-label="检查范围">
                                 <label><input type="checkbox" data-cleanup-scope="items" checked />物品</label>
-                                <label><input type="checkbox" data-cleanup-scope="relations" checked />关系</label>
+                                <label><input type="checkbox" data-cleanup-scope="relations" checked />往来</label>
                                 <label><input type="checkbox" data-cleanup-scope="characters" />人物</label>
                                 <label><input type="checkbox" data-cleanup-scope="growth" />成长</label>
                                 <label><input type="checkbox" data-cleanup-scope="todos" />待办</label>
@@ -472,10 +472,10 @@ export function buildWidgetMarkup() {
                         </div>
                         <div class="tiandao-card-panel">
                             <label class="tiandao-toggle-row">
-                                <span class="tiandao-toggle-label">启用世界档案 · 人物关系</span>
+                                <span class="tiandao-toggle-label">启用世界档案 · 人物往来</span>
                                 <input id="tiandao_relationship_memory" type="checkbox" class="tiandao-checkbox" />
                             </label>
-                            <p class="tiandao-field-caption">在「档案 → 人物」查看关系数值、关系图和变化。公开关系按人名本地召回。</p>
+                            <p class="tiandao-field-caption">在「档案 → 人物 → 往来」按对象查看关系、态度与情感、相处经历和纪念日。演绎按话题和知情范围取用。</p>
                             <button type="button" id="tiandao_world_open" class="tiandao-link-btn">设置离场人物与剧情推进</button>
                         </div>
                         <div class="tiandao-card-panel" id="tiandao_long_term_settings">

@@ -22,6 +22,34 @@ function oldSave() {
 const scan = (memory, turns) => scanMemoryCleanup(memory, turns, ['items']);
 const readSource = ({ entry }) => ({ ...entry, roundNumber: Number(entry.roundRange), dialogueText: '阿岚取出铜印。' });
 
+test('本地梳理只建议更正确定的一次性往来，手选后同步逐轮副本且不影响其他轮次', () => {
+    const { memory, turns } = oldSave();
+    const note = { from: '阿岚', to: '杨柳', kind: 'other', topic: '交接', status: 'active',
+        state: '把钥匙交给杨柳，允许他主导今晚的行动', visibility: 'limited', knownBy: [] };
+    const old = memory.archivePool[2];
+    old.relationNotes = [note, { ...note, manualKind: true, topic: '已确认' }];
+    memory.levels[0] = [structuredClone(old)];
+    memory.stateSync = { archives: [1, 5].map(endMessageId => ({ startMessageId: endMessageId - 1, endMessageId,
+        processed: ['relationNotes'], relationNotes: [structuredClone(note)] })) };
+    const before = structuredClone(memory);
+    const plan = scanMemoryCleanup(memory, turns, ['relations'], { start: 3, end: 3 });
+    assert.equal(plan.rows.length, 1);
+    assert.equal(plan.rows[0].safe, false);
+    assert.match(plan.rows[0].title, /改为相处经历/);
+    assert.equal(applyMemoryCleanup(memory, plan, []), null);
+    const next = applyMemoryCleanup(memory, plan, [0]);
+    assert.deepEqual(next.archivePool[2].relationNotes.map(row => row.kind), ['interaction', 'other']);
+    assert.deepEqual(next.levels[0][0], next.archivePool[2]);
+    assert.deepEqual(next.stateSync.archives.map(row => row.relationNotes[0].kind), ['other', 'interaction']);
+    const live = scanMemoryCleanup(memory, turns, ['relations'], { start: 1, end: 1 });
+    assert.match(live.rows[0].title, /逐轮往来/);
+    const only = applyMemoryCleanup(memory, live, [0]);
+    assert.deepEqual(only.archivePool, before.archivePool);
+    assert.deepEqual(only.stateSync.archives.map(row => row.relationNotes[0].kind), ['interaction', 'other']);
+    assert.equal(scanMemoryCleanup(only, turns, ['relations'], { start: 1, end: 1 }).rows.length, 0);
+    assert.deepEqual(memory, before);
+});
+
 test('账本领先时跳过无效付费请求，混合范围只发送可核对的关系', async () => {
     const { memory, turns } = oldSave();
     recordStateLedger(memory, { endMessageId: 7, roundNumber: 4 }, memory.stateLedger);

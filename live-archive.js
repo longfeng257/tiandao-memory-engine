@@ -40,7 +40,7 @@ function normalizeNotes(field, value, context) {
     if (field === 'placeNotes') return normalizePlaceNotes(value, { sourceText: context.publicText,
         fromModel: true, storyTime: context.placeTime, onSkip: context.onSkip });
     if (field === 'relationNotes') return normalizeRelationNotes(value, { sourceText: context.text, publicText: context.publicText,
-        characters: context.characters || {}, fromModel: true });
+        characters: context.characters || {}, fromModel: true, onSkip: context.onSkip });
     if (field === 'narrativeNotes') return normalizeNarrativeNotes(value, { sourceText: context.text, publicText: context.publicText,
         characters: context.characters || {}, fromModel: true, singleRoundTime: context.singleRoundTime });
     const notes = normalizeWorldNotes(value, { sourceText: context.publicText, characters: context.characters || {},

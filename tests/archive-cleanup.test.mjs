@@ -37,6 +37,22 @@ function apply(data, rows) {
     return draft;
 }
 
+test('旧往来核对沿用实际分类，不扩大知情人、不反转方向、不覆盖手动指定的分类', () => {
+    const old = { ...attitude, state: '将铜印交给沈舟，准许他主导当晚的行动', visibility: 'limited', knownBy: [] };
+    const data = memory(entry(1, { relationNotes: [old] }));
+    const proposed = { ...old, index: 0, kind: 'interaction' };
+    const suggest = patch => review(data, { relationNotes: [{ ...proposed, ...patch }] }, old.state).rows;
+    assert.equal(suggest({}).length, 1);
+    for (const change of [{ visibility: 'public' }, { knownBy: ['苏云'] }, { from: '沈舟', to: '阿绫' }]) {
+        assert.equal(suggest(change).length, 0);
+    }
+    old.manualKind = true;
+    assert.equal(suggest({}).length, 0);
+    const corrected = apply(data, suggest({ kind: 'attitude', place: '城外' })).archivePool[0].relationNotes[0];
+    assert.equal(corrected.manualKind, true);
+    assert.equal(corrected.place, '城外');
+});
+
 test('旧梳理协议不能去掉消息范围或将私密脉络补成公开地点', () => {
     const data = memory(entry(1, { worldNotes: [{ ...observed, knownBy: ['阿绫'], channel: '书信' }],
         narrativeNotes: [{ visibility: 'private', evidence: place.evidence }] }));
