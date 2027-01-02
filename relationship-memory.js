@@ -22,7 +22,7 @@ export const RELATION_EXTRACTION_RULE = [
     RELATION_WRITING_RULE,
     'topic 是稳定的面向或事件标识。两人对同一经历沿用同一 topic，各写各人所知。变化仅更新本方向本层。status 取 active，明确解除时才用 ended。',
     'attitude 只概述对该人的态度和适用范围，不重复 relationship 成长中另有依据的长期行为或选择变化。',
-    'state 用简短概述。不得从一次行动猜测关系、分数或另一方态度。待办与约定另记。',
+    'state 用简短概述。不得从一次行动猜测关系、分数或另一方态度。状态栏的单向数值归感受者，不凭数值另写双方的往来或态度。待办与约定另记。',
 ].join('\n');
 
 const fold = text => text.trim().normalize('NFKC').toLowerCase();

@@ -124,7 +124,11 @@ export const PERSONAL_FIELDS = {
 export const PLAN_FIELDS = { kind: 'task', status: 'pending', text: '已确定的事项', ownerId: '人物键，不明时留空',
     participantIds: [], awareIds: [], promiseType: '', counterpartyIds: [], time: '', due: '', permanent: false, routine: false };
 
-export const STATE_VARIABLE_RULE = 'variables 仅记录本段正文或状态栏明确给出的人物状态值，按原键名、层级和类型写入变化后的值，可为数字、布尔、文本、数组或对象。无须固定字段，不猜测、不因人物离场而清零，不从对话态度推算好感，不将私密内容、脚本、MVU 更新指令或整张卡写入。关系数值按对象的账本人物键放在 variables.relationships 下，已有路径照旧。只写变化项，省略沿用，数组整项替换。仅明确失效时用 variablesRemove 删除，如 ["relationships.乙.好感"]，键名含点号时用分段数组。';
+export const STATE_VARIABLE_RULE = [
+    'variables 仅记录本段正文或状态栏明确给出的人物状态值，按原键名、层级和类型写入变化后的值，可为数字、布尔、文本、数组或对象。无须固定字段，不猜测、不因人物离场而清零，不从对话态度推算好感，不将私密内容、脚本、MVU 更新指令或整张卡写入。',
+    '关系数值和阶段按感受者 → 对象单向记录。甲对乙的值只写入 characters[甲].variables.relationships[乙]，双方均用账本人物键，已有路径照旧。多人状态栏按各自的行、列或小标题分别判断，具名角色省略关系对象时默认角色 → 该轮玩家。明确的箭头、对象或视角优先，玩家对角色、角色之间均按原方向。禁止倒置、镜像或由分数推断另一方的态度、知情和成长。旁观或身份不明时不补对象。个人状态仍归本人。',
+    '只写变化项，省略沿用，数组整项替换。仅明确失效时用 variablesRemove 删除，如 ["relationships.乙.好感"]，键名含点号时用分段数组。',
+].join('\n');
 
 export function characterVariableRule(settings) {
     return settings?.relationshipMemory === false

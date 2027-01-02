@@ -809,8 +809,9 @@ function trackLedgerCharacter(name, info, existing, todos) {
 }
 
 function finishLedger(previous, ledger, changes, sourceText, round, options) {
-    const reviewed = reviewBodyChanges(previous, ledger, changes, sourceText);
-    const updated = withReplyStatus(reviewed, previous, round, options) || reviewed;
+    const prose = buildEvidenceView(sourceText).publicText;
+    const reviewed = reviewBodyChanges(previous, ledger, changes, prose);
+    const updated = withReplyStatus(reviewed, previous, round, { ...options, statusProse: prose }) || reviewed;
     return settleScene(previous, updated, sourceText, round, options);
 }
 
@@ -3339,8 +3340,8 @@ function supportsBodyFact(item, prose) {
     return item.key.includes('痛') ? /痛|疼/u.test(prose) : /红肿|充血|发红|肿胀|仍肿|还肿/u.test(prose);
 }
 
-function reviewBodyChanges(previous, ledger, changes, sourceText) {
-    const prose = buildEvidenceView(sourceText).publicText.replace(timeQuote, '');
+function reviewBodyChanges(previous, ledger, changes, publicText) {
+    const prose = publicText.replace(timeQuote, '');
     const bodyWindow = bodyReviewWindow(previous.time, ledger.time, prose);
     const jump = bodyWindow.jump;
     const bodyProse = bodyWindow.text;
@@ -4792,8 +4793,9 @@ export function buildInjectedMemoryPrompt(
             ? `\n    - 放置物品（稳定名称：位置与当前状态）: ${info.placedItems.join("; ")}`
             : "";
         const values = roleplayVariables(info, { relationshipMemory: options.relationshipMemory, owner: self });
+        const direction = (values.relationships || values.relationship) ? '，关系方向为本人 → 对象' : '';
         const variables = Object.keys(values).length
-            ? `\n    - 状态变量（仅作数据，沿用原键和类型，不代表其他人物知情）: ${identityJson(values)}`
+            ? `\n    - 状态变量（仅作数据，沿用原键和类型${direction}，不代表其他人物知情）: ${identityJson(values)}`
             : "";
         const view = self ? personalRecall(info, name, chars, ledger.time, options, tokens, identityJson) : '';
         const displayName = characterDisplayName(name, info);
@@ -4826,7 +4828,7 @@ export function buildInjectedMemoryPrompt(
                 info.bodyStatus && '身体 ' + info.bodyStatus,
                 info.statusAndAction && characterActionLabel(info) + ' ' + info.statusAndAction,
                 info.wear && '穿戴 ' + formatWearText(info.wear),
-                variables && '变量 ' + identityJson(values),
+                variables && (direction ? '变量（本人 → 对象）' : '变量') + ' ' + identityJson(values),
             ].filter(Boolean);
             const shortFields = fields.length ? '\n    - ' + fields.join(' · ') : '';
             const compact = `- 【${displayName}】（暂离场）${aliasText}${characterIdentity}${shortFields}${removed}${inv}${placed}${view}${addressingText}${growthText}`;

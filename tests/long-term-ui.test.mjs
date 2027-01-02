@@ -271,6 +271,30 @@ test('人物数值保留零与布尔值，总览只列变化的子键且转义�
     assert.doesNotMatch(overview, /<img src=x>|同盟|体力/);
 });
 
+test('多人状态同步后往来卡仅显示各角色指向玩家的箭头、阶段和分值', () => {
+    const h = harness(1), memory = h.current().chatMetadata.tiandao_memory;
+    h.settings.relationshipMemory = true;
+    const old = { characters: { 旅人: {}, 阿绫: {}, 林舟: {} } };
+    const changes = { characters: { 旅人: { variables: { relationships: {
+        阿绫: { 好感度: 65, 心动值: 0, 关系阶段: '挚友' }, 林舟: { 好感度: 10, 心动值: 0, 关系阶段: '初识' },
+    } } } } };
+    const next = engine.applyStateChanges(old, { version: 1, baseRound: 0, changes }, 1, undefined, {
+        relationshipMemory: true, primaryName: '旅人',
+        statusText: '『阿绫：❤️好感度 65｜💓心动值 0｜关系阶段：挚友』\n『林舟：❤️好感度 10｜💓心动值 0｜关系阶段：初识』',
+    });
+    engine.recordStateLedger(memory, { endMessageId: 1, roundNumber: 1 }, next);
+    const page = h.api.buildLedgerHtml(memory, undefined, { view: 'characters' });
+    const contacts = [...page.matchAll(/<article class="sw-cast-edge"[^>]*>[\s\S]*?<\/article>/gu)].map(m => m[0]);
+    assert.equal(contacts.length, 2);
+    for (const [name, stage, score] of [['阿绫', '挚友', 65], ['林舟', '初识', 10]]) {
+        const card = contacts.find(item => item.includes('<span>' + name + '</span> → <strong>旅人</strong>'));
+        assert.ok(card?.includes('<em>' + stage + '</em>'));
+        assert.ok(card.includes('好感度</span><code>' + score + '</code>'));
+        assert.match(card, /心动值<\/span><code>0<\/code>/);
+    }
+    assert.doesNotMatch(page, /data-towards="(?:阿绫|林舟)"/);
+});
+
 test('人物本轮变化按字段路径定位数值和关系阶段，保留零、否和旧称，不显示已移除的内容', () => {
     const h = harness(), memory = h.current().chatMetadata.tiandao_memory;
     const ledger = current => ({ characters: {

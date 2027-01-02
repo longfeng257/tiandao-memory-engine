@@ -1,4 +1,5 @@
 import { mergeStateVariables, normalizeStateVariables } from './state-variables.js';
+import { isRelationshipField } from './character-status.js';
 
 const record = value => value && typeof value === 'object' && !Array.isArray(value);
 const clean = (value, max) => typeof value === 'string' && value.trim().length <= max
@@ -135,8 +136,8 @@ function mergeDetails(previous, patch, field, roundNumber) {
     return [...rows.values()].sort((a, b) => (a.sourceRound || 0) - (b.sourceRound || 0));
 }
 
-const relational = /^(?:relationships?|relations?|affection|favor(?:ability)?|trust|intimacy|attitude|rapport|好感|心动|信任|亲密|戒备|警惕|敌意|亲近|爱意|态度|关系|人物关系|人际关系)/iu;
-const relationPath = path => path.some(key => relational.test(key) || /(?:好感|心动|信任|亲密|戒备|警惕|关系阶段)[值度]?$/u.test(key));
+const relational = /^(?:relationships?|relations?|attitude|态度|人物关系|人际关系)/iu;
+const relationPath = path => path.some(key => relational.test(key) || isRelationshipField(key));
 export const statusNumber = value => Number.isFinite(value) || (typeof value === 'string'
     && /^-?\d+(?:\.\d+)?(?:\/\d+|[%％]|两|枚|点|℃|°C)?$/u.test(value));
 const pathValue = (values, path) => path.reduce((obj, key) => record(obj) && Object.hasOwn(obj, key) ? obj[key] : undefined, values);

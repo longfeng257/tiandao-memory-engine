@@ -1,13 +1,20 @@
 // Parse one assistant reply. Nothing here reads a chat, runs markup, or changes a ledger.
 const STATUS_LIMIT = 100_000;
-const HIDDEN_SECTIONS = new Set(['thinking', 'think', 'reasoning', 'script', 'style', 'iframe',
+const HIDDEN_SECTIONS = new Set(['thinking', 'think', 'reasoning', 'private', 'script', 'style', 'iframe',
     'template', 'code', 'pre', 'suwei_state', 'content', 'blockquote', 'chapter']);
 const THINKING = new Set(['thinking', 'think', 'reasoning']);
-const STATUS_FIELD = /^(好感[度值]?|心动值?|信任[度值]?|亲密度?|戒备[度值]?|警惕[度值]?|关系阶段|关系|体力值?|精力值?|体温|生命值?|健康值?|压力值?|专注度?|银两|声望|金钱|存款|金币|魔力值?|HP|MP)(?:\s*[:：=]\s*|\s+)/iu;
-const EMOJI = /^(?:[❤♥💗💓💖💞💕💘💟🤍💙💚💛💜🖤🤎🧡🩷🩵🩶🤝]\uFE0F?\s*)+/u;
-const RELATION = /^(?:好感|心动|信任|亲密|戒备|警惕|关系)/u;
-const STAGE = /^(?:关系阶段|关系)$/u;
-const VALID_STAGE = /^[\p{L}\p{M}·]{1,16}$/u;
+const RELATION = /(?:好感|心动|信任|信赖|亲密|戒备|警惕|敌意|亲近|爱意|依赖|忠诚|友好|厌恶|占有欲|羁绊)[度值]?|关系阶段|关系状态|关系|affection|favor(?:ability)?|trust|intimacy|rapport/iu;
+const PERSONAL = /体力值?|精力值?|体温|生命值?|健康值?|压力值?|专注度?|银两|声望|金钱|存款|金币|魔力值?|HP|MP/iu;
+const STATUS_HINT = new RegExp('『|' + RELATION.source + '|' + PERSONAL.source, 'iu');
+const STATUS_FIELD = new RegExp('^(' + RELATION.source + '|' + PERSONAL.source + ')', 'iu');
+const STAGE = /^(?:关系阶段|关系状态|关系)$/u;
+const EMOJI = /^(?:\p{Extended_Pictographic}\uFE0F?\s*)+/u;
+const ARROW = /^(→|->|⇒|=>|➡️?|对|←|<-|⇐)\s*/u;
+const PLAYER = /^(?:\{\{\s*user\s*\}\}|user\b|玩家|用户|你)/iu;
+const AUXILIARY = /^(?:心情|情绪|外观|服装|穿着|位置|地点|天气|时间|身份|年龄|身高|职业)\s*[:：=＝]\s*[^|｜]{1,80}$/u;
+const RELATION_KEY = new RegExp('^(?:' + RELATION.source + ')|(?:' + RELATION.source + ')$', 'iu');
+const HEADING_SUFFIX = new RegExp('的?(?:' + RELATION.source + '|态度|评价|数值|状态)$', 'iu');
+export const isRelationshipField = key => RELATION_KEY.test(key);
 const PLACEHOLDERS = new Set(['在场核心个体', '当前阶段', '入戏化身', '角色名', '人物名', '当前角色', '对方姓名']);
 
 function statusName(s) {
@@ -43,15 +50,17 @@ function visibleStatusText(raw) {
             chunks.length = 0;
             offstage = false;
         } else if (!close && (HIDDEN_SECTIONS.has(tag) || (tag === 'details' && /\bdata-suwei-state\b/i.test(m[0])))) {
-            if (tag === 'content' || tag === 'blockquote') chunks.push('\n\u0001\n');
+            if (tag === 'content' || tag === 'blockquote' || tag === 'private') chunks.push('\n\u0001\n');
             if (tag === 'chapter') chunks.push('\n');
             if (!m[0].endsWith('/>')) { hidden = tag; depth = 1; }
         } else if (tag === 'details') {
             const title = !close && raw.slice(cursor, cursor + 512)
-                .match(/^\s*<summary\b[^>]*>[^<]*(?:状态栏|状态面板|人物状态|角色状态)[^<]*<\/summary\s*>/i);
+                .match(/^\s*<summary\b[^>]*>([^<]*(?:状态栏|状态面板|人物状态|角色状态)[^<]*)<\/summary\s*>/i);
             if (close) chunks.push('\n【/状态栏】\n');
             else if (title) {
                 chunks.push('\n【状态栏】\n');
+                const heading = title[1].replace(/状态栏|状态面板|人物状态|角色状态/u, '').replace(/^[\s·:：|｜-]+|[\s·:：|｜-]+$/gu, '');
+                if (statusPerspective(heading, [], '')) chunks.push(heading + '\n');
                 cursor += title[0].length;
                 tags.lastIndex = cursor;
             } else if (!m[0].endsWith('/>')) { hidden = tag; depth = 1; }
@@ -64,8 +73,8 @@ function visibleStatusText(raw) {
         } else if (close && (tag === 'th' || tag === 'td')) chunks.push('｜');
     }
     if (!hidden) chunks.push(raw.slice(cursor));
-    const text = chunks.join('').replace(/&(?:nbsp|#160);/gi, ' ').replace(/&gt;/gi, '>').replace(/&rarr;/gi, '→')
-        .replace(/[\u200b\ufeff]/g, '').replaceAll('**', '').normalize('NFC');
+    const text = chunks.join('').replace(/&(?:nbsp|#160);/gi, ' ').replace(/&gt;/gi, '>').replace(/&rarr;/gi, '→').replace(/&larr;/gi, '←')
+        .replace(/[\u200b\ufeff]/g, '').replace(/\\[ \t]*\n/g, '\n').replaceAll('**', '').normalize('NFC');
     return { text, offstage };
 }
 
@@ -77,85 +86,161 @@ function parseScene(parts) {
     return { date, time, place, sky };
 }
 
-function parsePresetRow(parts, avatar, offstage, notes, focus) {
-    const lead = parts[0].match(/^([^:：]{1,110})[:：](.+)$/u);
-    if (!lead) { notes.add('关系行缺少人物或冒号，已跳过。'); return []; }
-    const pair = lead[1].split(/→|->|⇒/u).map(statusName);
-    if (pair.length > 2 || pair.includes('')) { notes.add('关系行中的姓名不明确，已跳过。'); return []; }
-    const [from, to = avatar] = pair;
-    const rows = [];
-    parts[0] = lead[2].trim();
-    for (const part of parts) {
-        const field = part.replace(EMOJI, '').match(/^(好感[度值]?|心动值?|信任[度值]?|戒备[度值]?|警惕[度值]?|亲密度?|关系阶段|关系)\s*[:：=]?\s*(.+)$/u);
-        if (!field) {
-            const personal = parseOrdinaryLine(part, [from, ''], []);
-            if (personal?.rows.length && personal.rows.every(row => !RELATION.test(row.label))) rows.push(...personal.rows);
-            else notes.add('有无法识别的状态字段，已略过。');
-            continue;
+// A plain row requires a roster match. The delimited preset may supply a
+// literal name. Synchronization still resolves both people by stable ID.
+function readPerson(text, roster, avatar, preset) {
+    const player = text.match(PLAYER)?.[0];
+    const name = roster.find(n => text.startsWith(n));
+    const token = player && (!name || player.length >= name.length) ? player : name;
+    if (token) {
+        // A known name can be the prefix of an untracked person (甲的母亲).
+        const rest = text.slice(token.length);
+        if (!rest || /^[\s:：|｜·]/u.test(rest) || ARROW.test(rest) || EMOJI.test(rest)
+            || STATUS_FIELD.test(rest.replace(/^的\s*/u, ''))) {
+            return { name: token === player ? avatar : name, length: token.length };
         }
-        if (!to) {
-            notes.add(offstage ? '旁观模式只读指明双方的关系。' : '未指定入戏化身，已跳过省略对象的关系。');
-            continue;
-        }
-        if (from === to) { notes.add('已跳过指向自己的关系。'); continue; }
-        const label = field[1] === '关系' ? '关系阶段' : field[1];
-        const value = field[2].trim().replace('％', '%').replace('−', '-');
-        const valid = label === '关系阶段' ? VALID_STAGE.test(value) && !PLACEHOLDERS.has(value)
-            : /^(?:待核|-?\d{1,10}(?:\.\d{1,5})?(?:%|点|\s*\/\s*\d{1,10})?)$/u.test(value);
-        if (!valid) { notes.add('有数值或关系阶段格式不明确，已跳过。'); continue; }
-        rows.push({ from, to, label, value: value.replace(/\s/g, '') });
+        return null;
     }
-    if (rows.some(row => row.to) && pair.length === 1) {
-        focus.add(from);
-        notes.add(`没有箭头的关系按「角色 → ${avatar}」读取。`);
+    if (preset) {
+        const literal = text.split(/[:：|｜]|→|->|⇒|=>|➡️?|对|←|<-|⇐/u, 1)[0].trimEnd();
+        if (statusName(literal) && !STATUS_FIELD.test(literal)) return { name: literal, length: literal.length };
     }
-    return rows;
+    return null;
 }
 
-// Generic bars require a roster match. A name on its own may label the next line,
-// but a bare metric never implies the direction of a relationship.
-function parseOrdinaryLine(line, scope, roster) {
-    if (!line || line.length > 1600) return null;
-    let s = line.replace(/^[|｜•·]+/u, '').trim().replace(/^(?:状态栏[:：]|\[状态栏\])\s*/u, '')
-        .replace(/^(?:角色|人物|姓名|名字|角色名|人物名)\s*[:：]\s*/u, '').replace(/^[【\[]([^\]】]+)[】\]]/u, '$1 ');
-    let [from, to] = scope || ['', ''];
-    const name = roster.find(n => s.startsWith(n));
-    if (name) {
-        from = name;
-        to = '';
-        s = s.slice(name.length).trimStart();
-        const arrow = s.match(/^(?:→|->|⇒|对)\s*/u);
-        if (arrow) {
-            s = s.slice(arrow[0].length);
-            to = roster.find(n => s.startsWith(n));
-            if (!to || to === from) return null;
-            s = s.slice(to.length).trimStart().replace(/^的\s*/u, '');
-        }
-        s = s.replace(/^[:：|｜·]\s*/u, '');
-    }
+function readFields(s, owner, target, preset, perspective) {
     const rows = [];
+    const reverse = !target && perspective.reverse;
+    const from = reverse ? perspective.person : owner;
+    const to = reverse ? owner : target || perspective.person;
     while (s) {
         s = s.replace(EMOJI, '');
         const field = s.match(STATUS_FIELD);
         if (!field) return null;
         const label = field[1];
-        s = s.slice(field[0].length);
+        s = s.slice(label.length);
+        const separator = s.match(/^(?:\s*[:：=＝]\s*|\s+)/u);
+        if (separator) s = s.slice(separator[0].length);
+        else if (!preset && STAGE.test(label)) return null;
         const val = s.match(STAGE.test(label) ? /^[\p{L}\p{M}·]{1,16}/u
             : /^(?:待核|[-−]?\d{1,10}(?:\.\d{1,5})?(?:\s*(?:\/\s*\d{1,10}|[%％]|两|枚|点|℃|°C))?)/u);
         if (!val || PLACEHOLDERS.has(val[0])) return null;
-        s = s.slice(val[0].length);
-        if (s && !/^[\s|｜,，、;；·。]/u.test(s)) return null;
-        s = s.replace(/^[\s|｜,，、;；·。]+/u, '');
-        rows.push({ from, to: RELATION.test(label) ? to : '', label: label === '关系' ? '关系阶段' : label,
+        s = s.slice(val[0].length).replace(/^\s*[（(]\s*[+\-−]\d{1,10}(?:\.\d{1,5})?[%％]?\s*[）)]/u, '');
+        if (s && !/^[\s,，、;；·。]/u.test(s)) return null;
+        s = s.replace(/^[\s,，、;；·。]+/u, '');
+        const relation = RELATION.test(label);
+        rows.push({ from: relation ? from : owner, to: relation ? to : '', label: label === '关系' ? '关系阶段' : label,
             value: val[0].replace(/\s/g, '').replace('％', '%').replace('−', '-') });
     }
-    return name || rows.length ? { scope: [from, to], rows } : null;
+    return rows;
+}
+
+// The named person owns the row. Only relationship fields inherit the
+// current player as an omitted target. A written direction always wins.
+function parseStatusLine(line, scope, roster, avatar, preset = false, perspective = { person: avatar }) {
+    if (!line || line.length > 1600) return null;
+    let s = line.replace(/^(?:[|｜•·]+|[-*+]\s+|#{1,6}\s+)/u, '').trim().replace(/^(?:状态栏[:：]|\[状态栏\])\s*/u, '')
+        .replace(/^(?:角色|人物|姓名|名字|角色名|人物名)\s*[:：]\s*/u, '').replace(/^[【\[]([^\]】]+)[】\]]/u, '$1 ').trim();
+    if (!ARROW.test(s)) s = s.replace(EMOJI, '');
+    let [from, to] = scope || ['', ''];
+    const owner = readPerson(s, roster, avatar, preset);
+    if (owner) {
+        if (!owner.name) return null;
+        from = owner.name;
+        to = '';
+        s = s.slice(owner.length).trimStart();
+        s = s.replace(/^[:：|｜·]\s*/u, '');
+        if (s.startsWith('的') && STATUS_FIELD.test(s.slice(1))) s = s.slice(1);
+    }
+    const rows = [];
+    const parts = s.split(/[|｜,，、;；]|[\/／](?!\s*\d)/u);
+    for (let part of parts) {
+        part = part.trim();
+        if (!ARROW.test(part)) part = part.replace(EMOJI, '');
+        if (!part || AUXILIARY.test(part)) continue;
+        // A compact bar can start another person's row after a separator.
+        if (rows.length && !STATUS_FIELD.test(part)) {
+            const next = readPerson(part, roster, avatar, false);
+            if (next && /^\s*[:：]/u.test(part.slice(next.length))) {
+                if (!next.name) return null;
+                from = next.name;
+                to = '';
+                part = part.slice(next.length).replace(/^\s*[:：]\s*/u, '');
+            }
+        }
+        const arrow = part.match(ARROW);
+        if (arrow) {
+            if (!from) return null;
+            part = part.slice(arrow[0].length);
+            const other = readPerson(part, roster, avatar, preset);
+            if (!other?.name || other.name === from) return null;
+            to = other.name;
+            if (['←', '<-', '⇐'].includes(arrow[1])) [from, to] = [to, from];
+            part = part.slice(other.length).trimStart().replace(/^的\s*/u, '').replace(/^[:：·]\s*/u, '');
+            if (!part) continue;
+        }
+        const fields = readFields(part, from, to, preset, perspective);
+        if (fields) rows.push(...fields);
+        else if (!preset && (!owner || !/^\S{1,16}\s*[:：=＝]/u.test(part))) return null;
+    }
+    return rows.length || (owner && (!s || to) && !preset) ? { scope: [from, to], rows } : null;
+}
+
+// A heading can make the named people in the following rows the targets.
+// Unresolved perspectives deliberately disable the implicit player fallback.
+function statusPerspective(line, roster, avatar) {
+    if (line.length > 160 || !/(?:对|→|->)/u.test(line)) return null;
+    const title = line.replace(/^(?:#{1,6}\s*|【|\[)/u, '').replace(/\s*[】\]:：]$/u, '').trim();
+    const match = title.replace(HEADING_SUFFIX, '').trim().match(/^(.{1,48}?)\s*(?:对|→|->)\s*(.{1,48})$/u);
+    if (!match) return null;
+    const group = /^(?:各(?:个|位)?|所有|全体|其他|以下|众|每位)?(?:角色|人物|成员|NPC|人|他们|她们)$/iu;
+    const reverse = group.test(match[2]);
+    if (!reverse && !group.test(match[1])) return null;
+    const ref = reverse ? match[1] : match[2];
+    const who = readPerson(ref, roster, avatar, false);
+    return { reverse, person: who?.length === ref.length ? who.name : '' };
+}
+
+// Expand only tables with a named-person column and recognized field headers.
+// The resulting rows still pass the same edge, identity and value checks.
+function statusTableRows(lines, roster, avatar) {
+    const result = [];
+    let headers, target;
+    for (const line of lines) {
+        if (line.length > 1600 || !/[|｜]/u.test(line)) {
+            headers = undefined;
+            result.push(line);
+            continue;
+        }
+        const cells = line.replace(/^[|｜]|[|｜]$/gu, '').split(/[|｜]/u).map(cell => cell.trim());
+        if (cells.length > 1 && /^(?:姓名|角色|人物|角色名|人物名|名字|NPC)$/iu.test(cells[0])) {
+            target = cells.findIndex(cell => /^(?:对象|关系对象|目标|指向|对谁|to)$/iu.test(cell));
+            headers = cells.slice(1).map(name => name.replace(EMOJI, '')).map(name =>
+                name && name.match(STATUS_FIELD)?.[0] === name ? name : '');
+            if (headers.some(Boolean)) continue;
+        } else if (headers && cells.length === headers.length + 1) {
+            if (cells.every(text => /^:?-{2,}:?$/u.test(text))) continue;
+            if (cells[0]) {
+                const parts = headers.flatMap((key, i) => key && cells[i + 1] ? [key + '：' + cells[i + 1]] : []);
+                if (parts.length) {
+                    const pair = target < 0 ? cells[0] : cells[0] + '→' + cells[target];
+                    const entry = pair + '：' + parts.join('｜');
+                    if (parseStatusLine(entry, null, roster, avatar)) result.push(entry);
+                    continue;
+                }
+            }
+        }
+        headers = undefined;
+        result.push(line);
+    }
+    return result;
 }
 
 // Only continuous status lines along the outside edges are eligible. If explicit
 // <content> tags exist, their entire contents are represented by the same boundary.
-function edgeLines(text, roster) {
-    const lines = text.replace(/(【\/?状态栏】|『[^『』\u0001]{1,1600}』)/gu, '\n$1\n').split('\n').map(s => s.trim()).filter(Boolean);
+function edgeLines(text, roster, avatar) {
+    const lines = statusTableRows(text.replace(/(【\/?状态栏】|『[^『』\u0001]{1,1600}』)/gu, '\n$1\n')
+        .split('\n').map(s => s.trim()).filter(Boolean), roster, avatar);
     // A labelled bar can contain other fields (time, location, mood). Keep its
     // boundaries intact, but still parse each line against the known field list.
     let open = -1;
@@ -169,7 +254,9 @@ function edgeLines(text, roster) {
             open = -1;
         }
     }
-    const isStatus = line => /^『[^『』]{1,1600}』$/u.test(line) || parseOrdinaryLine(line, null, roster);
+    const isStatus = line => /^『[^『』]{1,1600}』$/u.test(line) || AUXILIARY.test(line)
+        || statusPerspective(line, roster, avatar) || parseStatusLine(line, null, roster, avatar)
+        || (ARROW.test(line) && parseStatusLine(line, ['?', ''], roster, avatar));
     let start = 0, end = lines.length;
     while (start < end && (bar.has(start) || isStatus(lines[start]))) start = (bar.get(start) ?? start) + 1;
     while (end > start && (bar.has(end - 1) || isStatus(lines[end - 1]))) end = bar.get(end - 1) ?? end - 1;
@@ -181,17 +268,24 @@ export function readCharacterStatus(text, names = [], { avatar = '', offstage = 
     const empty = note => ({ rows: [], notes: note ? [note] : [], story: null });
     if (typeof text !== 'string' || !text) return empty();
     if (text.length > STATUS_LIMIT) return empty('正文过长，已跳过状态栏读取。');
-    if (!/『|好感|心动|信任|关系|亲密|戒备|警惕|体力|体温|精力|生命|健康|压力|专注|银两|声望|金钱|存款|金币|魔力|HP|MP/i.test(text)) return empty();
+    if (!STATUS_HINT.test(text)) return empty();
     const source = visibleStatusText(text.replace(/\r\n?/g, '\n').replaceAll('\u0001', ''));
     if (/#\s*Status Block Sync Rules|【单焦点互动格式】|【多焦点\/群像\/配角旁观格式】/iu.test(source.text)) return empty('已忽略预设说明。');
     offstage = Boolean(offstage || source.offstage);
     avatar = offstage ? '' : statusName(avatar);
-    const roster = [...new Set((Array.isArray(names) ? names : []).map(statusName).filter(Boolean))].sort((a, b) => b.length - a.length);
+    const roster = [...new Set([...(Array.isArray(names) ? names : []), avatar].map(statusName).filter(Boolean))].sort((a, b) => b.length - a.length);
     const notes = new Set(), people = new Set(), records = new Map(), conflicts = new Set(), focus = new Set();
     let scene = null, preset = false;
-    for (const lines of edgeLines(source.text, roster)) {
-        let scope = null;
+    for (const lines of edgeLines(source.text, roster, avatar)) {
+        let scope = null, perspective;
         for (const line of lines) {
+            if (AUXILIARY.test(line)) continue;
+            const title = statusPerspective(line, roster, avatar);
+            if (title || line === '【状态栏】' || line === '【/状态栏】') {
+                perspective = title || undefined;
+                scope = null;
+                continue;
+            }
             if (line.startsWith('『') && line.endsWith('』') && line.length <= 1602) {
                 scope = null;
                 const parts = line.slice(1, -1).split(/[|｜]/u).map(part => part.trim());
@@ -201,13 +295,18 @@ export function readCharacterStatus(text, names = [], { avatar = '', offstage = 
                     if (!next) { notes.add('场景日期、时间、地点或天气不完整。'); continue; }
                     if (scene && JSON.stringify(scene) !== JSON.stringify(next)) return empty('多个场景混在同一条回复中，已跳过。');
                     scene = next;
-                } else if (/好感|心动|信任|戒备|警惕|亲密|关系阶段|关系[:：]/u.test(line)
-                    || STATUS_FIELD.test(parts[0].replace(/^[^:：]+[:：]\s*/u, ''))) {
+                } else {
+                    const item = parseStatusLine(line.slice(1, -1), null, roster, avatar, true, perspective);
+                    if (!item) continue;
                     preset = true;
-                    for (const row of parsePresetRow(parts, avatar, offstage, notes, focus)) store(row);
+                    for (const row of item.rows) store(row);
+                    if (!perspective && !item.scope[1] && item.rows.some(row => row.to && row.to !== row.from)) {
+                        focus.add(item.scope[0]);
+                        notes.add('没有箭头的关系按「角色 → ' + avatar + '」读取。');
+                    }
                 }
             } else {
-                const item = parseOrdinaryLine(line, scope, roster);
+                const item = parseStatusLine(line, scope, roster, avatar, false, perspective);
                 scope = item?.scope || null;
                 for (const row of item?.rows || []) store(row);
             }
@@ -215,7 +314,7 @@ export function readCharacterStatus(text, names = [], { avatar = '', offstage = 
     }
     function store(row) {
         const { from, to, label, value } = row;
-        if (!from || (!to && RELATION.test(label))) {
+        if (!from || from === to || (!to && RELATION.test(label))) {
             notes.add('已跳过归属不明或缺少对象的关系。');
             return;
         }

@@ -10,6 +10,7 @@ const object = value => value && typeof value === 'object' && !Array.isArray(val
 const safe = value => typeof value === 'string' && value.length <= 100 && value.trim()
     && !/^(?:__proto__|constructor|prototype)$/i.test(value);
 const placeholder = /^(?:user|char|assistant|character|system|npc|我|你|他|她|玩家|用户|主角|旁白|系统|对方|未知|角色|路人|导演|观察者|旁观者|未命名|无)$/iu;
+const playerLabel = /^(?:user|玩家|用户)$/iu;
 const clean = (value, size) => typeof value === 'string' && value.length <= size && !/[<>\u0000-\u001f]/u.test(value) ? value.trim() : '';
 const blocked = Symbol('A scalar already occupies a parent key');
 
@@ -106,6 +107,99 @@ function readPath(root, path) {
     return root;
 }
 
+// Compare only direct relationship cells. Keep the original key and type in
+// storage even when a writer shortens 好感度 to 好感 or quotes a number.
+const metric = label => /^(?:关系|关系阶段|关系状态)$/u.test(label) ? '关系阶段' : fold(label).replace(/[度值]$/u, '');
+const direction = (from, to, label) => JSON.stringify([from, to, metric(label)]);
+
+function comparable(value) {
+    if (typeof value !== 'string' && typeof value !== 'number') return;
+    const text = String(value).trim().replace('％', '%').replace('−', '-').replace(/\s*\/\s*/u, '/');
+    return /^[-+]?\d+(?:\.\d+)?$/u.test(text) ? Number(text) : text;
+}
+
+// A separate statement in the story can support a model write. It is not
+// a source of new cells. Keep the names, metric and value in one clause.
+function proseConfirms(clauses, identities, from, to, label, value) {
+    if (!clauses.length) return false;
+    const names = id => [...identities].filter(([, key]) => key === id).map(([name]) => name.replace(/\s/g, ''));
+    const owners = names(from), targets = names(to);
+    const field = metric(label) === '关系阶段' ? '关系' : metric(label);
+    const expected = fold(String(value));
+    for (const clause of clauses) {
+        const start = clause.indexOf(field);
+        if (start < 0) continue;
+        const prefix = clause.slice(0, start).replace(/[的:]+$/u, '');
+        if (!owners.some(name => targets.some(target => prefix.endsWith(name + '对' + target)))) continue;
+        const rest = clause.slice(start + field.length).replace(/^(?:阶段|状态|度|值)?(?:是|为|变为|达到|[:=])?/u, '');
+        if (rest.startsWith(expected) && !/^[\d.%/]/u.test(rest.slice(expected.length))) return true;
+    }
+    return false;
+}
+
+function* relationshipCells(variables) {
+    for (const root of ['relationships', 'relationship']) {
+        if (!object(variables[root])) continue;
+        for (const [target, fields] of Object.entries(variables[root])) {
+            if (!object(fields)) continue;
+            for (const [label, value] of Object.entries(fields)) yield { root, target, fields, label, value };
+        }
+    }
+}
+
+// The model may have transposed the same cell before local status sync.
+// Undo only that write, never an independently supported opposite direction
+// or a prior value. Run after successful local writes, including size checks.
+function undoReverseCopies(chars, previous, identities, updates, applied, statusProse) {
+    const evidence = new Map(), targets = new Set();
+    let prose;
+    for (const { from, to, label, value } of updates.values()) {
+        if (!to || !applied.has(from)) continue;
+        const key = direction(from, to, label);
+        const cell = comparable(value);
+        evidence.set(key, evidence.has(key) && evidence.get(key) !== cell ? null : cell);
+        targets.add(to);
+    }
+    for (const owner of targets) {
+        const person = chars[owner], variables = person?.variables;
+        if (!object(variables?.relationships) && !object(variables?.relationship)) continue;
+        const prior = previous.characters?.[owner];
+        // The model merge may have just resolved an old alias to a ledger ID.
+        // Compare against the same identity projection, not the old spelling.
+        let before;
+        try { before = mergeStateVariables(prior?.variables, undefined, [], identities); }
+        catch { continue; }
+        const priorPaths = statusPaths(prior?.statusVariablePaths, prior?.variables).filter(path => path.length === 3);
+        for (const path of priorPaths) {
+            if (path[0] === 'relationships') path[1] = identities.get(fold(path[1])) || path[1];
+        }
+        const restored = [];
+        for (const { root, target, fields, label, value } of relationshipCells(variables)) {
+            const other = identities.get(fold(target));
+            if (!other || evidence.has(direction(owner, other, label))) continue;
+            const opposite = evidence.get(direction(other, owner, label));
+            if (opposite == null || opposite === '待核' || opposite !== comparable(value)) continue;
+            prose ??= fold(statusProse || '').split(/[\n。！？;；,，|｜]/u)
+                .map(s => s.replace(/\s/g, '').replace(/→|->|⇒|=>/gu, '对')).filter(s => s.includes('对'));
+            if (proseConfirms(prose, identities, owner, other, label, opposite)) continue;
+
+            const path = [root, target, label];
+            const old = readPath(root === 'relationships' && target !== other ? prior?.variables : before, path);
+            if (old === blocked) continue;
+            if (old === undefined) {
+                delete fields[label];
+                if (!Object.keys(fields).length) delete variables[root][target];
+                if (!Object.keys(variables[root]).length) delete variables[root];
+            } else {
+                fields[label] = old;
+                if (priorPaths.some(p => p.every((part, i) => part === path[i]))) restored.push(path);
+            }
+        }
+        if (restored.length) person.statusVariablePaths = statusPaths([...(person.statusVariablePaths || []), ...restored], variables);
+        if (!Object.keys(variables).length) delete person.variables;
+    }
+}
+
 // The caller supplies a detached, already validated ledger. Never parse a concatenation
 // of player messages and AI replies, or use a later reply when rebuilding an older range.
 export function syncCharacterStatus(ledger, previous, round, options = {}) {
@@ -120,19 +214,20 @@ export function syncCharacterStatus(ledger, previous, round, options = {}) {
     const roster = Object.entries(chars).flatMap(([key, info]) => [key, info.canonicalName, ...(info.aliases || [])]);
     const primary = typeof options.primaryName === 'string' ? options.primaryName.trim() : '';
     const stories = [], updates = new Map();
-    function resolve(name) {
-        if (!safe(name) || placeholder.test(name)) return '';
+    function resolve(name, avatar) {
+        if (!safe(name) || (placeholder.test(name) && name !== avatar)) return '';
         // A score (even a directed one) cannot establish a person's future role.
         return identities.get(fold(name)) || '';
     }
     for (const item of replies) {
         const supplied = typeof item.statusAvatar === 'string' ? item.statusAvatar.trim() : '';
         const candidate = supplied || primary;
-        const avatar = candidate && !placeholder.test(candidate) && identities.get(fold(candidate)) !== null ? candidate : '';
-        const { rows, story } = readCharacterStatus(item.statusText, avatar ? [...roster, avatar] : roster, { avatar });
+        const player = identities.get(fold(candidate));
+        const avatar = player && (!placeholder.test(candidate) || playerLabel.test(candidate)) ? candidate : '';
+        const { rows, story } = readCharacterStatus(item.statusText, roster, { avatar });
         const unique = new Map(), participants = new Set();
         for (const row of rows) {
-            const from = resolve(row.from), to = row.to ? resolve(row.to) : '';
+            const from = resolve(row.from, avatar), to = row.to ? resolve(row.to, avatar) : '';
             if (!from || (row.to && !to) || (to && fold(from) === fold(to))
                 || (options.relationshipMemory === false && !statusNumber(row.value))) continue;
             const key = JSON.stringify([from, to, row.label]);
@@ -150,11 +245,10 @@ export function syncCharacterStatus(ledger, previous, round, options = {}) {
             participants.add(from);
             if (to) participants.add(to);
             // In a grouped summary an earlier status cannot undo a later model change or removal.
-            if (item.round < round && old !== readPath(previous.characters?.[from]?.variables, path)) continue;
+            if (item.round < round && old !== row.value && old !== readPath(previous.characters?.[from]?.variables, path)) continue;
             updates.set(key, { ...row, path });
         }
         if (!story) continue;
-        const player = avatar && resolve(avatar);
         if (player && story.avatar && Object.hasOwn(chars, player)) participants.add(player);
         const entry = storyRow({ scene: story.scene, offstage: story.offstage, focused: story.focused,
             names: [...participants], avatar: story.avatar ? player : '',
@@ -170,16 +264,19 @@ export function syncCharacterStatus(ledger, previous, round, options = {}) {
         cursor[path.at(-1)] = value;
         if (statusNumber(value)) change.paths.push(path);
     }
+    const applied = new Set();
     for (const [from, { patch, paths }] of patches) {
         try {
             chars[from].variables = mergeStateVariables(chars[from].variables, patch, [], identities);
             const sources = statusPaths([...(chars[from].statusVariablePaths || []), ...paths], chars[from].variables);
             if (sources.length) chars[from].statusVariablePaths = sources;
             else delete chars[from].statusVariablePaths;
+            applied.add(from);
         } catch {
             // An optional extra field at the variable size limit must not fail a paid extraction.
         }
     }
+    if (options.relationshipMemory !== false) undoReverseCopies(chars, previous, identities, updates, applied, options.statusProse);
     const latest = stories.pop();
     if (!latest) return updates.size > 0;
     ledger.statusStory = stories.length ? { ...latest, earlier: stories.slice(-100) } : latest;
