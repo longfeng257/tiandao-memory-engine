@@ -1,7 +1,7 @@
 // Static floating-widget markup, kept separate from runtime wiring.
 export function buildWidgetMarkup() {
     return `
-        <button type="button" id="tiandao_widget_pill" class="tiandao-widget-pill" aria-haspopup="dialog" aria-expanded="false" aria-controls="tiandao_widget_card" title="溯微长线记忆引擎 (点击展开/折叠，可任意拖拽)">
+        <button type="button" id="tiandao_widget_pill" class="tiandao-widget-pill" aria-haspopup="dialog" aria-expanded="false" aria-controls="tiandao_widget_card" aria-label="打开溯微看板" title="点击打开溯微看板，拖到左右边缘收起，向内拖出恢复。">
             <span id="tiandao_pill_orb" class="tiandao-pill-orb" aria-hidden="true"><svg viewBox="0 0 24 24"><rect x="5" y="5" width="14" height="14" rx="2"/><path d="M9 9h6v6H9z"/></svg></span>
             <span id="tiandao_widget_badge" class="tiandao-pill-badge">就绪</span>
             <span class="tiandao-pill-dot" aria-hidden="true"></span>
@@ -845,7 +845,7 @@ export function buildWidgetMarkup() {
                         <div class="tiandao-card-panel tiandao-settings-card">
                             <div class="tiandao-panel-title tiandao-theme-heading">
                                 <span class="tiandao-sec-mark" aria-hidden="true"></span>
-                                <span class="tiandao-sec-title">字号排版</span>
+                                <span class="tiandao-sec-title">字体与悬浮球</span>
                                 <button type="button" id="tiandao_reset_appearance_btn" class="tiandao-btn tiandao-btn-sm">恢复默认外观</button>
                             </div>
                             <div class="tiandao-form-row">
@@ -868,8 +868,16 @@ export function buildWidgetMarkup() {
                                     <span>宽松</span>
                                 </div>
                             </div>
-                            <div class="tiandao-field-caption tiandao-appearance-hint">
-                                只影响溯微悬浮窗与记忆弹窗，不改变酒馆本身的显示设置。
+                            <div class="tiandao-form-row">
+                                <label class="tiandao-field-label" for="tiandao_widget_dock">悬浮球位置</label>
+                                <select id="tiandao_widget_dock" class="tiandao-select" aria-describedby="tiandao_widget_dock_hint">
+                                    <option value="free">自由移动</option>
+                                    <option value="left">贴左收起</option>
+                                    <option value="right">贴右收起</option>
+                                </select>
+                            </div>
+                            <div id="tiandao_widget_dock_hint" class="tiandao-field-caption tiandao-appearance-hint">
+                                拖到左右边缘收起，向内拖出恢复。悬浮球会自动避开输入框，位置只保存在当前浏览器。
                             </div>
                         </div>
                     </div>

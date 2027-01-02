@@ -149,6 +149,7 @@
 
 .tiandao-widget-pill {
     display: inline-flex;
+    vertical-align: top;
     align-items: center;
     min-height: 32px;
     box-sizing: border-box;
@@ -2686,6 +2687,37 @@
     background: var(--sw-cap-dot);
     box-shadow: 0 0 8px var(--sw-cap-dot);
     flex-shrink: 0;
+}
+
+/* 贴边后只保留主题图标，点击区域跟着缩小，不在聊天上方留下透明遮挡。 */
+#tiandao_widget_pill[data-edge] {
+    width: 28px;
+    height: 44px;
+    padding: 0;
+    justify-content: center;
+    border-radius: 0 18px 18px 0;
+    border-left-color: transparent;
+    transform: none;
+    animation: none;
+    outline-offset: -3px;
+}
+#tiandao_widget_pill[data-edge="right"] {
+    border-radius: 18px 0 0 18px;
+    border-left-color: var(--sw-cap-bd);
+    border-right-color: transparent;
+}
+#tiandao_widget_pill[data-edge] .tiandao-pill-orb {
+    width: 18px;
+    height: 18px;
+}
+#tiandao_widget_pill[data-edge] :is(.tiandao-pill-badge, .tiandao-pill-dot) {
+    display: none;
+}
+#tiandao_widget_pill[data-edge]:is(:hover, :focus-visible) {
+    border-color: var(--sw-accent);
+}
+@media (pointer: coarse) {
+    #tiandao_widget_pill[data-edge] { width: 32px; }
 }
 
 /* ===== 指挥舱主面板布局 ===== */

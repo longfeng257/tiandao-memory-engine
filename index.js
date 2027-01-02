@@ -77,6 +77,7 @@ import { reconcileNativeVisibility, rollbackNativeVisibility, visibilitySnapshot
 import { hostRoleplayNames } from './roleplay-context.js';
 import { clearDryRunPrompts, publishDryRunPrompts } from "./prompt-bridge.js";
 import { buildWidgetMarkup } from "./widget-template.js";
+import { createWidgetLauncher } from "./widget-launcher.js";
 import { bindLedgerOverview, buildLedgerOverview } from './ledger-overview.js';
 import { bindCharacterArchive, bindCharacterEditors, characterCard, characterDirectory, characterIcon, characterItems, characterRelations, characterSection, characterStamp, characterSummary, renderCharacterEmpty } from './character-archive.js';
 import { normalizeNarrativeNotes } from './narrative-memory.js';
@@ -3803,6 +3804,7 @@ window.tiandaoResummarizeStoryEntry = resummarizeStoryEntry;
 
 // ==================== 🌌 “溯微” 实时记忆悬浮窗 (Floating Widget) ====================
 let isWidgetExpanded = false;
+let widgetLauncher;
 let ledgerOverview, characterArchive, characterEditors;
 let activeModelMenu = null;
 let invalidateSummaryModelLookup = () => {};
@@ -4503,7 +4505,21 @@ function initFloatingWidget() {
         if (body) body.scrollTop = 0;
     });
 
-    makeDraggable(widget, pill, { onDragMove: positionFloatingWidgetCard });
+    let positionFrame = null;
+    const repositionFloatingWidget = () => {
+        if (positionFrame !== null) return;
+        positionFrame = requestAnimationFrame(() => {
+            positionFrame = null;
+            positionFloatingWidgetCard();
+        });
+    };
+    widgetLauncher = createWidgetLauncher(widget, pill, repositionFloatingWidget);
+    window.addEventListener("resize", repositionFloatingWidget);
+    window.addEventListener("orientationchange", repositionFloatingWidget);
+    window.visualViewport?.addEventListener("resize", repositionFloatingWidget);
+    window.visualViewport?.addEventListener("scroll", repositionFloatingWidget);
+    window.addEventListener("scroll", repositionFloatingWidget, { passive: true });
+    makeDraggable(widget, pill, { onDragMove: widgetLauncher.move, onDragEnd: widgetLauncher.finish });
     // 卡片头部空白处也可拖拽（按钮与输入框不受影响）；移动端展开后固定在视口中央。
     const cardHeaderEl = card.querySelector(".tiandao-card-header");
     if (cardHeaderEl) {
@@ -4528,21 +4544,9 @@ function positionFloatingWidgetCard() {
     const vw = window.innerWidth;
     const vh = window.innerHeight;
 
-    if (!isWidgetExpanded) {
-        const rect = widget.getBoundingClientRect();
-        const left = Math.min(Math.max(10, rect.left), Math.max(10, vw - rect.width - 10));
-        const top = Math.min(Math.max(10, rect.top), Math.max(10, vh - rect.height - 10));
-        if (left !== rect.left) {
-            widget.style.left = left + "px";
-            widget.style.right = "auto";
-        }
-        if (top !== rect.top) {
-            widget.style.top = top + "px";
-            widget.style.bottom = "auto";
-        }
-    }
-
-    if (isMobileWidgetViewport()) {
+    const mobile = isMobileWidgetViewport();
+    if (!isWidgetExpanded) widgetLauncher.position(mobile);
+    if (mobile) {
         card.classList.remove("tiandao-open-leftward", "tiandao-open-rightward", "tiandao-open-upward");
         if (isWidgetExpanded) {
             // 移动端展开面板由铺满视口的外层容器居中，清掉桌面端遗留的内联几何值。
@@ -4632,32 +4636,34 @@ function positionFloatingWidgetCard() {
     }
 }
 
-function makeDraggable(element, handle, { onDragMove = null, canDrag = null } = {}) {
+function makeDraggable(element, handle, { onDragMove, onDragEnd, canDrag = null } = {}) {
     let pointerId = null;
     let startX = 0, startY = 0, baseLeft = 0, baseTop = 0;
+    let startRect;
     let moved = false;
+    const cardSurface = handle.closest(".tiandao-widget-card");
 
     handle.style.touchAction = "none";
 
+    // 快速甩向边缘时阻止浏览器接管惯性滚动，否则下一次轻点可能只会停止滚动。
+    if (!cardSurface) handle.addEventListener("touchmove", (event) => {
+        if (moved && event.cancelable) event.preventDefault();
+    }, { passive: false });
+
     handle.addEventListener("pointerdown", (e) => {
+        if (pointerId !== null) return;
+        moved = false;
         const interactive = e.target.closest("button, input, select, textarea, .tiandao-chip, summary, a");
         // The native launcher is itself a drag handle; header controls are not.
         if (e.button !== 0 || (interactive && interactive !== handle) || (canDrag && !canDrag(e))) return;
         pointerId = e.pointerId;
-        moved = false;
         startX = e.clientX;
         startY = e.clientY;
-        const cardSurface = handle.closest(".tiandao-widget-card");
-        const dragSurface = cardSurface || element;
-        const rect = dragSurface.getBoundingClientRect();
-        const opensRightward = Boolean(cardSurface?.classList.contains("tiandao-open-rightward"));
-        const opensUpward = Boolean(cardSurface?.classList.contains("tiandao-open-upward"));
-        baseLeft = cardSurface && !opensRightward ? rect.right : rect.left;
-        baseTop = cardSurface && opensUpward ? rect.bottom : rect.top;
-        element.style.left = baseLeft + "px";
-        element.style.top = baseTop + "px";
-        element.style.right = "auto";
-        element.style.bottom = "auto";
+        startRect = (cardSurface || element).getBoundingClientRect();
+        if (cardSurface) {
+            baseLeft = cardSurface.classList.contains("tiandao-open-rightward") ? startRect.left : startRect.right;
+            baseTop = cardSurface.classList.contains("tiandao-open-upward") ? startRect.bottom : startRect.top;
+        }
         try { handle.setPointerCapture(e.pointerId); } catch (_) { /* 环境不支持时忽略 */ }
         e.preventDefault();
     });
@@ -4668,12 +4674,14 @@ function makeDraggable(element, handle, { onDragMove = null, canDrag = null } = 
         const dy = e.clientY - startY;
         if (!moved && Math.hypot(dx, dy) < 4) return;
         moved = true;
-        const cardSurface = handle.closest(".tiandao-widget-card");
-        const dragSurface = cardSurface || element;
-        const width = dragSurface.offsetWidth || 120;
-        const height = dragSurface.offsetHeight || 40;
-        const anchorOffsetX = cardSurface && !cardSurface.classList.contains("tiandao-open-rightward") ? width : 0;
-        const anchorOffsetY = cardSurface?.classList.contains("tiandao-open-upward") ? height : 0;
+        if (!cardSurface) {
+            onDragMove(startRect, dx, dy);
+            return;
+        }
+        const width = cardSurface.offsetWidth || 120;
+        const height = cardSurface.offsetHeight || 40;
+        const anchorOffsetX = cardSurface.classList.contains("tiandao-open-rightward") ? 0 : width;
+        const anchorOffsetY = cardSurface.classList.contains("tiandao-open-upward") ? height : 0;
         const minLeft = 8;
         const minTop = 8;
         const maxLeft = Math.max(minLeft, window.innerWidth - width - minLeft);
@@ -4682,22 +4690,25 @@ function makeDraggable(element, handle, { onDragMove = null, canDrag = null } = 
         const nextTop = Math.min(Math.max(minTop, baseTop + dy - anchorOffsetY), maxTop);
         element.style.left = (nextLeft + anchorOffsetX) + "px";
         element.style.top = (nextTop + anchorOffsetY) + "px";
-        if (onDragMove) onDragMove();
+        element.style.right = "auto";
+        element.style.bottom = "auto";
+        onDragMove();
     });
 
     const finishDrag = (e) => {
         if (pointerId === null || e.pointerId !== pointerId) return;
         pointerId = null;
         try { handle.releasePointerCapture(e.pointerId); } catch (_) { /* 忽略 */ }
-        if (onDragMove) onDragMove();
-        setTimeout(() => { moved = false; }, 0);
+        if (moved) onDragEnd?.(e.type !== "pointerup");
     };
     handle.addEventListener("pointerup", finishDrag);
     handle.addEventListener("pointercancel", finishDrag);
+    handle.addEventListener("lostpointercapture", finishDrag);
 
     // 拖拽结束后拦截紧接着的 click，避免误触发展开/折叠
     handle.addEventListener("click", (e) => {
-        if (moved) {
+        if (moved && e.detail !== 0) {
+            moved = false;
             e.preventDefault();
             e.stopImmediatePropagation();
         }
@@ -4729,7 +4740,6 @@ function renderFloatingWidgetUI({ forceLedger = false } = {}) {
 
     // 悬浮窗同时是唯一设置入口。暂停引擎时保留入口，避免用户无法再次开启。
     widget.style.display = "block";
-    positionFloatingWidgetCard();
     renderSummaryProgress();
     renderRecoveryPoints();
     renderInjectionPreview();
@@ -4804,10 +4814,12 @@ function renderFloatingWidgetUI({ forceLedger = false } = {}) {
     }
     if (pill) {
         pill.classList.toggle("tiandao-pill-paused", !settings.enabled);
+        pill.setAttribute("aria-label", `打开溯微看板，${badge?.textContent || "就绪"}`);
         pill.title = settings.enabled
-            ? "溯微长线记忆引擎 (点击展开/折叠，可任意拖拽)"
+            ? `溯微 · ${badge?.textContent || "就绪"}。点击打开看板，拖到左右边缘收起，向内拖出恢复。`
             : "溯微已暂停。点击展开设置，勾选“启用溯微记忆引擎”即可恢复。";
     }
+    positionFloatingWidgetCard();
 
     if (summaryInfo) {
         const tokenText = lastMemoryPromptTokens > 0
@@ -8042,6 +8054,7 @@ function bindSettingsUI() {
         current.widgetTheme = DEFAULT_SETTINGS.widgetTheme;
         current.widgetFontScale = DEFAULT_SETTINGS.widgetFontScale;
         current.widgetFontFamily = DEFAULT_SETTINGS.widgetFontFamily;
+        widgetLauncher.reset();
         for (const [id, key] of [
             ["tiandao_widget_theme", "widgetTheme"],
             ["tiandao_font_family", "widgetFontFamily"],
@@ -8338,10 +8351,6 @@ function registerMemoryEvents(ctx = getSTContext()) {
 (async function initTiandaoMemoryExtension() {
     try {
         initFloatingWidget();
-        const repositionFloatingWidget = () => requestAnimationFrame(positionFloatingWidgetCard);
-        window.addEventListener("resize", repositionFloatingWidget);
-        window.addEventListener("orientationchange", repositionFloatingWidget);
-        window.visualViewport?.addEventListener("resize", repositionFloatingWidget);
 
         const ctx = getSTContext();
         const eventSource = ctx.eventSource || window.eventSource;

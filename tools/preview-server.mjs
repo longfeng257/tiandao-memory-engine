@@ -13,6 +13,8 @@ for (const theme of ["rose", "moonveil", "emerald", "threadbook", "starglass", "
 allowed.add("relationship-memory.js");
 allowed.add("world-story.js");
 allowed.add("widget-template.js");
+allowed.add("widget-launcher.js");
+allowed.add("player-mode.js");
 allowed.add("archive-view-ui.js");
 allowed.add("archive-frame.js");
 allowed.add("world-empty.js");
