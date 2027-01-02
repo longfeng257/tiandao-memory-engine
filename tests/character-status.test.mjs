@@ -256,6 +256,18 @@ test('有明确镜头标题时换方向，旁观只收录指明双方的分数�
     assert.equal(relations(offstage, '周洛羽'), undefined);
 });
 
+test('天道或观测者旁观时不接收无对象的关系分，仍保留个人数值与剧中双方的关系', () => {
+    for (const name of ['天道', '观测者', '旁观者', 'Observer', '青禾']) {
+        const old = initial();
+        old.characters[name] = {};
+        const next = write(old, {}, { primaryName: name, offstage: name === '青禾',
+            statusText: bar + '\n司慕渊：体力 42\n周洛羽对司慕渊：信任度 0｜关系阶段：旧识' });
+        assert.deepEqual(next.characters.司慕渊.variables, { 体力: 42 });
+        assert.deepEqual(relations(next, '周洛羽'), { 司慕渊: { 信任度: 0, 关系阶段: '旧识' } });
+        assert.equal(next.characters[name].variables, undefined);
+    }
+});
+
 test('三条状态写入路径使用同向规则，纠正模型反向数据后备份与增量回放仍按本人分开', async t => {
     const settings = { ...DEFAULT_SETTINGS, relationshipMemory: true, apiUrl: 'https://example.invalid/v1',
         apiKey: 'fixture', model: 'test', enableRetrieval: false, useEmbeddingApi: false, summaryRetryCount: 0 };

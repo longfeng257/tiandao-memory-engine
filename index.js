@@ -29,6 +29,7 @@ import {
     collectPendingAiTurns,
     collectMissingAiTurns,
     cleanupPlaceholderCharacters,
+    resolvePlayerMode, isObserver, playerContext, readerFilter, castPatch,
     parseRoundRange,
     isAiReplyMessage,
     isActiveChatContext,
@@ -487,6 +488,7 @@ async function saveReplacementMemory(checkpoint, memory) {
     const { metadata } = checkpoint;
     const hadMemory = Object.prototype.hasOwnProperty.call(metadata, "tiandao_memory");
     const previousMemory = metadata.tiandao_memory;
+    if (previousMemory?.playerMode) memory.playerMode ??= resolvePlayerMode(previousMemory.playerMode);
     await saveCheckpointedEdit(checkpoint, () => {
         metadata.tiandao_memory = memory;
     }, () => {
@@ -1628,6 +1630,7 @@ function buildSummaryHostContext(ctx, settings, memoryData, dialogueText = "", c
         .flatMap(([key, info]) => [key, info?.canonicalName, ...(Array.isArray(info?.aliases) ? info.aliases : [])])
         .filter(Boolean);
     return collectHostBackgroundContext(ctx, settings, {
+        ...(isObserver(memoryData?.playerMode, ctx.name1) ? { personaDescription: '' } : {}),
         scopeKey: getStateSaveKey(ctx),
         dialogueText,
         charName,
@@ -1717,7 +1720,9 @@ async function buildL0GroupSummaryInput(chat, turns, settings, ctx) {
         startMessageId: firstWindow?.startMessageId ?? first.idx,
         endMessageId: last.idx,
         userName,
-        playerNames: resolveWorldMode(settings) !== 'off' ? playerNamesThrough(chat, userName, last.idx) : undefined,
+        playerMode: resolvePlayerMode(currentMemoryReference(ctx)?.playerMode),
+        playerNames: resolveWorldMode(settings) !== 'off' || currentMemoryReference(ctx)?.playerMode === 'observer'
+            ? playerNamesThrough(chat, userName, last.idx) : undefined,
         charName,
         evidenceTexts, archiveRounds, sceneSources,
         dialogueText,
@@ -1729,10 +1734,11 @@ async function buildL0GroupSummaryInput(chat, turns, settings, ctx) {
 // Resolve the avatar per reply, including when a chat switched personas mid-batch.
 function mainResponseStatuses(chat, turns, settings) {
     const { aiTurns } = getCachedRoundIndex(chat, settings.includeNativeHidden);
-    return turns.map(({ idx, round }) => ({
-        round, endMessageId: idx, statusText: stripStateUpdateMessage(chat[idx]).mes,
-        statusAvatar: chat[aiTurns[round - 1]?.window.userMessageIndex]?.name,
-    }));
+    return turns.map(({ idx, round }) => {
+        const user = chat[aiTurns[round - 1]?.window.userMessageIndex];
+        return { round, endMessageId: idx, statusText: stripStateUpdateMessage(chat[idx]).mes,
+            statusAvatar: user?.name, userText: isPublicSceneMessage(user) ? publicEvidenceText(user.mes, settings) : '' };
+    });
 }
 
 function hasProcessableTurnContent(turn, settings, mode) {
@@ -1846,8 +1852,11 @@ async function resummarizeRoundInPlace(
     working.longTermFacts = clonePlainData(memoryData.longTermFacts || { version: 1, revisions: [] });
     working.lastProcessedRound = Math.max(0, groupStartRound - 1);
 
+    const oldState = !memoryData.stateSync && target && target.startMessageId === groupStartMessageId
+        ? getStateLedgerAtMessage(sourceMemory, groupEndMessageId) : null;
     const replacement = await summarizeSingleTurn(settings, working, {
         ...turn,
+        retainedCharacters: oldState?.endMessageId === groupEndMessageId ? oldState.ledger.characters : undefined,
         placeArchive: before,
         previousL0: target,
         summaryOnly: Boolean(memoryData.stateSync),
@@ -2608,16 +2617,20 @@ function enqueueLiveStateUpdates(chat, upToIndex, options = {}) {
                     .filter(message => message && !message.is_system && !message.extra?.tool_invocations)
                     .map(message => stripStateUpdateMessage(message).mes);
                 const evidence = buildEvidenceView(raw, settings);
-                next = applyStateChanges(base.ledger, payload, target.round, evidence.sources, {
+                const stateOptions = {
                     statusRounds: mainResponseStatuses(chat, pending, settings),
+                    playerMode: memory.playerMode, playerNames: playerNamesThrough(chat, ctx.name1, target.idx),
                     primaryName: ctx.name1, sceneMemory: settings.sceneMemory, relationshipMemory: settings.relationshipMemory,
                     priorArchive, startMessageId: baseIndex + 1,
                     placeMemory: settings.placeMemory, narrativeMemory: settings.narrativeMemory,
                     sceneSources: publicSceneSources(chat, baseIndex + 1, target.idx, settings),
-                });
+                };
+                next = applyStateChanges(base.ledger, payload, target.round, evidence.sources, stateOptions);
+                const perspective = playerContext(stateOptions, evidence.sources, target.round);
                 const startRound = pending[0].round, endRound = target.round;
                 archiveSource = buildLiveArchiveSource(payload, settings, { sourceText: evidence.text, publicText: evidence.publicText,
-                    characters: next.characters, userName: playerNamesThrough(chat, ctx.name1, target.idx),
+                    characters: next.characters, blocked: readerFilter(perspective, next.characters),
+                    userName: perspective.hasObserver ? [...perspective.participants.keys()] : stateOptions.playerNames,
                     startMessageId: cursor.endMessageId + 1, endMessageId: target.idx,
                     roundRange: startRound === endRound ? String(endRound) : `${startRound}-${endRound}`,
                     signature: recoveryChatSignature(chat.slice(baseIndex + 1, target.idx + 1)),
@@ -2765,6 +2778,8 @@ async function reorganizeCurrentRoundState() {
                     .map(message => cleanMessageText(stripStateUpdateMessage(message).mes, settings.targetContentTags, settings.customStripTags));
                 next = applyStateChanges(base.ledger, payload, latestTurn.round, sources, {
                     statusRounds: mainResponseStatuses(chat, pendingTurns, settings),
+                    playerMode: memory.playerMode, playerNames: playerNamesThrough(chat, ctx.name1, latestTurn.idx),
+                    retainedCharacters: catchUp ? undefined : memory.stateLedger.characters,
                     primaryName: ctx.name1, sceneMemory: settings.sceneMemory, relationshipMemory: settings.relationshipMemory,
                     priorArchive, startMessageId: base.endMessageId + 1,
                     placeMemory: settings.placeMemory, narrativeMemory: settings.narrativeMemory,
@@ -2775,7 +2790,7 @@ async function reorganizeCurrentRoundState() {
                 if (!input) throw Error('当前轮次没有可提取的有效剧情文本');
                 if (!valid() || signal.aborted) return false;
                 next = await extractStateChanges(settings, base.ledger, { ...input, roundNumber: latestTurn.round },
-                    { baseRound: base.round, signal, priorArchive });
+                    { baseRound: base.round, signal, priorArchive, retainedCharacters: catchUp ? undefined : memory.stateLedger.characters });
             }
             if (!valid() || signal.aborted) return false;
             const before = clonePlainData(memory);
@@ -2948,6 +2963,7 @@ async function processSingleAiTurn(targetMessageId, isManual = false, options = 
             startMessageId: summaryInput.startMessageId,
             endMessageId: msgIdx,
             userName: summaryInput.userName,
+            playerMode: summaryInput.playerMode,
             playerNames: summaryInput.playerNames,
             charName: summaryInput.charName,
             dialogueText: summaryInput.dialogueText,
@@ -4717,6 +4733,7 @@ function renderFloatingWidgetUI({ forceLedger = false } = {}) {
         && document.getElementById('tiandao_settings_data')?.hidden === false) refreshVectorIndexStatus().catch(() => {});
 
     const memoryData = getChatMemory();
+    renderPlayerMode(memoryData);
     const pill = document.getElementById("tiandao_widget_pill");
     const badge = document.getElementById("tiandao_widget_badge");
     const bodyInner = document.getElementById("tiandao_widget_body_inner");
@@ -5237,8 +5254,9 @@ function renderCharacterArchive(planningMemory = null, memoryData = null) {
     } else characterArchive?.refresh(memoryData, archive);
 }
 
-function buildCharacterRelationships(index, name, characters, enabled, variableEntries, endMessageId, round, growthChanges) {
-    const rows = index ? projectRelationships(index, name, { includeRecords: true }) : [];
+function buildCharacterRelationships(index, name, characters, enabled, variableEntries, endMessageId, round, growthChanges, blocked) {
+    const rows = index ? projectRelationships(index, name, { includeRecords: true })
+        .filter(row => !blocked?.(row.target.id) && !blocked?.(row.target.name)) : [];
     const actions = (record, linked) => {
         // A merged attitude and growth share one visible entry, but retain separate edit keys.
         const recent = !record.growth && endMessageId >= 0 && record.endMessageId === endMessageId;
@@ -6020,7 +6038,16 @@ function syncLedgerViewScope(scope) {
 }
 
 function ledgerUserNames(ctx) {
-    return playerNamesThrough(ctx.chat, ctx.name1);
+    const mode = currentMemoryReference(ctx)?.playerMode;
+    return mode === 'observer' ? [] : playerNamesThrough(ctx.chat, ctx.name1).filter(name => !isObserver(mode, name));
+}
+
+function ledgerReaderFilter(memory, ctx) {
+    const playerMode = memory.playerMode;
+    if (!isObserver(playerMode, ctx.name1)) return null;
+    const perspective = playerContext({ primaryName: ctx.name1, playerMode,
+        playerNames: playerNamesThrough(ctx.chat, ctx.name1) });
+    return readerFilter(perspective, memory.stateLedger?.characters);
 }
 
 function ledgerFactCandidates(ctx, memoryData) {
@@ -6247,10 +6274,11 @@ function ledgerTodoChanges(items, base, round, chars) {
 
 const ledgerGrowthKey = point => JSON.stringify([point.dimension, point.key, point.target || '']);
 
-function ledgerChanges(memory, entries, items) {
+function ledgerChanges(memory, entries, items, blocked) {
     const { round, endMessageId } = getStateLedgerCursor(memory);
     const previous = round > 1 && endMessageId > 0 ? getStateLedgerAtMessage(memory, endMessageId - 1) : null;
-    const base = previous?.round > 0 && previous.round < round ? previous.ledger : null;
+    let base = previous?.round > 0 && previous.round < round ? previous.ledger : null;
+    if (base && blocked) base = castPatch(base, blocked);
     const changes = new Map();
     const time = memory.stateLedger?.time || '未知时间';
     const oldTime = base?.time && base.time !== time ? base.time : '';
@@ -6390,11 +6418,12 @@ function characterVariableText(value) {
 
 function buildLedgerHtml(memoryData, freshness = getLedgerFreshness(memoryData), options = {}) {
     memoryData = pendingTodoEdits.get(memoryData) || memoryData;
-    const ledger = memoryData.stateLedger || {};
+    const ctx = getSTContext();
+    const blocked = ledgerReaderFilter(memoryData, ctx);
+    const ledger = blocked ? castPatch(memoryData.stateLedger || {}, blocked) : memoryData.stateLedger || {};
     const chars = ledger.characters || {};
     const routes = new Map((ledger.sceneState?.routes || []).map(route => [route.key, route]));
     const charCards = [];
-    const ctx = getSTContext();
     const settings = getSettings();
     const planning = options.planning || getPlanningMemory(ctx, memoryData);
     const view = options.archiveView || playerArchiveView(planning, ledgerUserNames(ctx));
@@ -6408,10 +6437,14 @@ function buildLedgerHtml(memoryData, freshness = getLedgerFreshness(memoryData),
 
     const viewerCandidates = [...new Set([...userNames].map(name => todoViewerId(chars, name)).filter(id => id && Object.hasOwn(chars, id)))];
     const viewer = viewerCandidates.length === 1 ? viewerCandidates[0] : '';
+    const primary = todoViewerId(chars, ctx.name1);
     const normalizedTodos = normalizeTodoList(ledger.todosAndPromises);
 
     const entries = Object.entries(chars).filter(([, info]) => info);
     entries.sort(([nameA], [nameB]) => {
+        if (memoryData.playerMode === 'player' && (nameA === primary || nameB === primary)) {
+            return Number(nameB === primary) - Number(nameA === primary);
+        }
         const aPresent = chars[nameA]?.present === false ? 0 : 1;
         const bPresent = chars[nameB]?.present === false ? 0 : 1;
         if (aPresent !== bPresent) return bPresent - aPresent;
@@ -6425,7 +6458,7 @@ function buildLedgerHtml(memoryData, freshness = getLedgerFreshness(memoryData),
     if (!entries.some(([name]) => name === ledgerSelection)) {
         ledgerSelection = entries[0]?.[0] || '';
     }
-    const delta = ledgerChanges(memoryData, entries, normalizedTodos);
+    const delta = ledgerChanges(memoryData, entries, normalizedTodos, blocked);
     const archiveChanges = options.view === 'characters' ? [] : options.archiveChanges
         || roundArchiveChanges(planning, getStateLedgerCursor(memoryData), userNames, view);
     delta.count += archiveChanges.length;
@@ -6527,7 +6560,7 @@ function buildLedgerHtml(memoryData, freshness = getLedgerFreshness(memoryData),
         charCards.push(characterCard({ key: name, displayName, selected, away,
             changes, removedPlans: removedPlans.get(name),
             bodyId, identity, place: location, action, actionLabel, fields, variables, wearHtml, clothing,
-            relations: buildCharacterRelationships(options.relations, name, chars, settings.relationshipMemory, relationValues, delta.endMessageId, delta.round, growthChanges),
+            relations: buildCharacterRelationships(options.relations, name, chars, settings.relationshipMemory, relationValues, delta.endMessageId, delta.round, growthChanges, blocked),
             ...characterTodos, experience: experienceHtml, growth: growthHtml, progress: worldProgressHtml }));
     }
 
@@ -7653,7 +7686,54 @@ function bindApiTest() {
     });
 }
 
+function renderPlayerMode(memory = currentMemoryReference()) {
+    const control = document.getElementById('tiandao_player_mode');
+    if (!control) return;
+    const mode = resolvePlayerMode(memory?.playerMode);
+    control.value = mode;
+    control.disabled = !isActiveChatContext(getSTContext()) || memoryOperationBusy();
+    const hint = document.getElementById('tiandao_player_mode_hint');
+    if (hint) hint.textContent = mode === 'observer'
+        ? '你在场外。只追踪剧中人物，关系须写明双方。保留旧记录。'
+        : mode === 'player'
+            ? '用你在剧情中的姓名或唯一别名保留档案。多人卡中，未标对象的关系分默认指向当轮玩家。'
+            : '按每轮署名和剧情判断。天道、观测者等默认旁观。若你扮演同名人物，请选「玩家入局」。';
+}
+
+async function changePlayerMode(event) {
+    const ctx = getSTContext(), metadata = ctx.chatMetadata || window.chat_metadata;
+    if (!metadata || !isActiveChatContext(ctx) || memoryOperationBusy() || isHostGenerating()) {
+        renderPlayerMode();
+        updateStatusBar('请在当前聊天的生成与记忆任务结束后切换参与方式', true);
+        return;
+    }
+    const mode = resolvePlayerMode(event.target.value);
+    const memory = getChatMemory(), previous = memory.playerMode;
+    if (mode === resolvePlayerMode(previous)) return;
+    const active = captureChatSaveIdentity(ctx, metadata);
+    recoveryBusy = true;
+    memory.playerMode = mode;
+    renderPlayerMode(memory);
+    try {
+        await saveChatMemory({ syncFactVectors: false });
+    } catch (error) {
+        if (previous === undefined) delete memory.playerMode;
+        else memory.playerMode = previous;
+        if (active()) updateStatusBar('参与方式未能确认保存，页面已恢复原选项。' + memoryOperationError(error), true);
+        return;
+    } finally {
+        recoveryBusy = false;
+        renderPlayerMode();
+    }
+    if (!active()) return;
+    updateFloatingWidgetUI({ forceLedger: true });
+    updateStatusBar('已保存当前聊天的参与方式。后续整理按新方式处理，未重跑历史。');
+    await refreshPromptInjection('', { skipRetrieval: true, allowNetwork: false }).catch(() => {});
+}
+
 function bindSettingsUI() {
+    document.getElementById('tiandao_player_mode')?.addEventListener('change', changePlayerMode);
+    renderPlayerMode();
     document.getElementById("tiandao_settings_retry_save")?.addEventListener("click", retrySettingsSave);
     document.getElementById("tiandao_pending_save_retry")?.addEventListener("click", () => retryPendingSummarySave());
     const settings = getSettings();

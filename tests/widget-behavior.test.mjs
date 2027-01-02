@@ -1804,6 +1804,30 @@ test('mode changes do not run or erase earlier state records', async t => {
     assert.equal(fetch.mock.callCount(), 0);
 });
 
+for (const playerMode of ['observer', 'player', 'auto']) {
+    test('正文状态块在 ' + playerMode + ' 模式按该轮署名和行动处理玩家与剧中人物', async t => {
+        const { h, ctx, memory } = liveModeHarness('main_response', { autoSummarizePerTurn: false, relationshipMemory: true });
+        const calls = t.mock.method(globalThis, 'fetch', () => assert.fail('正文模式不请求独立模型'));
+        ctx.name1 = '后来人';
+        memory.playerMode = playerMode;
+        memory.stateLedger.characters = {};
+        const actor = { importance: 'core', importanceReason: '共同守卫北港' };
+        const characters = { 沈舟: actor, 林岚: actor, ...(playerMode === 'observer' ? { 青禾: actor } : {}) };
+        appendLiveRound(h, ctx, 1, { version: 1, baseRound: 0, changes: { characters } });
+        Object.assign(ctx.chat[0], { name: '青禾', mes: '我走进北港。' });
+        ctx.chat[1].mes = '沈舟：好感度 32｜体力 10\n沈舟→林岚：信任 0\n' + ctx.chat[1].mes;
+        await h.api.enqueueLiveStateUpdates(ctx.chat, 1);
+        const next = memory.stateLedger.characters;
+        assert.equal(engine.getStateLedgerCursor(memory).round, 1);
+        assert.equal(Boolean(next.青禾), playerMode !== 'observer');
+        assert.equal(next.后来人, undefined);
+        assert.equal(next.沈舟.variables.体力, 10);
+        assert.equal(next.沈舟.variables.relationships.林岚.信任, 0);
+        assert.equal(next.沈舟.variables.relationships.青禾?.好感度, playerMode === 'observer' ? undefined : 32);
+        assert.equal(calls.mock.callCount(), 0);
+    });
+}
+
 test('re-summarizing an old group leaves newer live state intact and timestamps the replacement correctly', async t => {
     const { h, ctx, memory } = liveModeHarness('main_response', { autoSummarizePerTurn: false });
     for (let round = 1; round <= 8; round++) {

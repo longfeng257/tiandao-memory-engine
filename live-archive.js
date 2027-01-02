@@ -102,7 +102,15 @@ export function checkArchiveFields(payload, settings, plan, context) {
                 .filter(note => note.kind === 'faction' && note.visibility === 'public').map(note => note.name)];
             // Intentionally omitted routine activity counts as checked, unlike invalid evidence.
             let skipped = 0;
-            const notes = normalizeNotes(field, raw, { ...context, ...evidence, settings, factions,
+            const rows = context.blocked ? raw.filter(note => {
+                const names = field === 'relationNotes' ? [note?.from, note?.to]
+                    : field === 'worldNotes' ? [note?.actor, ...[note?.knownBy].flat()]
+                    : [note?.ownerEntityId, note?.kind === 'experience' && note?.name, ...[note?.people].flat()];
+                if (!names.some(context.blocked)) return true;
+                skipped++;
+                return false;
+            }) : raw;
+            const notes = normalizeNotes(field, rows, { ...context, ...evidence, settings, factions,
                 onSkip: () => skipped++ });
             if (notes.length) result[field] = notes;
             if (!raw.length || notes.length + skipped === raw.length) processed.push(field);

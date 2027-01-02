@@ -1,4 +1,5 @@
 import { buildSceneContext } from './scene-memory.js';
+import { playerContext, readerFilter, castPatch, isObserver } from './player-mode.js';
 import { normalizeFarHistory } from './far-history.js';
 import { getActiveFacts } from './long-term-memory.js';
 import { formatPlaceHit, recallPlaces } from './place-memory.js';
@@ -317,8 +318,24 @@ export function buildChatHistoryReplacement(memory, fullChat, coreChat, settings
     const preservesAssistantTail = ["continue", "impersonate"].includes(options.generationType);
     const narrativeEnd = generationEnd - (preservesAssistantTail ? 1 : 0);
     const ledgerSource = getStateLedgerAtMessage(memory, narrativeEnd);
-    const ledger = ledgerSource.ledger;
-    const viewers = roleplayViewers(ledger?.characters || {}, primaryName, options.roleplayNames);
+    const speaker = primaryName;
+    const mode = memory.playerMode ?? settings.playerMode;
+    const signedNames = playerNamesThrough(fullChat, speaker, narrativeEnd);
+    const perspective = playerContext({ primaryName: speaker, playerMode: mode, playerNames: signedNames,
+        statusRounds: [{ userText: raw.findLast(item => item.sourceIndex <= narrativeEnd && item.message.is_user)?.message.mes,
+            statusText: raw.findLast(item => item.sourceIndex <= narrativeEnd && !item.message.is_user && !item.message.is_system)?.message.mes }] });
+    const blocked = readerFilter(perspective, ledgerSource.ledger?.characters);
+    const ledger = perspective.observer ? castPatch(ledgerSource.ledger, blocked) : ledgerSource.ledger;
+    const playerNames = perspective.observer ? [] : signedNames.filter(name => !isObserver(mode, name));
+    if (perspective.observer) primaryName = '';
+    // Resolve private ownership against the unfiltered roster. Omitting an
+    // observer must never make a shared alias newly authorize private notes.
+    let roleplayNames = options.roleplayNames;
+    if (perspective.observer) {
+        const owners = roleplayViewers(ledgerSource.ledger?.characters || {}, '', roleplayNames);
+        roleplayNames = options.generationType === 'impersonate' || owners.some(blocked) ? [] : owners;
+    }
+    const viewers = roleplayViewers(ledger?.characters || {}, primaryName, roleplayNames);
     const sceneEnabled = settings.sceneMemory === true && !options.explicitQuery;
     const query = options.sceneQuery ?? (options.relationshipQuery || options.placeQuery || '');
     const sceneMessages = raw.filter(item => Number.isInteger(item.sourceIndex) && item.sourceIndex <= narrativeEnd)
@@ -335,7 +352,7 @@ export function buildChatHistoryReplacement(memory, fullChat, coreChat, settings
     const placeQuery = [options.placeQuery, sceneQuery].filter(Boolean).join('\n');
     const archiveReadView = getArchiveReadView(memory, narrativeEnd);
     const lastReply = roundIndex.aiTurns.findLast(turn => turn.idx <= narrativeEnd);
-    const playerArchive = playerArchiveView(memory, playerNamesThrough(fullChat, primaryName, narrativeEnd), { archive: archiveReadView });
+    const playerArchive = playerArchiveView(memory, playerNames, { archive: archiveReadView });
     const narrativeHits = settings.narrativeMemory === true ? cachedRecallNarrative(archiveReadView, {
         generationEnd: narrativeEnd, cacheOwner: memory.archivePool, primaryName, includeSourceNote: true,
         roleplayNames: viewers, characters: ledger?.characters || {}, scene: sceneEnabled
@@ -361,6 +378,7 @@ export function buildChatHistoryReplacement(memory, fullChat, coreChat, settings
         ? recallRelationships(cachedBuildRelationshipIndex(archiveReadView, relationshipCharacters, { generationEnd: narrativeEnd }, memory.archivePool),
             relationshipQuery, { viewerIds: viewers, storyTime: ledger?.time }) : [];
     for (const { note, roundRange, endMessageId } of relationshipHits) {
+        if ([note.from, note.to, note.fromKey, note.toKey].some(blocked)) continue;
         const past = note.kind === 'interaction', date = note.kind === 'anniversary';
         const label = past || date ? RELATION_KINDS[note.kind] : '人物关系';
         const guide = past ? '仅为当时的相处经历。一次行动不代表长期身份、态度或持续授权。'
@@ -378,7 +396,7 @@ export function buildChatHistoryReplacement(memory, fullChat, coreChat, settings
     if (worldActive) {
         const roundOfIndex = index => roundIndex.roundByIndex.get(index)
             ?? roundIndex.aiTurns.findLast(turn => turn.idx <= index)?.round ?? 0;
-        const worldView = filterWorldArchive(archiveReadView, ledger?.characters, playerNamesThrough(fullChat, primaryName, narrativeEnd));
+        const worldView = filterWorldArchive(archiveReadView, ledger?.characters, playerNames);
         const records = cachedWorldStoryRecords(worldView, narrativeEnd, memory.archivePool);
         const worldBaseline = allowWorldSimulation ? worldStoryBaseline(ledger?.characters, [], {
             sceneState: sceneEnabled ? scene.sceneState : undefined,
@@ -459,7 +477,7 @@ export function buildChatHistoryReplacement(memory, fullChat, coreChat, settings
             ledgerOnly: true, snapshotRound: ledgerRound, includeGrowthIdentity: expectsStateUpdate, worldSimulation: worldActive,
             characterCosts: costs, compactOffstage, relatedCharacters,
             currentRound: options.currentRound ?? lastReply?.round ?? 0,
-            roleplayNames: options.roleplayNames,
+            roleplayNames,
             relationshipMemory: settings.relationshipMemory === true,
             experienceArchive: archiveReadView,
             loadedCharacters: settings.scopedLedger ? scene.loaded : undefined,
@@ -472,7 +490,8 @@ export function buildChatHistoryReplacement(memory, fullChat, coreChat, settings
         events.push({ position, sequence: events.length, message: narrator(text, 'ledger', ledgerRound) });
     }
     if (expectsStateUpdate) {
-        const protocol = narrator(buildStateUpdateInstruction(ledgerRound, true, settings, {
+        const protocol = narrator(buildStateUpdateInstruction(ledgerRound, true, { ...settings,
+            playerMode: perspective.observer ? 'observer' : perspective.mode }, {
             allowWorldSimulation,
         }), 'state_protocol', ledgerRound);
         events.push({ position: generationEnd + (preservesAssistantTail ? -0.1 : 1), sequence: events.length, message: protocol });
@@ -505,7 +524,7 @@ export function buildChatHistoryReplacement(memory, fullChat, coreChat, settings
     }
     if (memoryPlan.historyOmitted && !options.forceRawHistory) {
         const historyOmission = memoryPlan.omitted.find(item => item.kind === 'history');
-        return buildChatHistoryReplacement(memory, fullChat, coreChat, settings, retrieved, primaryName, {
+        return buildChatHistoryReplacement(memory, fullChat, coreChat, settings, retrieved, speaker, {
             ...options, forceRawHistory: true,
             budgetOmitted: [...(options.budgetOmitted || []), historyOmission].filter(Boolean),
         });

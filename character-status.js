@@ -11,6 +11,8 @@ const STAGE = /^(?:关系阶段|关系状态|关系)$/u;
 const EMOJI = /^(?:\p{Extended_Pictographic}\uFE0F?\s*)+/u;
 const ARROW = /^(→|->|⇒|=>|➡️?|对|←|<-|⇐)\s*/u;
 const PLAYER = /^(?:\{\{\s*user\s*\}\}|user\b|玩家|用户|你)/iu;
+export const OBSERVER_NAMES = ['天道', '观测者', '观察者', '旁观者', '旁白', '导演', '读者', '观众', 'observer', 'spectator', 'narrator', 'reader'];
+export const isObserverName = name => OBSERVER_NAMES.includes(String(name ?? '').trim().normalize('NFKC').toLowerCase());
 const AUXILIARY = /^(?:心情|情绪|外观|服装|穿着|位置|地点|天气|时间|身份|年龄|身高|职业)\s*[:：=＝]\s*[^|｜]{1,80}$/u;
 const RELATION_KEY = new RegExp('^(?:' + RELATION.source + ')|(?:' + RELATION.source + ')$', 'iu');
 const HEADING_SUFFIX = new RegExp('的?(?:' + RELATION.source + '|态度|评价|数值|状态)$', 'iu');
@@ -76,6 +78,11 @@ function visibleStatusText(raw) {
     const text = chunks.join('').replace(/&(?:nbsp|#160);/gi, ' ').replace(/&gt;/gi, '>').replace(/&rarr;/gi, '→').replace(/&larr;/gi, '←')
         .replace(/[\u200b\ufeff]/g, '').replace(/\\[ \t]*\n/g, '\n').replaceAll('**', '').normalize('NFC');
     return { text, offstage };
+}
+
+export function hasDirectorTag(text) {
+    return typeof text === 'string' && /<offstage_director\b/i.test(text)
+        && visibleStatusText(text.slice(0, STATUS_LIMIT)).offstage;
 }
 
 function parseScene(parts) {
@@ -264,14 +271,17 @@ function edgeLines(text, roster, avatar) {
 }
 
 /** Read a single reply, preserving numeric strings (including "0") and explicit unknowns. */
-export function readCharacterStatus(text, names = [], { avatar = '', offstage = false } = {}) {
+export function readCharacterStatus(text, names = [], { avatar = '', offstage = false, playerMode, onUnassigned } = {}) {
     const empty = note => ({ rows: [], notes: note ? [note] : [], story: null });
     if (typeof text !== 'string' || !text) return empty();
     if (text.length > STATUS_LIMIT) return empty('正文过长，已跳过状态栏读取。');
     if (!STATUS_HINT.test(text)) return empty();
     const source = visibleStatusText(text.replace(/\r\n?/g, '\n').replaceAll('\u0001', ''));
     if (/#\s*Status Block Sync Rules|【单焦点互动格式】|【多焦点\/群像\/配角旁观格式】/iu.test(source.text)) return empty('已忽略预设说明。');
-    offstage = Boolean(offstage || source.offstage);
+    // A spectator's signature is not an implied target for the cast's scores.
+    // Explicit in-story pairs and personal attributes are still readable.
+    offstage = Boolean(offstage || playerMode === 'observer'
+        || (playerMode !== 'player' && (source.offstage || isObserverName(avatar))));
     avatar = offstage ? '' : statusName(avatar);
     const roster = [...new Set([...(Array.isArray(names) ? names : []), avatar].map(statusName).filter(Boolean))].sort((a, b) => b.length - a.length);
     const notes = new Set(), people = new Set(), records = new Map(), conflicts = new Set(), focus = new Set();
@@ -315,6 +325,7 @@ export function readCharacterStatus(text, names = [], { avatar = '', offstage = 
     function store(row) {
         const { from, to, label, value } = row;
         if (!from || from === to || (!to && RELATION.test(label))) {
+            if (from && !to && RELATION.test(label)) onUnassigned?.(row);
             notes.add('已跳过归属不明或缺少对象的关系。');
             return;
         }

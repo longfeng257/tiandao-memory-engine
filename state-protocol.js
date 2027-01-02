@@ -137,8 +137,17 @@ export function characterVariableRule(settings) {
 }
 
 // 三个写入入口只在物品命令和返回结构上区分，人物语义始终使用同一份规则。
+export function playerWritingRule(mode) {
+    if (mode === 'observer') return '【旁观小说】输入者在场外，署名、读者、天道或导演指令不属于剧情。只追踪剧中人物的个人状态、经历、成长、知情和明确双方的单向往来。不建立读者档案，不给读者安排任务、关系或知情。关系没有明确对象就跳过，禁止把分数猜给另一角色。同名人物需有独立剧情依据。';
+    if (mode === 'player') return '【玩家入局】玩家扮演的具体人物是持续追踪的核心人物，单人、多人和大世界卡都要保留其档案。沿用当轮真实署名或已确认的唯一身份，天道等也可为剧中姓名。卡名不能代替玩家，不用占位名建档。入局不代表一定在场、知情或参与每件事。';
+    return '【自动判断】逐轮从剧情辨认玩家是否入局。明确扮演具体人物时将其作为核心人物持续保留，不与卡名混淆。仅发指令、旁观、身份不明时，不能凭署名建档或补关系对象。';
+}
+
 export function characterWritingRules(settings) {
-    return [CHARACTER_MEMORY_RULES, characterVariableRule(settings), CURRENT_CHARACTER_STATE_RULES].join('\n');
+    const mode = settings?.playerMode;
+    const variables = mode === 'observer' ? characterVariableRule(settings).replace('具名角色省略关系对象时默认角色 → 该轮玩家。', '只收录明示双方的关系。')
+        : characterVariableRule(settings);
+    return [CHARACTER_MEMORY_RULES, playerWritingRule(mode), variables, CURRENT_CHARACTER_STATE_RULES].join('\n');
 }
 
 export function buildStateUpdateInstruction(baseRound = 0, mainResponse = false, archiveSettings = null, archiveOptions = {}) {

@@ -332,6 +332,15 @@ export function buildWidgetMarkup() {
                                     <span class="tiandao-toggle-label">启用溯微记忆引擎（注入主模型）</span>
                                     <input id="tiandao_enabled" type="checkbox" class="tiandao-checkbox" />
                                 </label>
+                                <div class="tiandao-form-row">
+                                    <label class="tiandao-field-label" for="tiandao_player_mode">参与方式（当前聊天）</label>
+                                    <select id="tiandao_player_mode" class="tiandao-select" aria-describedby="tiandao_player_mode_hint">
+                                        <option value="auto">自动判断</option>
+                                        <option value="player">玩家入局</option>
+                                        <option value="observer">旁观小说</option>
+                                    </select>
+                                </div>
+                                <p id="tiandao_player_mode_hint" class="tiandao-field-caption"></p>
                                 <label class="tiandao-toggle-row">
                                     <span class="tiandao-toggle-label">自动调用独立 API 归档 L0</span>
                                     <input id="tiandao_auto_summarize" type="checkbox" class="tiandao-checkbox" />

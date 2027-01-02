@@ -150,7 +150,7 @@ function* relationshipCells(variables) {
 // The model may have transposed the same cell before local status sync.
 // Undo only that write, never an independently supported opposite direction
 // or a prior value. Run after successful local writes, including size checks.
-function undoReverseCopies(chars, previous, identities, updates, applied, statusProse) {
+function undoReverseCopies(chars, previous, identities, updates, applied, statusProse, unassigned) {
     const evidence = new Map(), targets = new Set();
     let prose;
     for (const { from, to, label, value } of updates.values()) {
@@ -160,6 +160,10 @@ function undoReverseCopies(chars, previous, identities, updates, applied, status
         evidence.set(key, evidence.has(key) && evidence.get(key) !== cell ? null : cell);
         targets.add(to);
     }
+    // An unattributed spectator score cannot establish a pair, even if the
+    // model supplies a guessed target. Independently stated pairs still win.
+    if (unassigned.size) for (const key of Object.keys(chars)) targets.add(key);
+    let corrected = false;
     for (const owner of targets) {
         const person = chars[owner], variables = person?.variables;
         if (!object(variables?.relationships) && !object(variables?.relationship)) continue;
@@ -178,14 +182,17 @@ function undoReverseCopies(chars, previous, identities, updates, applied, status
             const other = identities.get(fold(target));
             if (!other || evidence.has(direction(owner, other, label))) continue;
             const opposite = evidence.get(direction(other, owner, label));
-            if (opposite == null || opposite === '待核' || opposite !== comparable(value)) continue;
+            const cell = comparable(value);
+            const unsupported = unassigned.has(direction(owner, cell, label)) || unassigned.has(direction(other, cell, label));
+            if (!unsupported && (opposite == null || opposite === '待核' || opposite !== cell)) continue;
             prose ??= fold(statusProse || '').split(/[\n。！？;；,，|｜]/u)
                 .map(s => s.replace(/\s/g, '').replace(/→|->|⇒|=>/gu, '对')).filter(s => s.includes('对'));
-            if (proseConfirms(prose, identities, owner, other, label, opposite)) continue;
+            if (proseConfirms(prose, identities, owner, other, label, cell)) continue;
 
             const path = [root, target, label];
             const old = readPath(root === 'relationships' && target !== other ? prior?.variables : before, path);
             if (old === blocked) continue;
+            corrected = true;
             if (old === undefined) {
                 delete fields[label];
                 if (!Object.keys(fields).length) delete variables[root][target];
@@ -198,6 +205,7 @@ function undoReverseCopies(chars, previous, identities, updates, applied, status
         if (restored.length) person.statusVariablePaths = statusPaths([...(person.statusVariablePaths || []), ...restored], variables);
         if (!Object.keys(variables).length) delete person.variables;
     }
+    return corrected;
 }
 
 // The caller supplies a detached, already validated ledger. Never parse a concatenation
@@ -213,9 +221,11 @@ export function syncCharacterStatus(ledger, previous, round, options = {}) {
     const chars = ledger.characters, identities = characterNameIndex(chars);
     const roster = Object.entries(chars).flatMap(([key, info]) => [key, info.canonicalName, ...(info.aliases || [])]);
     const primary = typeof options.primaryName === 'string' ? options.primaryName.trim() : '';
-    const stories = [], updates = new Map();
+    const stories = [], updates = new Map(), unassigned = new Set();
     function resolve(name, avatar) {
-        if (!safe(name) || (placeholder.test(name) && name !== avatar)) return '';
+        if (!safe(name) || options.blocked?.(name)) return '';
+        if (placeholder.test(name) && name !== avatar && !options.namesakes?.has(fold(name))
+            && !chars[identities.get(fold(name))]?.storyNamesake) return '';
         // A score (even a directed one) cannot establish a person's future role.
         return identities.get(fold(name)) || '';
     }
@@ -223,8 +233,13 @@ export function syncCharacterStatus(ledger, previous, round, options = {}) {
         const supplied = typeof item.statusAvatar === 'string' ? item.statusAvatar.trim() : '';
         const candidate = supplied || primary;
         const player = identities.get(fold(candidate));
-        const avatar = player && (!placeholder.test(candidate) || playerLabel.test(candidate)) ? candidate : '';
-        const { rows, story } = readCharacterStatus(item.statusText, roster, { avatar });
+        const offstage = item.offstage === true || options.offstage === true;
+        const avatar = player && (!placeholder.test(candidate) || playerLabel.test(candidate) || options.playerMode === 'player') ? candidate : '';
+        const { rows, story } = readCharacterStatus(item.statusText, roster, { avatar, offstage, playerMode: options.playerMode,
+            onUnassigned: offstage && !item.cutaway ? row => {
+                const owner = resolve(row.from, '');
+                if (owner) unassigned.add(direction(owner, comparable(row.value), row.label));
+            } : undefined });
         const unique = new Map(), participants = new Set();
         for (const row of rows) {
             const from = resolve(row.from, avatar), to = row.to ? resolve(row.to, avatar) : '';
@@ -276,9 +291,10 @@ export function syncCharacterStatus(ledger, previous, round, options = {}) {
             // An optional extra field at the variable size limit must not fail a paid extraction.
         }
     }
-    if (options.relationshipMemory !== false) undoReverseCopies(chars, previous, identities, updates, applied, options.statusProse);
+    const corrected = options.relationshipMemory !== false
+        && undoReverseCopies(chars, previous, identities, updates, applied, options.statusProse, unassigned);
     const latest = stories.pop();
-    if (!latest) return updates.size > 0;
+    if (!latest) return updates.size > 0 || corrected;
     ledger.statusStory = stories.length ? { ...latest, earlier: stories.slice(-100) } : latest;
     if (latest.round !== round || !latest.scene || latest.offstage) return true;
     const { date, time, place } = latest.scene;

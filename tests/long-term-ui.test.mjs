@@ -1405,6 +1405,93 @@ test('completed offstage progress appears once in the round overview and leaves 
     assert.equal(fetch.mock.callCount(), 1);
 });
 
+test('旁观目录不展示旧读者，保留历史，切回入局仍能查看本人的物品', () => {
+    const h = harness(1), memory = h.current().chatMetadata.tiandao_memory;
+    memory.stateLedger.characters = { 旅人: { inventory: ['船票：北港渡轮'] }, 沈舟: { present: true } };
+    memory.playerMode = 'observer';
+    const before = structuredClone(memory);
+    const page = () => h.api.buildLedgerHtml(memory, undefined, { view: 'characters' });
+    assert.doesNotMatch(page(), /北港渡轮|data-ledger-card="旅人"|sw-cast-badge">玩家/);
+    assert.match(page(), /沈舟/);
+    assert.deepEqual(memory, before);
+    memory.playerMode = 'player';
+    assert.match(page(), /北港渡轮/);
+});
+
+test('设置页切换参与方式只保存当前聊天，失败恢复，不改全局设置或调用模型', async t => {
+    const h = harness(1), first = h.current(), second = fixture(1);
+    const events = new Map(), el = { addEventListener(type, listener) { events.set(type, listener); } };
+    h.nodes.set('tiandao_player_mode', el);
+    h.nodes.set('tiandao_player_mode_hint', { textContent: '' });
+    const network = t.mock.method(globalThis, 'fetch', () => assert.fail('no model request'));
+    h.settings.longTermMemory = false;
+    h.api.bindSettingsUI();
+    const select = value => {
+        el.value = value;
+        return events.get('change')({ target: el });
+    };
+    assert.equal(el.value, 'auto');
+    await select('observer');
+    assert.equal(first.chatMetadata.tiandao_memory.playerMode, 'observer');
+    assert.equal(h.settings.playerMode, undefined);
+    assert.match(h.nodes.get('tiandao_player_mode_hint').textContent, /场外/);
+    h.switchTo(second);
+    h.scope.renderPlayerMode();
+    assert.equal(el.value, 'auto');
+    await select('player');
+    h.switchTo(first);
+    h.scope.renderPlayerMode();
+    assert.equal(el.value, 'observer');
+    h.fail(true);
+    await select('auto');
+    assert.equal(el.value, 'observer');
+    assert.equal(h.api.getChatMemory().playerMode, 'observer');
+    assert.equal(second.chatMetadata.tiandao_memory.playerMode, 'player');
+    assert.equal(h.saves(), 3);
+    assert.equal(network.mock.callCount(), 0);
+});
+
+for (const card of ['沈舟', '北港群像', '大世界·七国']) {
+    test(card + '重新总结首轮时即使模型漏写玩家也保留原人物键和档案，不从未来借状态', async t => {
+        const h = harness(2), ctx = h.current(), memory = ctx.chatMetadata.tiandao_memory;
+        Object.assign(h.settings, { apiUrl: 'https://fixture.invalid/v1', apiKey: 'fixture', model: 'test',
+            longTermMemory: false, relationshipMemory: true, summaryRetryCount: 0 });
+        ctx.name1 = '阿禾';
+        ctx.name2 = card;
+        ctx.chat[0].mes = '我接过船票。';
+        ctx.chat[1].mes = '沈舟与阿禾登船。\n沈舟：好感度 0';
+        memory.playerMode = 'player';
+        const profile = { canonicalName: '林青禾', aliases: ['阿禾'], present: false,
+            inventory: ['船票：北港渡轮'], knowledge: [{ id: '印章', body: '只有本人知道的暗号', sourceRound: 1 }] };
+        const old = { characters: { 旅客甲: profile }, todosAndPromises: [], time: '第1日' };
+        const future = { ...old, characters: { 旅客甲: { ...profile, inventory: ['后来取得的钥匙'] } } };
+        memory.archivePool = [old, future].map((postStateSnapshot, i) => ({ id: 'story' + i, level: 0, text: '原有记录。',
+            roundRange: String(i + 1), startMessageId: i * 2, endMessageId: i * 2 + 1, postStateSnapshot }));
+        memory.levels[0] = memory.archivePool.slice();
+        Object.assign(memory, { stateLedger: structuredClone(future), lastProcessedRound: 2, lastProcessedMessageId: 3 });
+        h.api.getChatMemory();
+        let request;
+        t.mock.method(globalThis, 'fetch', async (_url, options) => {
+            request = JSON.parse(options.body).messages;
+            const characters = { 沈舟: { importance: 'core', importanceReason: '陪同旅客持续护航' } };
+            if (card === '北港群像') characters.阿禾 = { variables: { 体力: 93 } };
+            return new Response(JSON.stringify({ choices: [{ message: { content: JSON.stringify({
+                l0_summary: '沈舟与阿禾登船。', keywords: [], stateLedger: { characters }, relationNotes: [],
+            }) } }] }));
+        });
+        assert.equal(await h.api.resummarizeRoundInPlace(h.settings, ctx, ctx.chat, 1, memory, 'same', 0), true);
+        assert.match(request[0].content, /玩家入局/);
+        assert.doesNotMatch(request[1].content, /后来取得的钥匙|只有本人知道的暗号/);
+        const rebuilt = engine.resolveStateLedgerAfterEntry(memory, memory.archivePool[0]);
+        assert.deepEqual(Object.keys(rebuilt.characters).sort(), ['旅客甲', '沈舟']);
+        assert.equal(rebuilt.characters.旅客甲.inventory[0], '船票：北港渡轮');
+        assert.equal(rebuilt.characters.旅客甲.knowledge[0].body, '只有本人知道的暗号');
+        assert.equal(rebuilt.characters.沈舟.variables.relationships.旅客甲.好感度, 0);
+        if (card === '北港群像') assert.equal(rebuilt.characters.旅客甲.variables.体力, 93);
+        assert.equal(memory.stateLedger.characters.旅客甲.inventory[0], '后来取得的钥匙');
+    });
+}
+
 test('same-range rebuilding preserves reviewed proposals and decisions with their evidence', async t => {
     const h = harness(1), ctx = h.current(), memory = ctx.chatMetadata.tiandao_memory;
     h.settings.worldMode = 'review';

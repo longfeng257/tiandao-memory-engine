@@ -58,7 +58,7 @@ function validateLedger(value, path) {
             requireValid(name.trim().length > 0 && name.length <= 100 && isRecord(info), field);
             for (const key of ["canonicalName", "location", "statusAndAction", "wear", "viewTarget"]) optional(info, key, isText, field);
             for (const key of ["aliases", "inventory", "placedItems", "removedItemsLock"]) optional(info, key, isTextList, field);
-            for (const key of ["present", "viewTargetVisible"]) optional(info, key, isBoolean, field);
+            for (const key of ["present", "viewTargetVisible", "storyNamesake"]) optional(info, key, isBoolean, field);
             for (const key of ["lastSeenRound", "viewSeenRound", "actionRound"]) optional(info, key, isInt, field);
             try {
                 normalizeCharacterMemory(info, { strict: true, maxGrowthEntries: Infinity });
