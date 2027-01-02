@@ -1484,11 +1484,14 @@ for (const card of ['沈舟', '北港群像', '大世界·七国']) {
         assert.doesNotMatch(request[1].content, /后来取得的钥匙|只有本人知道的暗号/);
         const rebuilt = engine.resolveStateLedgerAfterEntry(memory, memory.archivePool[0]);
         assert.deepEqual(Object.keys(rebuilt.characters).sort(), ['旅客甲', '沈舟']);
+        assert.equal(rebuilt.characters.旅客甲.present, true);
+        assert.equal(rebuilt.characters.旅客甲.lastSeenRound, 1);
         assert.equal(rebuilt.characters.旅客甲.inventory[0], '船票：北港渡轮');
         assert.equal(rebuilt.characters.旅客甲.knowledge[0].body, '只有本人知道的暗号');
         assert.equal(rebuilt.characters.沈舟.variables.relationships.旅客甲.好感度, 0);
         if (card === '北港群像') assert.equal(rebuilt.characters.旅客甲.variables.体力, 93);
         assert.equal(memory.stateLedger.characters.旅客甲.inventory[0], '后来取得的钥匙');
+        assert.equal(memory.stateLedger.characters.旅客甲.present, false);
     });
 }
 

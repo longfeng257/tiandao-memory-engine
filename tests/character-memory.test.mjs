@@ -197,7 +197,7 @@ test('随总结、独立提取、正文状态块各使用同一份人物和知�
     for (const system of systems) {
         assert.equal(system.split(characterWritingRules(settings)).length, 2);
         assert.equal(system.split(TODO_RULES).length, 2);
-        for (const rule of ['场外填 false', '变化时写回全部仍有效的称呼', '仅全部失效时填空字符串',
+        for (const rule of ['场外填 false', '玩家也要写 present: true', '变化时写回全部仍有效的称呼', '仅全部失效时填空字符串',
             '续写保留最初发生的时地', '改用本人获知新信息的时地', '收到不等于读过', '重复总结、回忆、讨论同一事件',
             '变更安排用 planAwareIds', '结算结果用 statusAwareIds', '"status":"pending"']) assert.ok(system.includes(rule), rule);
         assert.doesNotMatch(system, /"completed"\s*:\s*false|viewerPlans|addressingEvidence|locationEvidence/);

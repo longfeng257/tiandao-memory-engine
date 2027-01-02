@@ -1,6 +1,6 @@
 import { characterNameIndex, isGenericCharacterAlias } from './character-memory.js';
 import { isObserverName, OBSERVER_NAMES, hasDirectorTag, isRelationshipField } from './character-status.js';
-import { publicEvidenceText } from './evidence-view.js';
+import { sceneEvidenceText } from './evidence-view.js';
 
 const fold = name => typeof name === 'string' ? name.trim().normalize('NFKC').toLowerCase() : '';
 const clean = name => typeof name === 'string' ? name.trim() : '';
@@ -27,9 +27,9 @@ export function usablePlayerName(name) {
 
 // Exclude signatures, machine output, status bars and quoted speech from local identity evidence.
 function prose(value) {
-    return publicEvidenceText(value)
-        .replace(/<(details|suwei_state|status(?:[_-]?bar)?|code|pre|script|style|blockquote)\b[^>]*>[\s\S]*?(?:<\/\1\s*>|$)/gi, '\n')
-        .replace(/【状态栏】[\s\S]*?(?:【\/状态栏】|$)|『[^』\n]*』|“[^”\n]*”|「[^」\n]*」|"[^"\n]*"|<[^>]+>/gu, '\n')
+    return sceneEvidenceText(value)
+        .replace(/<(details|suwei_state|offstage_director)\b[^>]*>[\s\S]*?(?:<\/\1\s*>|$)/gi, '\n')
+        .replace(/『[^』]*(?:』|$)|“[^”]*(?:”|$)|「[^」]*(?:」|$)|‘[^’]*(?:’|$)|"[^"]*(?:"|$)|<[^>]+>/gu, '\n')
         .replace(/^\s*【[^】\n]+】[：:]?\s*/gmu, '').trim();
 }
 
@@ -43,6 +43,57 @@ function acts(text, name) {
         if (action.test(next)) return true;
     }
     return false;
+}
+
+// Identifying the role is weaker evidence than seeing them in this shot.
+// Keep the two voices separate: an NPC's first-person narration isn't the user.
+const notLive = /假如|如果|要是|倘若|是否|能否|的话|[?？]|回忆|想起|梦见|梦中|当年|从前|上次|曾经|昨[天夜日]|明[天日]|听说|据说|提到|转述|传闻|的消息|希望|想象|打算|计划|准备|也许|可能|电话|通话|视频|屏幕|远程|通讯|传音|来信|信中|信里|消息里|照片|录像|投影|(?:说|道|问):\s*\S/u;
+const physical = /^(?:站|坐|蹲|躺|走进|走到|走来|走上|走近|走过去|来到|进门|进屋|进来|回到|回来|返回|抵达|赶到|迈|踏|上船|登船|下车|推开|推门|敲门|接过|接住|拿起|拿出|放下|递给|递出|握|牵|抱|拉住|伸手|伸出|抬|点头|点了点头|点点头|摇头|摇了摇头|转身|转过|回头|看向|看着[他她你]|望向|靠近|俯身|弯腰|起身|行礼|鞠躬|睁开|穿上|脱下|开口|轻声说|低声说)/u;
+const nearby = /^(?:到场|在(?:场|现场|这里|.{0,12}(?:身边|身旁|面前|眼前|旁边|坐着|站着|坐下)))/u;
+const together = /^(?:与|和|跟|同)[\p{L}·]{1,10}?(?:面对面|并肩|并排|坐[在着下]|站[在着]|相拥|牵手)/u;
+const departure = /^(?:不在(?:场|现场|这里)|离开|离场|离去|离席|走出|走远|退场|退出|不见了|(?:没有|没|未)(?:出现|到场|来|到达))/u;
+const laterDeparture = /(?:随后|随即|然后|转身|接着|之后|后)(?:就|便|又)?(?:离开|离场|离席|退场|走远)/u;
+function playerAction(text, word) {
+    const at = text.indexOf(word);
+    if (at < 0) return;
+    const before = text.slice(0, at), after = text.slice(at + word.length).trimStart();
+    if (/^\(?\s*(?:随后|接着|然后|此刻|现在|这时|此时|终于|于是|片刻后)*$/u.test(before)) {
+        const verb = after.replace(/^(?:此时|此刻|现在|一直|仍然|仍|依旧|还|正|已经|已|又|才|便|也|就|随后|接着|轻轻|缓缓|慢慢|微微|笑着|顺手|随手|立刻|随即|终于|重新|刚刚|刚|直接|主动|转身|快步){0,4}/u, '');
+        if (departure.test(verb) || laterDeparture.test(after)) return false;
+        if (/^(?:站|坐)?在(?:场外|幕后)|^(?:回到|走进|进入)了?(?:回忆|梦境|过去|现实|正题|话题)/u.test(verb)) return;
+        if (physical.test(verb) || /^笑着(?:对.{1,10})?(?:说|问)/u.test(after)) return true;
+        if (!/没|未|不|想|将要|会|让|请|试图|等/u.test(verb)
+            && (nearby.test(verb) || together.test(verb) || /^(?:把|将).{1,16}(?:递给|放在|交到|塞进)/u.test(verb))) return true;
+        return;
+    }
+    // The avatar can also be the recipient of a hand-off or physical contact.
+    if (/没|未|不|想|要|会|将要|让|请|试图|等/u.test(before)) return;
+    if (/[把将]$/u.test(before) && /^(?:拉到|拉进|扶起|抱住|抱进|推开)/u.test(after)) return true;
+    if (/(?:递给|握住|拉住|抱住|牵住|扶住|拍了拍|靠近|迎向)了?$/u.test(before)) return true;
+    if (/(?:交到|走到|来到|在|站到|坐到|向|朝|对)了?$/u.test(before)
+        && /^(?:的)?(?:面前|身边|身旁|眼前|旁边|手里|手中|招手|挥手|伸出手|点(?:了点|点)?头|走来)/u.test(after)) return true;
+}
+
+function onScreen(user, reply, name, identities, allowStageAction) {
+    const names = new Set([fold(name)]);
+    const id = identities?.get(fold(name));
+    if (id) for (const [alias, key] of identities) if (key === id && usablePlayerName(alias)) names.add(alias);
+    let here = false;
+    for (const [body, pronoun] of [[user, '我'], [reply, '你']]) {
+        const subjects = [pronoun, ...names];
+        for (const line of fold(body).split(/[。!;\n]/u)) {
+            if (!line || notLive.test(line)) continue;
+            for (const clause of line.split(',')) {
+                // Only explicitly signed player input can omit "我" in a stage direction.
+                const stage = allowStageAction && pronoun === '我' && /^\s*[*(_]/u.test(clause);
+                const text = clause.replace(/[*_]/g, '').trim();
+                if (/(?:镜头|视角|画面)(?:切|转|移|留在)/u.test(text) || text.search(laterDeparture) === 0) here = false;
+                if (stage) here = playerAction('我' + text.replace(/^\(\s*/u, ''), '我') ?? here;
+                for (const word of subjects) here = playerAction(text, word) ?? here;
+            }
+        }
+    }
+    return here;
 }
 
 function roundText(row, options, fallback) {
@@ -61,11 +112,13 @@ export function playerContext(options = {}, sourceText, round) {
     const batch = options.statusRounds || [{ round, statusAvatar: options.statusAvatar, statusText: options.statusText, userText: options.userText }];
     const readers = new Set(), participants = new Map(), passages = [];
     const fallback = Array.isArray(sourceText) ? sourceText.join('\n') : sourceText;
+    const unlabelled = !options.sceneSources && batch.length === 1 ? prose(fallback) : '';
+    let playerOnScreen = false;
     const statusRounds = batch.filter(row => (!round || row.round <= round)
         && (!options.statusBaseRound || row.round > options.statusBaseRound)).sort((a, b) => a.round - b.round).map(row => {
         const name = clean(row.statusAvatar) || primary;
         const { user, reply } = roundText(row, options, batch.length === 1 ? fallback : '');
-        const offstage = isObserver(mode, name, user || (!options.sceneSources && batch.length === 1 ? prose(fallback) : ''), row.statusText);
+        const offstage = isObserver(mode, name, user || unlabelled, row.statusText);
         // A one-reply director cut does not turn an established in-story
         // character into an unrelated reader. Still suppress implicit targets.
         const cutaway = offstage && hasDirectorTag(row.statusText) && !isObserver(mode, name, user)
@@ -74,8 +127,16 @@ export function playerContext(options = {}, sourceText, round) {
             if (name && !cutaway) readers.add(fold(name));
             passages.push(reply);
         } else if (name) {
-            const active = mode === 'player' || acts(user, '我') || acts(reply, '你') || acts(user, name) || acts(reply, name)
-                || (!options.sceneSources && batch.length === 1 && acts(prose(fallback), '我'));
+            // Only the last signed turn can correct the final roster. Earlier
+            // actions in a batch may predate a cut, a departure or a persona swap.
+            // Older callers pass the whole exchange and the reply separately.
+            // Don't read a known reply twice as both the player and the NPC.
+            const hasReply = row.statusText && reply && unlabelled.endsWith(reply);
+            const first = user || (hasReply ? unlabelled.slice(0, -reply.length) : unlabelled);
+            const second = !user && row.statusText && unlabelled && !hasReply ? unlabelled + '\n' + reply : reply;
+            playerOnScreen = row.round === round && round > 0
+                && onScreen(direction.test(first) ? '' : first, second, name, options.existingNames, mode === 'player' && Boolean(user));
+            const active = mode === 'player' || playerOnScreen || acts(first, '我') || acts(second, '你') || acts(first, name) || acts(second, name);
             participants.set(name, participants.get(name) || active);
         }
         return { ...row, statusAvatar: name, offstage, cutaway: Boolean(cutaway) };
@@ -93,7 +154,8 @@ export function playerContext(options = {}, sourceText, round) {
         readers.delete(name);
         namesakes.add(name);
     }
-    return { mode, observer, readers, participants, namesakes, statusRounds, hasObserver: statusRounds.some(row => row.offstage) || observer,
+    return { mode, observer, readers, participants, namesakes, statusRounds, playerOnScreen: !observer && playerOnScreen,
+        hasObserver: statusRounds.some(row => row.offstage) || observer,
         primaryName: observer ? '' : last?.statusAvatar || primary };
 }
 

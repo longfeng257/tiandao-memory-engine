@@ -1820,6 +1820,13 @@ for (const playerMode of ['observer', 'player', 'auto']) {
         const next = memory.stateLedger.characters;
         assert.equal(engine.getStateLedgerCursor(memory).round, 1);
         assert.equal(Boolean(next.青禾), playerMode !== 'observer');
+        if (playerMode !== 'observer') {
+            assert.equal(next.青禾.present, true);
+            assert.equal(next.青禾.lastSeenRound, 1);
+            const html = h.api.buildLedgerHtml(memory, undefined, { view: 'characters', characterQuery: '青禾' });
+            assert.match(html, /aria-label="青禾，在场"/);
+            assert.match(html, /<small>在场<\/small>/);
+        }
         assert.equal(next.后来人, undefined);
         assert.equal(next.沈舟.variables.体力, 10);
         assert.equal(next.沈舟.variables.relationships.林岚.信任, 0);
@@ -1827,6 +1834,32 @@ for (const playerMode of ['observer', 'player', 'auto']) {
         assert.equal(calls.mock.callCount(), 0);
     });
 }
+
+test('一份正文状态补多轮时，按末轮公开叙述识别当前化身，重读不串到旧署名', async t => {
+    const { h, ctx, memory } = liveModeHarness('main_response', { autoSummarizePerTurn: false });
+    t.mock.method(globalThis, 'fetch', () => assert.fail('重读正文不调用 API'));
+    memory.playerMode = 'player';
+    ctx.name1 = '后来人';
+    memory.stateLedger.characters = {};
+    appendLiveRound(h, ctx, 1, null, '你抬起头。');
+    appendLiveRound(h, ctx, 2, { version: 1, baseRound: 0, changes: { characters: {
+        青禾: { present: false }, 陆离: { present: false },
+    } } }, '你接过船票。');
+    Object.assign(ctx.chat[0], { name: '青禾', mes: '继续。' });
+    Object.assign(ctx.chat[2], { name: '陆离', mes: '继续。' });
+    await h.api.enqueueLiveStateUpdates(ctx.chat, 3);
+    const check = () => {
+        assert.equal(engine.getStateLedgerCursor(memory).round, 2);
+        const chars = memory.stateLedger.characters;
+        assert.equal(chars.青禾.present, false);
+        assert.equal(chars.陆离.present, true);
+        assert.equal(chars.陆离.lastSeenRound, 2);
+        assert.equal(chars.后来人, undefined);
+    };
+    check();
+    assert.equal(await h.api.reorganizeCurrentRoundState(), true);
+    check();
+});
 
 test('re-summarizing an old group leaves newer live state intact and timestamps the replacement correctly', async t => {
     const { h, ctx, memory } = liveModeHarness('main_response', { autoSummarizePerTurn: false });

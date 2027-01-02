@@ -44,6 +44,13 @@ export function publicEvidenceText(value, settings = {}) {
     return buildEvidenceView(value, settings).publicText;
 }
 
+// A name or movement in a status panel isn't a new event in the scene.
+export function sceneEvidenceText(value, settings = {}) {
+    return publicEvidenceText(value, settings)
+        .replace(/<(status(?:[_-]?bar)?|code|pre|script|style|blockquote)\b[^>]*>[\s\S]*?(?:<\/\1\s*>|$)/gi, '\n')
+        .replace(/【状态栏】[\s\S]*?(?:【\/状态栏】|$)/gu, '\n').trim();
+}
+
 export function containsEvidence(value, evidence, settings = {}) {
     if (typeof evidence !== 'string' || !evidence.trim()) return false;
     const quote = evidence.trim();

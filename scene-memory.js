@@ -1,5 +1,5 @@
 import { characterDisplayName, isGenericCharacterAlias } from './character-memory.js';
-import { publicEvidenceText } from './evidence-view.js';
+import { sceneEvidenceText } from './evidence-view.js';
 import { normalizePlaceNotes } from './place-memory.js';
 import { placeMentions, resolvePlace } from './place-identity.js';
 import { knowsRelationship, publicRelationship, RELATION_KINDS } from './relationship-memory.js';
@@ -48,7 +48,7 @@ function matches(owners, text) {
 }
 
 function sceneText(value, settings) {
-    return typeof value === 'string' ? publicEvidenceText(value, settings) : '';
+    return typeof value === 'string' ? sceneEvidenceText(value, settings) : '';
 }
 
 function sceneArchive(entries, end) {
@@ -318,7 +318,7 @@ const nonAction = before => {
     const clause = before.split(/[,，]/).at(-1);
     return reported.test(before) || negated.test(clause) || /(?:^\s*|未|没|不|先|须|要|在)等/.test(clause);
 };
-const camera = /(?:镜头|视角|画面)(?:切换|切|转|移)(?:至|向|到|回)\s*$/;
+const camera = /(?:镜头|视角|画面)(?:(?:切换|切|转|移)(?:至|向|到|回)|(?:仍|依旧)?留在)\s*$/;
 
 function transition(text, hit, names, focus, user, explicitFocus, departure) {
     const before = text.slice(0, hit.start).split(/[。！？!?;；\n]/).at(-1);
@@ -398,7 +398,7 @@ function* sceneEvents(text, people, known, locations) {
 }
 
 function sceneLocations(result, places, locations, archive, rows, settings, end, cacheOwner,
-    { names, primary, characters, previousCharacters, present, encounters, stored, round = 0, onArrival }) {
+    { names, primary, presentPlayer, characters, previousCharacters, present, encounters, stored, round = 0, onArrival }) {
     const confirmed = new Set(), current = new Set(), ambiguous = new Set();
     let focus = primary || '__scene_primary__';
     let atlas, currentAddress;
@@ -565,6 +565,17 @@ function sceneLocations(result, places, locations, archive, rows, settings, end,
         }
         reconcile({ restoring: true });
     }
+    // Restoring the saved camera isolates its original subject again. Preserve
+    // a confirmed participant without inventing a journey or moving a party.
+    // Subsequent cuts and departures in the text still take precedence.
+    if (stored?.viewpoint !== undefined && primary && !present.has(primary) && characters[primary].present === true
+        && (primary === presentPlayer || (previousCharacters ?? characters)[primary]?.present === true)) {
+        const at = positions.get(primary), name = address(primary);
+        const nearby = at ? samePlace(at) : location(name)
+            ? samePlace({ status: 'at', destination: name, place: atlas && resolvePlace(atlas, name) })
+            : !positions.has(focus) || positions.get(focus).status === 'at';
+        if (nearby) present.add(primary);
+    }
     for (const row of rows) {
         const text = fold(row.text).replace(/“[^”]*(?:”|$)|「[^」]*(?:」|$)|『[^』]*(?:』|$)|‘[^’]*(?:’|$)|"[^"]*(?:"|$)/g, '。');
         const known = atlas ? placeMentions(atlas, text) : [];
@@ -678,7 +689,7 @@ function sceneLocations(result, places, locations, archive, rows, settings, end,
 // continuation. Only archived state updates persist the result. Ignore model
 // attempts to write this field or supply an inferred arrival.
 export function settleScene(previous, ledger, sourceText, round,
-    { primaryName, sceneMemory, sceneSources, priorArchive, startMessageId, placeMemory, narrativeMemory } = {}) {
+    { primaryName, presentPlayer, sceneMemory, sceneSources, priorArchive, startMessageId, placeMemory, narrativeMemory } = {}) {
     const characters = ledger.characters, stored = normalizeSceneState(previous?.sceneState, characters);
     if (stored) ledger.sceneState = stored;
     else delete ledger.sceneState;
@@ -724,7 +735,7 @@ export function settleScene(previous, ledger, sourceText, round,
     const end = Number.isSafeInteger(startMessageId) ? startMessageId - 1 : -1;
     const archive = end >= 0 && (placeMemory || narrativeMemory) ? sceneArchive(priorArchive, end) : [];
     sceneLocations(result, places, locations, archive, rows, { placeMemory, narrativeMemory }, end, priorArchive,
-        { names, primary, characters, previousCharacters: previous?.characters,
+        { names, primary, presentPlayer, characters, previousCharacters: previous?.characters,
             present, encounters: new Map(), stored, round, onArrival });
     if (result.sceneState) {
         ledger.sceneState = result.sceneState;

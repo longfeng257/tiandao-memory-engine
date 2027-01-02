@@ -733,6 +733,7 @@ function prepareCast(previous, raw, source, round, options = {}) {
     const retained = options.retainedCharacters;
     const saved = characterNameIndex(retained);
     const players = new Set();
+    let presentPlayer;
     // Reattach only verified player identities from this exact cutoff before
     // resolving incoming aliases, so an alias-only patch updates the old key.
     for (const name of context.participants.keys()) {
@@ -754,6 +755,7 @@ function prepareCast(previous, raw, source, round, options = {}) {
         if (!active && !original.has(ref) && !prior) continue;
         if (!isSafeObjectKey(key) || blocked(key)) continue;
         players.add(key);
+        if (context.playerOnScreen && name === context.primaryName) presentPlayer = key;
         if (Object.hasOwn(characters, key)) continue;
         if (!match) characters[key] = identities[key] = { canonicalName: name, named: true, present: false,
             importance: 'core', importanceReason: '玩家入局，持续由用户扮演' };
@@ -768,7 +770,7 @@ function prepareCast(previous, raw, source, round, options = {}) {
             if (isSafeObjectKey(id) && blocked(id)) characters[id] = identities[id] = info;
         }
     }
-    return { patch, characters, players, identities, options: { ...options, ...context, playerMode: context.mode, blocked } };
+    return { patch, characters, players, identities, options: { ...options, ...context, playerMode: context.mode, blocked, presentPlayer } };
 }
 
 export function applyStateChanges(previous, payload, roundNumber = 0, sourceText, sceneOptions) {
@@ -869,8 +871,13 @@ function trackLedgerCharacter(name, info, existing, todos, players) {
 function finishLedger(previous, ledger, changes, sourceText, round, options) {
     const prose = buildEvidenceView(sourceText).publicText;
     const reviewed = reviewBodyChanges(previous, ledger, changes, prose);
+    // Seed the roster before status and journey reconciliation. A subsequent
+    // camera cut can still take the player off screen before the round ends.
+    const player = options.presentPlayer;
+    if (player && reviewed.characters[player]) reviewed.characters[player].present = true;
     const updated = withReplyStatus(reviewed, previous, round, { ...options, statusProse: prose }) || reviewed;
     const result = settleScene(previous, updated, sourceText, round, options);
+    if (player && result.characters[player]?.present) result.characters[player].lastSeenRound = round;
     if (options.hasObserver) {
         for (const [key, info] of Object.entries(options.retainedCharacters || previous.characters || {})) {
             if (options.blocked(key) && isSafeObjectKey(key) && isPlainObject(info)) result.characters[key] = deepClone(info);
@@ -889,6 +896,7 @@ function finishLedger(previous, ledger, changes, sourceText, round, options) {
 function localPlayerStatus(ledger, round, source, options) {
     const cast = prepareCast(ledger, {}, source, round, options);
     const next = deepClone({ ...ledger, characters: cast.characters });
+    if (cast.options.presentPlayer) return finishLedger(ledger, normalizeStateLedger(next), {}, source, round, cast.options);
     const restored = Object.entries(cast.characters).some(([key, info]) => info !== ledger.characters?.[key]);
     return withReplyStatus(next, ledger, round, cast.options)
         || (restored ? normalizeStateLedger(next) : null);
@@ -903,7 +911,7 @@ function withReplyStatus(ledger, previous, round, options) {
 
 // Keep the local status source separate from the prompt, which may only contain <content>.
 function statusSources(turn) {
-    if (!turn.archiveRounds?.length) return { statusText: turn.statusText, statusAvatar: turn.statusAvatar };
+    if (!turn.archiveRounds?.length) return { statusText: turn.statusText, statusAvatar: turn.statusAvatar, userText: turn.userText };
     return { statusRounds: turn.archiveRounds.filter(row => !turn.startRound || row.round >= turn.startRound)
         .map(row => ({ round: row.round, endMessageId: row.endMessageId,
             statusAvatar: row.statusAvatar, userText: row.userText, statusText: row.statusText ?? row.sources?.at(-1) })) };

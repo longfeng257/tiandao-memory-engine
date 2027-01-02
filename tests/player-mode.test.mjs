@@ -7,6 +7,7 @@ import {
 } from '../memory-engine.js';
 import { createMemoryBackup, parseMemoryBackup } from '../memory-backup.js';
 import { buildChatHistoryReplacement } from '../history-builder.js';
+import { buildSceneContext } from '../scene-memory.js';
 import { readCharacterStatus } from '../character-status.js';
 
 const settings = { ...DEFAULT_SETTINGS, apiUrl: 'https://fixture.invalid/v1', apiKey: 'fixture', model: 'test',
@@ -57,11 +58,66 @@ for (const full of [true, false]) {
         }
         for (const [user, reply] of [['我接过信，跟着他上船。', '沈舟点头。'], ['', '你走进了客栈。'], ['', '青禾拿起长剑。']]) {
             const next = write({}, cast, { ...auto, sceneSources: [{ user: true, text: user }, { user: false, text: reply }] });
-            assert.ok(next.characters.青禾, user || reply);
+            assert.equal(next.characters.青禾?.present, true, user || reply);
+            assert.equal(next.characters.青禾.lastSeenRound, 1);
             assert.deepEqual(relations(next, '林岚'), { 青禾: { 好感度: 0 } });
         }
         const next = write({}, { ...cast, 青禾: actor }, { ...auto, sceneSources: [{ user: true, text: '我只是旁观者。' }] });
         assert.equal(next.characters.青禾, undefined);
+    });
+
+    test(label + '玩家当场互动可纠正旧档、漏报和误报的离场标记，按唯一别名落到本人', () => {
+        const old = { characters: { ...cast, 旅客: { canonicalName: '林青禾', aliases: ['青禾'], present: false } } };
+        const before = structuredClone(old);
+        for (const [user, reply] of [
+            ['我接过船票。', '沈舟点头。'], ['*我抬起头，看向沈舟。*', '雨停了。'],
+            ['继续。', '你站在沈舟身旁。'], ['', '沈舟把钥匙递给你。'], ['', '青禾仍在场。'],
+            ['我点了点头，说：“好。”', ''], ['', '沈舟将船票递给你。'],
+            ['', '你就在沈舟面前。'], ['', '林青禾接过了船票。'],
+            ['我和沈舟站在门口。', ''], ['', '你微微点头。'], ['', '你和他面对面坐着。'],
+            ['我顺手接过钥匙。', ''], ['', '他看向你，伸手将你拉到身边。'],
+            ['', '沈舟在你面前坐下。'],
+            ['我仍在现场。', ''], ['', '你一直在场。'], ['', '你已经到场。'], ['', '沈舟对你点了点头。'],
+            ['*伸手接过茶杯*', ''], ['（坐下）', ''], ['我笑着对她说道：“谢谢你。”', ''],
+        ]) {
+            for (const changes of [{}, { 青禾: { variables: { 体力: 11 } } }, { 旅客: { present: false } }]) {
+                const next = write(old, changes, { ...player, sceneSources: [{ user: true, text: user }, { user: false, text: reply }] });
+                assert.equal(next.characters.青禾, undefined);
+                assert.equal(next.characters.旅客.present, true, user || reply);
+                assert.equal(next.characters.旅客.lastSeenRound, 1);
+            }
+        }
+        assert.deepEqual(old, before);
+    });
+
+    test(label + '仅入局、远程、转述、条件、回忆和更新的离场或切镜不能把玩家带回现场', () => {
+        const old = { characters: { ...cast, 青禾: { present: false, location: '客栈' } } };
+        for (const [user, reply] of [
+            ['我想去客栈。', '沈舟点头。'], ['我接过电话。', '电话里你点了点头。'],
+            ['我给沈舟发消息。', '沈舟读完了你的来信。'], ['如果我走进客栈呢？', '你还没到。'],
+            ['我想起当年我接过船票。', '回忆中，你推开门。'], ['', '沈舟说：“你走进客栈，我就放心了。”'],
+            ['<private>我推门进来。</private>', '<status>你走进客栈。</status>'],
+            ['我接过船票。', '你随后离开了。'], ['我推开门。', '镜头切到沈舟。'],
+            ['我推开门。', '片刻后，你已经不在场了。'], ['', '我推开了门。'],
+            ['我站在场外。', '她并没有把钥匙递给你。'], ['我坐在屏幕前。', '他想象你走进客栈。'],
+            ['', '沈舟在信上写道：你接过船票。'], ['', '你走进客栈的消息传到了港口。'],
+            ['', '<status>青禾走进客栈。</status>'], ['', '【状态栏】青禾走进客栈。【/状态栏】'],
+            ['我离开客栈。', '镜头留在客栈。'], ['', '你走进了梦境。'], ['我接过票。', '你没有出现。'],
+            ['我推开门，随后离场。', ''], ['', '你接过船票后就离场了。'], ['我接过信。', '你此时已经离开了。'],
+            ['', '沈舟说：“\n你接过船票。\n”'], ['', '*伸手接过茶杯*'], ['我回到现实。', ''],
+        ]) {
+            const next = write(old, {}, { ...player, sceneSources: [{ user: true, text: user }, { user: false, text: reply }] });
+            assert.equal(next.characters.青禾.present, false, user || reply);
+            assert.equal(next.characters.青禾.lastSeenRound, 0, user || reply);
+        }
+    });
+
+    test(label + '只有合并正文时仍能认出玩家，已知是回复的第一人称不算玩家动作', () => {
+        const old = { characters: { 青禾: { present: false } } };
+        assert.equal(write(old, {}, player, '你接过船票。').characters.青禾.present, true);
+        const statusText = '我接过船票。';
+        assert.equal(write(old, {}, { ...player, statusText }, statusText).characters.青禾.present, false);
+        assert.equal(write(old, {}, { ...player, statusText }, '我推开门。\n' + statusText).characters.青禾.present, true);
     });
 
     test(label + '同名天道可明确入局，旁观允许同名剧中人物，不给省略对象的分数补人', () => {
@@ -86,6 +142,9 @@ for (const full of [true, false]) {
         assert.deepEqual(relations(ledger, '沈舟'), { 登记人: { 好感度: 37 } });
         const ambiguous = { ...chars, 另一人: { ...actor, aliases: ['青禾'] } };
         assert.equal(relations(write({ characters: ambiguous }, {}, player), '沈舟'), undefined);
+        const away = { 登记人: { ...chars.登记人, present: false }, 另一人: { ...ambiguous.另一人, present: false } };
+        const result = write({ characters: away }, {}, { ...player, sceneSources: [{ user: true, text: '我接过船票。' }] });
+        assert.deepEqual(Object.values(result.characters).map(info => info.present), [false, false]);
         for (const primaryName of ['', 'User', '{{user}}', '玩家', '你', '主角', '老师', 'constructor', '__proto__']) {
             assert.deepEqual(Object.keys(write({}, cast, { ...player, primaryName }).characters), Object.keys(cast));
         }
@@ -147,6 +206,62 @@ test('旁观同名角色可跨轮继续成长，模型不能靠伪造本地身�
     assert.equal(relations(next, '沈舟'), undefined);
     const forged = mergeStateLedger({}, { characters: { 青禾: { ...actor, storyNamesake: true } } }, 1, '', undefined, observer);
     assert.equal(forged.characters.青禾, undefined);
+});
+
+test('旧镜头内当面交接后能持续在场，切走、读档、回滚均保留各轮自己的名单', () => {
+    for (const focus of ['沈舟', '客栈']) {
+        const memory = { ...createEmptyMemoryData(), playerMode: 'player' };
+        memory.stateLedger.characters = { 青禾: { present: false, location: '客栈' }, 沈舟: { present: true, location: '客栈' },
+            林岚: { present: false, location: '码头' } };
+        const advance = (round, text, changes = {}) => {
+            const ledger = applyStateChanges(memory.stateLedger, payload(changes, round - 1), round, text,
+                { ...player, sceneSources: [{ user: false, text }] });
+            recordStateLedger(memory, { roundNumber: round, endMessageId: 2 * round - 1 }, ledger);
+            return ledger.characters.青禾;
+        };
+        assert.equal(advance(1, '镜头切到' + focus + '。').present, false);
+        assert.equal(advance(2, '沈舟把船票递给你。', { 青禾: { present: false } }).present, true);
+        assert.equal(advance(3, '雨停了。').present, true);
+        const restored = saved(memory);
+        const view = buildSceneContext({ ledger: restored.stateLedger, primaryName: '青禾', generationEnd: 5, settings });
+        assert.deepEqual(view.present.sort(), ['沈舟', '青禾']);
+        assert.equal(advance(4, '镜头切到林岚。').present, false);
+        assert.equal(advance(5, '你点了点头。').present, false);
+        assert.equal(memory.stateLedger.characters.青禾.lastSeenRound, 2);
+        rollbackMemoryFromMessageIndex(restored, 2);
+        assert.equal(restored.stateLedger.characters.青禾.present, false);
+        assert.equal(restored.stateLedger.characters.青禾.lastSeenRound, 0);
+    }
+});
+
+test('动作不代表已抵达，玩家在途时保留行程和目的地，地点镜头仍留在原地', () => {
+    const old = { characters: { 青禾: { present: false, location: '客栈' }, 沈舟: { present: true, location: '客栈' } },
+        sceneState: { viewpoint: '', place: '客栈', cutRound: 1, routes: [
+            { key: '青禾', status: 'travel', round: 1, origin: '客栈', destination: '码头', companions: [] },
+        ] } };
+    const next = applyStateChanges(old, payload({}, 1), 2, '', { ...player, sceneSources: [{ user: false, text: '你点了点头。' }] });
+    assert.equal(next.characters.青禾.present, false);
+    assert.equal(next.characters.青禾.lastSeenRound, 0);
+    assert.deepEqual(next.sceneState, old.sceneState);
+});
+
+test('独立提取、合并增量、随总结和缺少账本的回复都按当轮正文修正玩家在场', async t => {
+    const changes = { 青禾: { present: false } };
+    const input = { ...turn(), playerMode: 'player', dialogueText: '我接过船票。沈舟点头。',
+        sceneSources: [{ user: true, text: '我接过船票。' }, { user: false, text: '沈舟点头。' }] };
+    let response = payload(changes);
+    const calls = t.mock.method(globalThis, 'fetch', async () => reply(response));
+    const extracted = await extractStateChanges(settings, {}, input, { baseRound: 0 });
+    assert.equal(extracted.characters.青禾.present, true);
+    for (const patch of [{ stateUpdate: payload(changes) }, { stateLedger: { characters: changes } }, {}]) {
+        const memory = createEmptyMemoryData();
+        response = { l0_summary: '青禾接过船票。', keywords: [], ...patch };
+        await summarizeSingleTurn({ ...settings, stateUpdateMode: patch.stateUpdate ? 'independent' : 'with_summary' }, memory, input);
+        const restored = saved(memory);
+        assert.equal(restored.stateLedger.characters.青禾.present, true);
+        assert.equal(restored.stateLedger.characters.青禾.lastSeenRound, 1);
+    }
+    assert.equal(calls.mock.callCount(), 4);
 });
 
 test('同区间重总结缺少账本或漏掉玩家时，保留当前轮而非上一轮的档案', async t => {
@@ -221,10 +336,14 @@ test('历史扫描分轮识别化身，忽略当前新署名，快照、备份�
     assert.equal(restored.playerMode, 'player');
     assert.equal(restored.stateLedger.characters.后来人, undefined);
     assert.equal(restored.stateLedger.characters.北港大世界, undefined);
+    assert.equal(restored.stateLedger.characters.陆离.present, true);
+    assert.equal(restored.stateLedger.characters.陆离.lastSeenRound, 2);
     assert.deepEqual(relations(restored.stateLedger, '沈舟'), { 林青禾: { 好感度: 0 }, 陆离: { 好感度: 8 } });
     assert.equal(resolveStateLedgerAfterEntry(restored, restored.archivePool[0]).characters.陆离, undefined);
     rollbackMemoryFromMessageIndex(restored, 2);
     assert.equal(restored.playerMode, 'player');
+    assert.equal(restored.stateLedger.characters.林青禾.present, true);
+    assert.equal(restored.stateLedger.characters.林青禾.lastSeenRound, 1);
     assert.deepEqual(relations(restored.stateLedger, '沈舟'), { 林青禾: { 好感度: 0 } });
 });
 

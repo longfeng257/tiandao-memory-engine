@@ -1643,9 +1643,16 @@ function isPublicSceneMessage(item) {
         && !item.extra?.suwei_history && (item.visibility === undefined || item.visibility === 'public');
 }
 
-function publicSceneSources(chat, start, end, settings) {
-    return chat.slice(start, end + 1).filter(isPublicSceneMessage)
-        .map(item => ({ text: publicEvidenceText(stripStateUpdateMessage(item).mes, settings), user: item.is_user }));
+function publicSceneSources(chat, start, turns, settings) {
+    const sources = [];
+    for (const { round, idx } of turns) {
+        for (; start <= idx; start++) {
+            const item = chat[start];
+            if (!isPublicSceneMessage(item)) continue;
+            sources.push({ round, text: publicEvidenceText(stripStateUpdateMessage(item).mes, settings), user: item.is_user });
+        }
+    }
+    return sources;
 }
 
 async function buildL0GroupSummaryInput(chat, turns, settings, ctx) {
@@ -2623,7 +2630,7 @@ function enqueueLiveStateUpdates(chat, upToIndex, options = {}) {
                     primaryName: ctx.name1, sceneMemory: settings.sceneMemory, relationshipMemory: settings.relationshipMemory,
                     priorArchive, startMessageId: baseIndex + 1,
                     placeMemory: settings.placeMemory, narrativeMemory: settings.narrativeMemory,
-                    sceneSources: publicSceneSources(chat, baseIndex + 1, target.idx, settings),
+                    sceneSources: publicSceneSources(chat, baseIndex + 1, pending, settings),
                 };
                 next = applyStateChanges(base.ledger, payload, target.round, evidence.sources, stateOptions);
                 const perspective = playerContext(stateOptions, evidence.sources, target.round);
@@ -2783,7 +2790,7 @@ async function reorganizeCurrentRoundState() {
                     primaryName: ctx.name1, sceneMemory: settings.sceneMemory, relationshipMemory: settings.relationshipMemory,
                     priorArchive, startMessageId: base.endMessageId + 1,
                     placeMemory: settings.placeMemory, narrativeMemory: settings.narrativeMemory,
-                    sceneSources: publicSceneSources(chat, base.endMessageId + 1, latestTurn.idx, settings),
+                    sceneSources: publicSceneSources(chat, base.endMessageId + 1, pendingTurns, settings),
                 });
             } else {
                 const input = await buildL0GroupSummaryInput(chat, pendingTurns, settings, ctx);

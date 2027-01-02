@@ -147,7 +147,8 @@ export function characterWritingRules(settings) {
     const mode = settings?.playerMode;
     const variables = mode === 'observer' ? characterVariableRule(settings).replace('具名角色省略关系对象时默认角色 → 该轮玩家。', '只收录明示双方的关系。')
         : characterVariableRule(settings);
-    return [CHARACTER_MEMORY_RULES, playerWritingRule(mode), variables, CURRENT_CHARACTER_STATE_RULES].join('\n');
+    const presence = mode === 'observer' ? '' : '玩家入局后，把玩家发言中的“我”、叙述中指向玩家的“你”和当轮署名对应到同一人。段末仍在现场行动或当面互动时，玩家也要写 present: true，即使旧档或示例是 false。后文明确离场或切到别处则以段末镜头为准。署名和数值本身不能证明在场。';
+    return [CHARACTER_MEMORY_RULES, playerWritingRule(mode), presence, variables, CURRENT_CHARACTER_STATE_RULES].filter(Boolean).join('\n');
 }
 
 export function buildStateUpdateInstruction(baseRound = 0, mainResponse = false, archiveSettings = null, archiveOptions = {}) {
