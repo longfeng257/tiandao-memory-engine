@@ -538,19 +538,8 @@ export function buildWidgetMarkup() {
                                     <i class="fa-solid fa-link tiandao-input-icon" aria-hidden="true"></i>
                                     <input id="tiandao_api_url" type="text" class="tiandao-input with-icon" placeholder="https://api.deepseek.com/v1" aria-describedby="tiandao_api_url_hint" />
                                 </div>
-                                <div id="tiandao_api_url_hint" class="tiandao-field-caption" style="margin:5px 0 0;">建议 HTTPS；HTTP 会明文传输 Key 与剧情内容。</div>
-                            </div>
-
-                            <div class="tiandao-form-row">
-                                <label class="tiandao-field-label" for="tiandao_api_transport">连接方式</label>
-                                <select id="tiandao_api_transport" class="tiandao-select" aria-describedby="tiandao_api_transport_hint">
-                                    <option value="auto">自动（拉取时检测）</option>
-                                    <option value="tavern">酒馆后端</option>
-                                    <option value="direct">浏览器直连</option>
-                                </select>
-                            </div>
-                            <div id="tiandao_api_transport_hint" class="tiandao-field-caption">
-                                自动模式拉取列表时先直连。若改用酒馆后端成功，后续总结也由酒馆转发。仅在信任的酒馆上使用后端，Key 和请求内容会经过该服务器。后端不强制 JSON 格式。
+                                <div id="tiandao_api_url_hint" class="tiandao-field-caption" style="margin:5px 0 0;">请按渠道要求填完整路径（如 /v1），不含查询参数。建议使用 HTTPS。使用 HTTP 会明文传输 Key 与剧情内容。</div>
+                                <div class="tiandao-field-caption">模型列表、测试和总结均由酒馆后端转发。酒馆服务器会收到地址、Key 和请求内容，请只使用可信的酒馆。可直接手填模型。</div>
                             </div>
 
                             <div class="tiandao-input-block">
@@ -596,12 +585,8 @@ export function buildWidgetMarkup() {
                                 </select>
                             </div>
                             <div id="tiandao_stream_mode_hint" class="tiandao-field-caption" style="margin:5px 0 0;">
-                                不支持流式时自动回退普通请求。
+                                仅在 HTTP 400 或 422 明确拒绝流式时，通过酒馆重试一次普通请求。总结格式由提示词约定，收到后会校验 JSON。
                             </div>
-                            <label class="tiandao-toggle-row">
-                                <span class="tiandao-toggle-label">启用 JSON 模式（不支持时自动回退）</span>
-                                <input id="tiandao_use_json_mode" type="checkbox" class="tiandao-checkbox" />
-                            </label>
 
                             <div class="tiandao-panel-divider"></div>
                             <p class="tiandao-field-caption">正文过滤 · 总结与原文索引共用</p>
@@ -641,7 +626,7 @@ export function buildWidgetMarkup() {
                                 <div class="tiandao-input-block">
                                     <label class="tiandao-field-caption" for="tiandao_emb_url">Embedding URL</label>
                                     <input id="tiandao_emb_url" type="text" class="tiandao-input" placeholder="https://api.siliconflow.cn/v1" aria-describedby="tiandao_emb_url_hint" />
-                                    <div id="tiandao_emb_url_hint" class="tiandao-field-caption">Base URL 或 /embeddings。列表直连失败时会通过酒馆后端转发 Key 拉取，实际向量请求仍需直连。</div>
+                                    <div id="tiandao_emb_url_hint" class="tiandao-field-caption">模型列表由酒馆后端使用此地址和向量 Key 拉取。向量测试、索引和查询由浏览器直连 /embeddings。地址含查询参数时请手填模型。</div>
                                 </div>
                                 <div class="tiandao-input-block">
                                     <label class="tiandao-field-caption" for="tiandao_emb_key">Embedding API Key</label>

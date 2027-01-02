@@ -122,7 +122,7 @@ window.TavernHelper = { getVariables({ type, message_id }) {
     return { stat_data: { 人物: { 林舟: { 好感: [63, '旧版条件'], 与旅人同行: true }, 旅人: { 疲劳: 0 } } } };
 } };
 window.fetch=async(url,options)=>{
- if(url==="https://fixture.invalid/v1/chat/completions"){
+ if(url==="/api/backends/chat-completions/generate" && options.method==="POST"){
   mockMergeCalls++;log();
   await new Promise(resolve=>setTimeout(resolve,80));
   return new Response(JSON.stringify({choices:[{message:{content:"春日，旅人到达城门，守卫收下铜钥匙并答应保管。"}}]}),{headers:{"Content-Type":"application/json"}});

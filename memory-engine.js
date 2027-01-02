@@ -44,7 +44,6 @@ import {
 export {
     getRuntimeDiagnostics,
     resolveLlmRequestTimeoutMs,
-    apiEndpoint, apiTransport, tavernRequest,
     normalizeTemperature,
     fetchWithTimeout,
     readResponseText,
@@ -111,10 +110,8 @@ export const DEFAULT_SETTINGS = {
     // 独立总结 API 设置 (留空，由用户根据自身渠道填写，支持一键拉取模型)
     apiUrl: "",
     apiKey: "",
-    apiTransport: "auto", // 自动拉取优先直连，直连失败且酒馆验证成功后改用后端
     model: "",
     temperature: "",       // 留空时按 0.2 处理
-    useJsonMode: true,     // 支持 response_format 的渠道优先使用 JSON 模式，不支持时自动回退
     streamMode: "non_stream", // "non_stream" 兼容性优先 | "stream" 边生成边读取
     summaryRetryCount: "", // 留空时按自动重试 2 次处理（不含首次请求）
     requestTimeoutSeconds: "", // 留空按 600 秒处理；0 表示不设超时，适合长思维链模型
@@ -1904,7 +1901,7 @@ ${SUMMARY_FACTS_ONLY_RULE}
             merged = await callIndependentLLM(settings, [
                 { role: "system", content: systemPrompt },
                 { role: "user", content: userPrompt },
-            ], { jsonMode: false, signal });
+            ], { signal });
         } catch (error) {
             if (signal?.aborted || error?.name === "AbortError") throw createAbortError();
             const failure = error instanceof Error ? error : new Error(String(error));
@@ -4627,7 +4624,7 @@ ${levelPromptSpec.focus}
     const merged = await callIndependentLLM(settings, [
         { role: "system", content: systemPrompt },
         { role: "user", content: `请将以下时间线的各轮剧情摘要合并为一段连贯故事脉络：\n\n${listText}` },
-    ], { jsonMode: false, signal });
+    ], { signal });
 
     const cleaned = sanitizeSummaryFlourish(
         merged.replace(/^```[\s\S]*?\n/, "").replace(/```$/, "").trim(),

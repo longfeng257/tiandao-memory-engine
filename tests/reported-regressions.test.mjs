@@ -1,3 +1,4 @@
+import "./fixtures/tavern-host.mjs";
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mergeStateLedger, normalizeMemoryData, createEmptyMemoryData, normalizeCharacterItems, ledgerItemIdentity, applyStateChanges,
@@ -710,7 +711,7 @@ test('streaming premature EOF and read error abort without saving truncated JSON
     t.mock.method(globalThis, 'fetch', async () => sse([
         'data: {"choices":[{"delta":{"content":"完整文本"},"finish_reason":"stop"}]}\n\n',
     ]));
-    const out = await callIndependentLLM({ ...SETTINGS, streamMode: 'stream', useJsonMode: false }, [{ role: 'user', content: 'hi' }]);
+    const out = await callIndependentLLM({ ...SETTINGS, streamMode: 'stream' }, [{ role: 'user', content: 'hi' }]);
     assert.equal(out, '完整文本');
 });
 

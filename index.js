@@ -1,3 +1,4 @@
+import { tavernRequest } from "./llm-client.js";
 import {
     DEFAULT_SETTINGS,
     numOr,
@@ -9,7 +10,7 @@ import {
     MAX_SUMMARY_SAVE_CHARS,
     cleanMessageText,
     callIndependentLLM,
-    fetchWithTimeout, apiEndpoint, apiTransport, tavernRequest,
+    fetchWithTimeout,
     summarizeSingleTurn,
     resummarizePhase,
     rollbackMemoryFromMessageIndex,
@@ -101,7 +102,7 @@ const PROMPT_KEY = "tiandao_memory_prompt";
 const LS_SETTINGS_KEY = "suwei_memory_settings_backup_v1";
 const MAX_FETCHED_MODELS = 500;
 const SENSITIVE_SETTING_KEYS = new Set(["apiKey", "embeddingApiKey"]);
-const API_PROFILE_FIELDS = ["apiUrl", "apiKey", "apiTransport", "model", "temperature", "requestTimeoutSeconds", "streamMode", "useJsonMode"];
+const API_PROFILE_FIELDS = ["apiUrl", "apiKey", "model", "temperature", "requestTimeoutSeconds", "streamMode"];
 
 // 运行时状态控制
 let isBackfilling = false;
@@ -784,10 +785,7 @@ function sanitizeApiProfiles(value) {
         seenIds.add(id);
         const profile = { id, name };
         for (const field of API_PROFILE_FIELDS) {
-            profile[field] = field === "useJsonMode"
-                ? raw[field] !== false
-                : field === "apiTransport" ? apiTransport(raw[field])
-                : field === "streamMode"
+            profile[field] = field === "streamMode"
                 ? (raw[field] === "stream" ? "stream" : "non_stream")
                 : field === "apiUrl" || field === "apiKey"
                 ? String(raw[field] ?? "").slice(0, 2000)
@@ -836,7 +834,8 @@ function getSettings() {
     s.activeApiProfileId = String(s.activeApiProfileId || "").slice(0, 200);
     s.apiUrl = String(s.apiUrl || "").slice(0, 2000);
     s.apiKey = String(s.apiKey || "").slice(0, 2000);
-    s.apiTransport = apiTransport(s.apiTransport);
+    delete s.apiTransport;
+    delete s.useJsonMode;
     s.model = String(s.model || "").slice(0, 200);
     s.temperature = s.temperature === "" ? "" : normalizeTemperature(s.temperature);
     s.embeddingApiUrl = String(s.embeddingApiUrl || "").slice(0, 2000);
@@ -944,34 +943,27 @@ function applyApiProfileToForm(profile) {
     const bindings = {
         apiUrl: "tiandao_api_url",
         apiKey: "tiandao_api_key",
-        apiTransport: "tiandao_api_transport",
         model: "tiandao_model",
         temperature: "tiandao_temp",
         requestTimeoutSeconds: "tiandao_request_timeout",
         streamMode: "tiandao_stream_mode",
-        useJsonMode: "tiandao_use_json_mode",
     };
     for (const [field, id] of Object.entries(bindings)) {
         const el = document.getElementById(id);
-        if (!el) continue;
         const value = field === "streamMode"
             ? (profile[field] === "stream" ? "stream" : "non_stream")
-            : field === "apiTransport" ? apiTransport(profile[field])
-            : (profile[field] ?? (field === "useJsonMode" ? true : ""));
+            : (profile[field] ?? "");
         settings[field] = value;
-        if (field === "useJsonMode") {
-            el.checked = Boolean(value);
-        } else {
-            el.value = value;
-        }
+        if (el) el.value = value;
     }
     settings.activeApiProfileId = profile.id;
     invalidateSummaryModelLookup();
+    invalidateSummaryApiTest();
     saveSettings();
     const nameInput = document.getElementById("tiandao_api_profile_name");
     if (nameInput) nameInput.value = profile.name;
     refreshApiProfileSelect(profile.id);
-    updateStatusBar(`✅ 已切换到 API 配置「${profile.name}」；模型列表已清空，请重新拉取`);
+    updateStatusBar(`✅ 已切换到 API 配置「${profile.name}」；可直接使用已填模型，也可重新拉取列表`);
 }
 
 function loadSelectedApiProfile() {
@@ -1003,11 +995,7 @@ function saveCurrentApiProfile() {
         name,
     };
     for (const field of API_PROFILE_FIELDS) {
-        profile[field] = field === "useJsonMode"
-            ? settings.useJsonMode !== false
-            : field === "streamMode"
-            ? (settings.streamMode === "stream" ? "stream" : "non_stream")
-            : (settings[field] ?? "");
+        profile[field] = settings[field] ?? "";
     }
     if (existingIndex >= 0) {
         profiles[existingIndex] = profile;
@@ -3850,6 +3838,7 @@ let widgetLauncher;
 let ledgerOverview, characterArchive, characterEditors;
 let activeModelMenu = null;
 let invalidateSummaryModelLookup = () => {};
+let invalidateSummaryApiTest = () => {};
 const MOBILE_WIDGET_MEDIA = "(max-width: 600px)";
 
 function isMobileWidgetViewport() {
@@ -4065,70 +4054,69 @@ function setFetchedModelNames(names) {
     updateModelToggle("tiandao_model_toggle_btn", fetchedModelNames.length > 0);
 }
 
-// Only read-only model discovery can switch routes. Never replay a completion
-// on a second route after a network failure: the first one may already be billed.
-async function lookupModels({ baseUrl, apiKey, transport }, signal, isCurrent) {
-    const headers = apiKey ? { Authorization: 'Bearer ' + apiKey } : {};
-    const bases = /^https?:\/\/[^/?#]+$/iu.test(baseUrl) ? [baseUrl, baseUrl + '/v1'] : [baseUrl];
-    const routes = transport === 'auto' ? ['direct', 'tavern'] : [transport];
-    const failures = [];
-    for (const route of routes) {
-        const host = route === 'tavern';
-        const label = host ? '酒馆后端' : '浏览器直连';
-        for (const base of bases) {
-            if (!isCurrent()) return;
-            const request = host ? tavernRequest(base, apiKey, null, getSTContext())
-                : { url: apiEndpoint(base, 'models'), options: { method: 'GET', headers } };
-            if (!request) {
-                failures.push('酒馆后端不可用或地址含查询参数');
-                break;
-            }
-            if (failures.length) updateStatusBar('⏳ ' + failures.at(-1) + '，正在尝试' + label + (base !== baseUrl ? ' /v1' : '') + '…');
-            const timeout = !host && transport === 'auto' && getSTContext().getRequestHeaders ? 8000 : 30_000;
-            let response, data;
-            try {
-                response = await fetchWithTimeout(request.url, request.options, timeout, signal);
-                if (!isCurrent()) return;
-                if (response.ok) {
-                    const raw = await readResponseText(response, timeout, signal);
-                    if (!isCurrent()) return;
-                    data = JSON.parse(raw);
-                }
-            } catch (error) {
-                if (!isCurrent()) return;
-                if (error?.name === 'SyntaxError') {
-                    failures.push(label + '未返回有效 JSON');
-                    continue;
-                }
-                failures.push(label + (error?.code === 'REQUEST_TIMEOUT' || error?.code === 'RESPONSE_TIMEOUT'
-                    ? '超时' : '失败'));
-                break;
-            }
-            if (!response.ok) {
-                const reason = label + ' HTTP ' + response.status;
-                if (response.status === 401) throw Error(reason + '，认证失败，请检查 Key');
-                if (response.status === 429) throw Error(reason + '，请求过于频繁，请稍后重试');
-                failures.push(reason);
-                if ([404, 405].includes(response.status)) continue;
-                break;
-            }
-            if (data?.error) {
-                failures.push(label + '未能获取模型');
-                continue;
-            }
-            const raw = Array.isArray(data?.data) ? data.data : Array.isArray(data?.models) ? data.models
-                : Array.isArray(data) ? data : null;
-            if (!raw) {
-                failures.push(label + '未返回模型列表');
-                continue;
-            }
-            const names = raw.slice(0, MAX_FETCHED_MODELS).map(item =>
-                typeof item === 'string' ? item : (item?.id || item?.name || '')).filter(name => typeof name === 'string' && name.trim());
-            if (!names.length && base !== bases.at(-1)) continue;
-            return { names, base, route, label };
-        }
+// The host can be between chats during a reload. Check before locking either button.
+function captureApiChat() {
+    const readChat = () => {
+        try { return getChatKey(); } catch { return null; }
+    };
+    const chat = readChat();
+    if (chat === null) {
+        updateStatusBar("酒馆后端不可用，请等待聊天加载完成后重试", true);
+        return null;
     }
-    throw Error([...new Set(failures)].join('，') + '。请核对地址、Key 和渠道的 /models 接口。');
+    return () => readChat() === chat;
+}
+
+// 只有拉取列表时可以为裸域名尝试 /v1，生成请求始终使用已填地址。
+async function lookupModels({ baseUrl, apiKey }, signal, isCurrent) {
+    const bases = /^https?:\/\/[^/?#]+$/iu.test(baseUrl) ? [baseUrl, baseUrl + '/v1'] : [baseUrl];
+    const timeout = 30_000;
+    for (const base of bases) {
+        if (!isCurrent()) return;
+        const request = tavernRequest(base, apiKey);
+        const canTryV1 = base !== bases.at(-1);
+        if (base !== baseUrl) updateStatusBar('⏳ 未取得模型列表，正在通过酒馆后端尝试 /v1…');
+        let response, raw;
+        try {
+            response = await fetchWithTimeout(request.url, request.options, timeout, signal);
+            if (isCurrent() && response.ok) raw = await readResponseText(response, timeout, signal);
+            else response.body?.cancel?.()?.catch(() => {});
+        } catch (error) {
+            if (!isCurrent()) return;
+            const timedOut = error?.code === 'REQUEST_TIMEOUT' || error?.code === 'RESPONSE_TIMEOUT';
+            throw Error(timedOut ? '酒馆后端请求超时，请检查连接' : '酒馆后端请求失败，请检查连接');
+        }
+        if (!isCurrent()) return;
+        if (!response.ok) {
+            if (canTryV1 && [404, 405].includes(response.status)) continue;
+            const reason = '酒馆后端 HTTP ' + response.status;
+            if (response.status === 401) throw Error(reason + '，认证失败，请检查 Key');
+            if (response.status === 429) throw Error(reason + '，请求过于频繁，请稍后重试');
+            throw Error(reason + '，请检查酒馆连接与 API 地址');
+        }
+        let data;
+        try {
+            data = JSON.parse(raw);
+        } catch {
+            if (canTryV1) continue;
+            throw Error('酒馆后端未返回有效 JSON，请核对 API 地址');
+        }
+        // 酒馆可能把上游 /models 的 404 等错误统一包装成 HTTP 200 和 error: true。
+        if (data?.error) {
+            if (canTryV1 && data.error === true && !data.message && !data.status && !data.code) continue;
+            throw Error('酒馆后端未能获取模型，请核对地址、Key 和渠道的 /models 接口');
+        }
+        const list = Array.isArray(data?.data) ? data.data : Array.isArray(data?.models) ? data.models
+            : Array.isArray(data) ? data : null;
+        if (!list) {
+            if (canTryV1) continue;
+            throw Error('酒馆后端未返回模型列表，请核对渠道的 /models 接口');
+        }
+        const names = list.slice(0, MAX_FETCHED_MODELS).map(item =>
+            typeof item === 'string' ? item : (item?.id || item?.name || '')).filter(name => typeof name === 'string' && name.trim());
+        if (!names.length && canTryV1) continue;
+        return { names, base };
+    }
 }
 
 function isEmbeddingModelName(name) {
@@ -4182,19 +4170,17 @@ function setFetchedEmbeddingModelNames(names) {
     refreshEmbeddingModelOptions();
 }
 
-function bindModelLookup({ buttonId, urlId, keyId, kind, missing, applyNames, transportId, urlSetting }) {
+function bindModelLookup({ buttonId, urlId, keyId, kind, missing, applyNames, urlSetting }) {
     const button = document.getElementById(buttonId);
     const urlInput = document.getElementById(urlId);
     const keyInput = document.getElementById(keyId);
-    const transportInput = transportId && document.getElementById(transportId);
     if (!button || !urlInput || !keyInput) return () => {};
 
     const readCredentials = () => ({
         baseUrl: urlInput.value.trim().replace(/^(https?:\/\/[^/?#]+)\/+$/iu, '$1'),
         apiKey: keyInput.value.trim(),
-        transport: apiTransport(transportInput?.value),
     });
-    const sameCredentials = (a, b) => a.baseUrl === b.baseUrl && a.apiKey === b.apiKey && a.transport === b.transport;
+    const sameCredentials = (a, b) => a.baseUrl === b.baseUrl && a.apiKey === b.apiKey;
     let credentials = readCredentials();
     let active = null;
     const setBusy = busy => button.setAttribute("aria-disabled", String(busy));
@@ -4209,7 +4195,7 @@ function bindModelLookup({ buttonId, urlId, keyId, kind, missing, applyNames, tr
     const checkCredentials = () => {
         if (!sameCredentials(credentials, readCredentials())) invalidate();
     };
-    for (const input of [urlInput, keyInput, transportInput].filter(Boolean)) {
+    for (const input of [urlInput, keyInput]) {
         // 在输入时立即失效，不等待设置的防抖保存。
         input.addEventListener("input", checkCredentials);
         input.addEventListener("change", checkCredentials);
@@ -4217,6 +4203,8 @@ function bindModelLookup({ buttonId, urlId, keyId, kind, missing, applyNames, tr
 
     button.addEventListener("click", async () => {
         if (active) return;
+        const sameChat = captureApiChat();
+        if (!sameChat) return;
         checkCredentials();
         flushSettingInputs();
         const snapshot = readCredentials();
@@ -4226,9 +4214,8 @@ function bindModelLookup({ buttonId, urlId, keyId, kind, missing, applyNames, tr
             return;
         }
         const request = new AbortController();
-        const chatKey = getChatKey();
         const isCurrent = () => active === request && !request.signal.aborted
-            && isCurrentChat(chatKey) && sameCredentials(snapshot, readCredentials());
+            && sameChat() && sameCredentials(snapshot, readCredentials());
         active = request;
         setBusy(true);
         try {
@@ -4237,21 +4224,14 @@ function bindModelLookup({ buttonId, urlId, keyId, kind, missing, applyNames, tr
             if (!isCurrent() || !result) return;
             const { count, note = "" } = applyNames(result.names);
             if (count) {
-                const changes = [];
-                if (result.base !== snapshot.baseUrl) {
+                const completedBase = result.base !== snapshot.baseUrl;
+                if (completedBase) {
                     getSettings()[urlSetting] = urlInput.value = result.base;
-                    changes.push('已补全 /v1');
-                }
-                if (transportInput && result.route === 'tavern' && snapshot.transport === 'auto') {
-                    getSettings().apiTransport = transportInput.value = 'tavern';
-                    changes.push('总结已切换到酒馆后端');
-                }
-                if (changes.length) {
                     credentials = readCredentials();
                     saveSettings();
                 }
                 // 异步结果不弹出菜单、不改变当前键盘焦点。
-                updateStatusBar(`✅ ${result.label}已拉取 ${count} 个${kind}${changes.map(text => '，' + text).join('')}，可用模型栏右侧按钮选择${note}`);
+                updateStatusBar(`✅ 酒馆后端已拉取 ${count} 个${kind}${completedBase ? '，已补全 /v1' : ''}，可用模型栏右侧按钮选择${note}`);
             } else {
                 updateStatusBar(`⚠️ 渠道未返回模型列表，请手动输入${kind}名称`, true);
             }
@@ -4272,7 +4252,6 @@ function bindModelLookups() {
         buttonId: "tiandao_fetch_models_btn",
         urlId: "tiandao_api_url",
         keyId: "tiandao_api_key",
-        transportId: "tiandao_api_transport",
         urlSetting: "apiUrl",
         kind: "模型",
         missing: "❌ 请先填写 API 地址 (Base URL)",
@@ -7788,32 +7767,35 @@ function bindApiTest() {
     if (!button) return;
     const label = button.querySelector("span");
     const idleLabel = label?.textContent;
-    const requestFields = ["tiandao_api_url", "tiandao_api_key", "tiandao_api_transport", "tiandao_model", "tiandao_temp", "tiandao_stream_mode"];
+    const requestFields = ["tiandao_api_url", "tiandao_api_key", "tiandao_model", "tiandao_temp", "tiandao_stream_mode"];
     const readInputs = () => requestFields.map(id => document.getElementById(id)?.value.trim());
-    let inFlight = false;
+    let active = null;
+    invalidateSummaryApiTest = () => active?.abort();
     button.addEventListener("click", async () => {
-        if (inFlight) return;
-        inFlight = true;
+        if (active) return;
+        const sameChat = captureApiChat();
+        if (!sameChat) return;
+        const request = new AbortController();
+        active = request;
         // 保留键盘焦点，同时拒绝本次请求结束前的再次激活。
         button.setAttribute("aria-disabled", "true");
         if (label) label.textContent = "正在测试连通性…";
-        const chatKey = getChatKey();
         const inputs = readInputs();
-        const isCurrent = () => isCurrentChat(chatKey) && readInputs().every((value, i) => value === inputs[i]);
+        const isCurrent = () => !request.signal.aborted && sameChat() && readInputs().every((value, i) => value === inputs[i]);
         try {
             flushSettingInputs();
             updateStatusBar("⏳ 正在测试独立 API 连接…");
             const result = await callIndependentLLM(
                 { ...getSettings() },
                 [{ role: "user", content: "请仅回复“连接成功”四个字。" }],
-                { jsonMode: false, timeoutMs: 120_000 },
+                { signal: request.signal, timeoutMs: 120_000 },
             );
-            if (!result?.trim()) throw Error('渠道未返回模型回复，请检查模型名称和连接方式');
+            if (!result?.trim()) throw Error('渠道未返回模型回复，请检查模型名称和 API 地址');
             if (isCurrent()) updateStatusBar(`✅ API 测试通过！模型回复: ${result.slice(0, 30)}`);
         } catch (error) {
             if (isCurrent()) updateStatusBar(`❌ API 连接失败: ${error.message}`, true);
         } finally {
-            inFlight = false;
+            active = null;
             button.removeAttribute("aria-disabled");
             if (label) label.textContent = idleLabel;
         }
@@ -8036,7 +8018,6 @@ function bindSettingsUI() {
         syncFontScalePreview();
         fontScaleInput.addEventListener("input", () => syncFontScalePreview());
     }
-    bindCheck("tiandao_use_json_mode", "useJsonMode");
     bindCheck("tiandao_include_native_hidden", "includeNativeHidden", () => {
         invalidateActiveSummaryWork("隐藏楼层轮次规则已变更");
         syncHiddenMessagesState();
@@ -8066,7 +8047,6 @@ function bindSettingsUI() {
 
     bindInput("tiandao_api_url", "apiUrl");
     bindInput("tiandao_api_key", "apiKey");
-    bindInput("tiandao_api_transport", "apiTransport");
     bindInput("tiandao_model", "model");
     bindInput("tiandao_temp", "temperature", true);
     bindInput("tiandao_request_timeout", "requestTimeoutSeconds", true);

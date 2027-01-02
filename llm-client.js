@@ -15,7 +15,6 @@ export const NON_RETRYABLE_COMPLETION_CODES = new Set([
     "API_ERROR_RESPONSE",
 ]);
 
-const jsonModeUnsupported = new Set();
 const streamUnsupported = new Set();
 
 export const diagnostics = {
@@ -50,8 +49,8 @@ export function throwIfAborted(signal) {
     if (signal?.aborted) throw createAbortError();
 }
 
-// Use the same path for discovery, the connectivity test and actual requests.
-// Preserve provider subpaths and query parameters, even on full endpoint URLs.
+// Preserve provider subpaths. Only the independent embeddings endpoint can
+// reattach query parameters after appending the resource name.
 function apiBase(input) {
     const url = String(input || '').trim().split('#', 1)[0];
     const query = url.indexOf('?');
@@ -65,24 +64,34 @@ export function apiEndpoint(input, resource) {
     return base + '/' + resource + query;
 }
 
-export function apiTransport(value) {
-    return value === 'tavern' || value === 'direct' ? value : 'auto';
+function tavernConnectionError(message) {
+    return Object.assign(new Error(message), { code: 'TAVERN_CONNECTION' });
 }
 
 // Use ST's own OpenAI-compatible routes. A nonempty reverse_proxy makes ST
 // use this request's key instead of the host's configured chat credentials.
-export function tavernRequest(input, key, completion, context = globalThis.SillyTavern?.getContext?.()) {
+export function tavernRequest(input, key, completion) {
     const { base, query } = apiBase(input);
-    if (typeof context?.getRequestHeaders !== 'function' || !/^https?:\/\//iu.test(base) || query) return null;
+    if (query) throw tavernConnectionError('酒馆后端不支持带查询参数的 API 地址，请填写不含 ? 参数的 Base URL');
     let url;
-    try { url = new URL(base); } catch { return null; }
-    if (url.username || url.password) return null;
-    const headers = context.getRequestHeaders();
-    if (!headers) return null;
+    try { url = new URL(base); } catch { /* 统一提示，不回显可能含凭据的地址 */ }
+    if (!url || !/^https?:\/\/[^/]/iu.test(base) || /[\s\\]/u.test(base) || url.username || url.password) {
+        throw tavernConnectionError('请填写有效的 HTTP 或 HTTPS API 地址，地址中不能包含用户名或密码');
+    }
+    let context;
+    try { context = globalThis.SillyTavern?.getContext?.(); } catch { /* 宿主尚未就绪 */ }
+    if (!context) throw tavernConnectionError('酒馆后端不可用，请在 SillyTavern 中打开溯微并刷新页面');
+    let headers;
+    try {
+        headers = context.getRequestHeaders();
+        if (!headers || new Headers(headers).keys().next().done) throw new Error();
+    } catch {
+        throw tavernConnectionError('无法取得酒馆请求头，请刷新酒馆页面后重试');
+    }
     const body = { ...completion, chat_completion_source: 'openai', reverse_proxy: base, proxy_password: key };
     return {
         url: '/api/backends/chat-completions/' + (completion ? 'generate' : 'status'),
-        options: { method: 'POST', headers, body: JSON.stringify(body), redirect: 'error' },
+        options: { method: 'POST', headers, body: JSON.stringify(body), mode: 'same-origin', redirect: 'error' },
     };
 }
 
@@ -315,14 +324,14 @@ function getErrorProbeText(text) {
     const raw = String(text || "");
     try {
         const data = JSON.parse(raw);
+        if (typeof data === "string") return data;
         const candidate = data?.error?.message
             || (typeof data?.error === "string" ? data.error : "")
             || data?.message
             || data?.detail
             || "";
-        if (typeof candidate === "string" && candidate.trim()) {
-            return candidate;
-        }
+        // An echoed request is neither an error message nor a reason to retry streaming.
+        return typeof candidate === "string" && candidate.trim() ? candidate : "酒馆后端未提供错误详情";
     } catch (_) {
         // 非 JSON 错误体直接使用原文。
     }
@@ -332,7 +341,7 @@ function getErrorProbeText(text) {
 export function maskSensitiveText(text, secret = "") {
     let masked = String(text || "");
     const rawSecret = String(secret || "").trim();
-    if (rawSecret.length >= 4) {
+    if (rawSecret) {
         const replacement = rawSecret.length > 8
             ? `${rawSecret.slice(0, 3)}...${rawSecret.slice(-2)}`
             : "***";
@@ -367,17 +376,12 @@ const OUTPUT_BLOCKED_REASONS = new Set([
     "blocked",
     "sensitive",
 ]);
-const FEATURE_REJECTION_PATTERN = "(?:unsupported|not\\s+support(?:ed)?|does\\s+not\\s+support|invalid|unknown|unavailable|not\\s+allowed|disabled|not\\s+enabled)";
-const FORMAT_FEATURE_PATTERN = "(?:response[_ -]?format|json[_ -]?object|structured\\s+output|json\\s+(?:mode|format|output))";
-const STREAM_FEATURE_PATTERN = "(?:^|[^a-z])(?:stream(?:ing)?|sse|stream[ _]mode)(?:[^a-z0-9_-]|$)";
-const FORMAT_REJECTION_RE = new RegExp(
-    `${FORMAT_FEATURE_PATTERN}[\\s\\S]{0,80}${FEATURE_REJECTION_PATTERN}`
-    + `|${FEATURE_REJECTION_PATTERN}[\\s\\S]{0,40}${FORMAT_FEATURE_PATTERN}`,
-    "i",
-);
+// Match the rejected parameter itself. A model name or an unrelated invalid
+// field in a request that happens to mention streaming must not trigger a replay.
+const STREAM_FEATURE = String.raw`(?<![\w-])(?:stream(?:ing)?|sse|stream[ _]mode)(?![\w-])`;
+const REJECTION = String.raw`\b(?:unsupported|not\s+support(?:ed)?|does\s+not\s+support|invalid|unknown|unavailable|not\s+allowed|disabled|not\s+enabled)\b`;
 const STREAM_REJECTION_RE = new RegExp(
-    `${STREAM_FEATURE_PATTERN}[\\s\\S]{0,80}${FEATURE_REJECTION_PATTERN}`
-    + `|${FEATURE_REJECTION_PATTERN}[\\s\\S]{0,40}${STREAM_FEATURE_PATTERN}`,
+    String.raw`${STREAM_FEATURE}["']?\s*:?\s*(?:is\s+)?${REJECTION}|${REJECTION}\s+(?:(?:parameter|argument|field|option)\s*:?\s*)?["']?${STREAM_FEATURE}`,
     "i",
 );
 
@@ -473,13 +477,16 @@ function assertCompletionResponseSize(text) {
     }
 }
 
-function discardResponseBody(response) {
-    try {
-        const cancellation = response?.body?.cancel?.();
-        cancellation?.catch?.(() => {});
-    } catch (_) {
-        // 响应体已读完或已锁定时忽略。
-    }
+// ST may wrap an upstream refusal in HTTP 200, including on a stream.
+function throwForApiError(data, secret) {
+    if (!data?.error) return;
+    const detail = typeof data.error === 'string' ? data.error : data.error.message || data.message;
+    const message = typeof detail === 'string' && detail.trim() ? detail : '渠道拒绝请求，请检查地址、Key 和模型';
+    const error = new Error('独立 API 请求失败，' + maskSensitiveText(message, secret).slice(0, 200));
+    error.code = 'API_ERROR_RESPONSE';
+    const status = Number(data.error.status ?? data.error.code);
+    if (Number.isFinite(status)) error.status = status;
+    throw error;
 }
 
 /**
@@ -554,22 +561,7 @@ async function readStreamingChatCompletion(response, timeoutMs, externalSignal, 
             return;
         }
         if (!data || typeof data !== "object") return;
-        if (data.error) {
-            const rawError = data.error;
-            let message = typeof rawError === "string" ? rawError : rawError?.message;
-            if (!message) {
-                try {
-                    message = JSON.stringify(rawError);
-                } catch (_) {
-                    message = "未知错误";
-                }
-            }
-            message = maskSensitiveText(message, secret).slice(0, 300);
-            const error = new Error(`独立 API 流式请求失败: ${message}`);
-            const status = Number(rawError.status ?? rawError.code);
-            if (Number.isFinite(status)) error.status = status;
-            throw error;
-        }
+        throwForApiError(data, secret);
         if (data.usage) state.usage = data.usage;
         const choice = data.choices?.[0];
         if (!choice) return;
@@ -797,9 +789,9 @@ async function readStreamingChatCompletion(response, timeoutMs, externalSignal, 
                 "RESPONSE_TIMEOUT",
             );
         }
-        if (error?.code || error?.status) throw error;
+        if (NON_RETRYABLE_COMPLETION_CODES.has(error?.code)) throw error;
         throw createStreamError(
-            `流式响应读取中断：${String(error?.message || error)}`,
+            `流式响应读取中断：${maskSensitiveText(error?.message || error, secret)}`,
             "STREAM_INCOMPLETE",
         );
     } finally {
@@ -836,6 +828,19 @@ export async function callIndependentLLM(settings, messages, options = {}) {
     }
 }
 
+// A lost response does not mean the provider cancelled generation.
+async function readCompletionText(response, timeoutMs, signal) {
+    try {
+        const text = await readResponseText(response, timeoutMs, signal);
+        throwIfAborted(signal);
+        return text;
+    } catch (error) {
+        if (signal?.aborted || error?.name === "AbortError") throw createAbortError();
+        if (NON_RETRYABLE_COMPLETION_CODES.has(error?.code)) throw error;
+        throw tavernConnectionError("酒馆后端响应读取中断，请确认渠道处理结果后再试");
+    }
+}
+
 async function performIndependentLLM(settings, messages, options = {}) {
     const signal = options.signal || null;
     throwIfAborted(signal);
@@ -847,117 +852,50 @@ async function performIndependentLLM(settings, messages, options = {}) {
         throw new Error("未配置独立总结 API Key");
     }
 
-    const endpoint = apiEndpoint(baseUrl, 'chat/completions');
-    const viaTavern = settings.apiTransport === 'tavern';
-
     const modelName = (settings.model || "").trim();
     if (!modelName) {
         throw new Error("请在悬浮窗【溯微设置】中填写或选择总结模型 (Model)");
     }
     const requestTimeoutMs = numOr(options.timeoutMs, resolveLlmRequestTimeoutMs(settings));
 
-    const body = {
-        model: modelName,
-        messages: messages,
-        temperature: normalizeTemperature(settings.temperature),
-    };
-    const capabilityKey = `${viaTavern ? 'tavern' : 'direct'}|${endpoint}|${modelName}`;
-    const jsonModeRequested = options.jsonMode === undefined
-        ? settings.useJsonMode !== false
-        : Boolean(options.jsonMode);
-    // ST's OpenAI route constructs its own payload and does not pass response_format through.
-    let useJsonMode = !viaTavern && jsonModeRequested && !jsonModeUnsupported.has(capabilityKey);
+    const key = settings.apiKey.trim();
+    const capabilityKey = JSON.stringify([apiBase(baseUrl).base, modelName]);
     let useStreaming = (options.stream === undefined
-        ? String(settings.streamMode || "non_stream") === "stream"
-        : Boolean(options.stream))
-        && !streamUnsupported.has(capabilityKey);
+        ? settings.streamMode === "stream"
+        : Boolean(options.stream)) && !streamUnsupported.has(capabilityKey);
 
-    const buildRequestBody = () => {
-        const payload = { ...body };
-        if (useJsonMode) payload.response_format = { type: "json_object" };
-        if (useStreaming) payload.stream = true;
-        return payload;
-    };
-
-    const requestOptions = {
-        method: "POST",
-        headers: {
-            "Content-Type": "application/json",
-            "Authorization": `Bearer ${settings.apiKey.trim()}`,
-        },
-    };
-    const sendRequest = () => {
-        const payload = buildRequestBody();
-        if (viaTavern) {
-            const request = tavernRequest(baseUrl, settings.apiKey.trim(), payload);
-            if (!request) {
-                const error = new Error('酒馆后端不可用或地址含查询参数，请检查 API 地址或切换到浏览器直连');
-                error.code = 'TAVERN_CONNECTION';
-                throw error;
-            }
-            diagnostics.requests++;
-            return fetchWithTimeout(request.url, request.options, requestTimeoutMs, signal);
-        }
+    let response;
+    while (true) {
+        const request = tavernRequest(baseUrl, key, {
+            model: modelName,
+            messages,
+            temperature: normalizeTemperature(settings.temperature),
+            stream: useStreaming || undefined,
+        });
         diagnostics.requests++;
-        return fetchWithTimeout(endpoint, {
-            ...requestOptions,
-            body: JSON.stringify(payload),
-        }, requestTimeoutMs, signal);
-    };
-
-    let response = await sendRequest();
-
-    // 部分 OpenAI 兼容渠道不支持 response_format 或 stream；只有错误正文明确指向
-    // 对应参数时才回退，避免模型名错误、鉴权失败或上下文超限被重复请求并重复计费。
-    // 每个被拒绝的能力最多触发一轮降级，允许先去掉 JSON 模式、再去掉流式。
-    let capabilityRetries = 0;
-    while (!response.ok
-        && [400, 422].includes(response.status)
-        && (useJsonMode || useStreaming)
-        && capabilityRetries < 2) {
-        let probeText = "";
         try {
-            const probe = typeof response.clone === "function" ? response.clone() : null;
-            if (probe) {
-                probeText = await readResponseText(probe, requestTimeoutMs, signal);
-                assertCompletionResponseSize(probeText);
-            }
+            response = await fetchWithTimeout(request.url, request.options, requestTimeoutMs, signal);
         } catch (error) {
-            if (signal?.aborted || error?.name === "AbortError") throw createAbortError();
-            if (NON_RETRYABLE_COMPLETION_CODES.has(error?.code)) throw error;
-            // 探测失败时保留原错误，交给下面的统一错误处理。
+            if (error?.name === 'AbortError' || NON_RETRYABLE_COMPLETION_CODES.has(error?.code)) throw error;
+            // The server may already be generating. Never repeat an uncertain paid request.
+            throw tavernConnectionError('酒馆后端连接失败，' + maskSensitiveText(error?.message || error, key).slice(0, 160));
         }
-        const featureProbeText = getErrorProbeText(probeText);
-        const formatRejected = useJsonMode && FORMAT_REJECTION_RE.test(featureProbeText);
-        const streamRejected = useStreaming && STREAM_REJECTION_RE.test(featureProbeText);
-        if (!formatRejected && !streamRejected) break;
-        if (formatRejected) {
-            jsonModeUnsupported.add(capabilityKey);
-            useJsonMode = false;
-        }
-        if (streamRejected) {
+        throwIfAborted(signal);
+        if (response.ok) break;
+
+        const text = await readCompletionText(response, requestTimeoutMs, signal);
+        const detail = getErrorProbeText(text);
+        // Only an explicit rejection of streaming permits one ordinary request on the same route.
+        if (useStreaming && [400, 422].includes(response.status) && STREAM_REJECTION_RE.test(detail)) {
             streamUnsupported.add(capabilityKey);
             useStreaming = false;
-        }
-        discardResponseBody(response);
-        response = await sendRequest();
-        capabilityRetries++;
-    }
-
-    if (!response.ok) {
-        let errText = "";
-        try {
-            errText = await readResponseText(response, requestTimeoutMs, signal);
-            assertCompletionResponseSize(errText);
-        } catch (error) {
-            if (signal?.aborted || error?.name === "AbortError") throw createAbortError();
-            if (NON_RETRYABLE_COMPLETION_CODES.has(error?.code)) throw error;
+            continue;
         }
         const error = new Error(
-            `独立 API 请求失败 (${response.status}): `
-            + `${maskSensitiveText(errText, settings.apiKey).slice(0, 200)}`,
+            `独立 API 请求失败 (${response.status}): ${maskSensitiveText(detail, key).slice(0, 200)}`,
         );
         error.status = response.status;
+        if ([408, 502, 504].includes(response.status)) error.code = "TAVERN_CONNECTION";
         error.retryAfterMs = parseRetryAfterMs(response);
         throw error;
     }
@@ -971,25 +909,18 @@ async function performIndependentLLM(settings, messages, options = {}) {
             response,
             requestTimeoutMs,
             signal,
-            settings.apiKey,
+            key,
         );
     }
     if (!result) {
-        const responseText = await readResponseText(response, requestTimeoutMs, signal);
-        assertCompletionResponseSize(responseText);
+        const responseText = await readCompletionText(response, requestTimeoutMs, signal);
         let data = null;
         try {
             data = JSON.parse(responseText);
         } catch (_) {
-            throw new Error("独立 API 返回了无法解析的响应体");
+            throw tavernConnectionError("酒馆后端返回了无法解析的响应体，请检查渠道和地址");
         }
-        // ST can wrap an upstream refusal in an HTTP 200 response.
-        if (data?.error) {
-            const message = typeof data.error === 'string' ? data.error : data.error.message;
-            const error = new Error('独立 API 请求失败，' + maskSensitiveText(message || '渠道拒绝请求，请检查地址、Key 和模型', settings.apiKey).slice(0, 160));
-            error.code = 'API_ERROR_RESPONSE';
-            throw error;
-        }
+        throwForApiError(data, key);
         result = getCompletionResult(data);
     }
 

@@ -1,3 +1,4 @@
+import "./fixtures/tavern-host.mjs";
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { DEFAULT_SETTINGS, createEmptyMemoryData, backfillExistingChatHistory, buildRoundMessageIndex,
@@ -6,10 +7,12 @@ import { buildChatHistoryReplacement } from '../history-builder.js';
 import { createPromptTextReader } from '../host-prompt.js';
 
 const settings = { ...DEFAULT_SETTINGS, apiUrl: 'https://example.invalid/v1', apiKey: 'test-key', model: 'mock',
-    useJsonMode: false, summaryRetryCount: 0, mergeChunkSize: 20, enableRetrieval: false };
+    summaryRetryCount: 0, mergeChunkSize: 20, enableRetrieval: false };
 const pair = round => [{ is_user: true, mes: 'Player ' + round }, { is_user: false, mes: 'Reply ' + round }];
 function mockSummary(t, prompts = []) {
-    return t.mock.method(globalThis, 'fetch', async (_url, options) => {
+    return t.mock.method(globalThis, 'fetch', async (url, options) => {
+        assert.equal(url, '/api/backends/chat-completions/generate');
+        assert.equal(options.method, 'POST');
         prompts.push(JSON.parse(options.body));
         return new Response(JSON.stringify({ choices: [{ message: { content: JSON.stringify({
             l0_summary: 'The guard received the key, scene ' + prompts.length + '.', keywords: ['key'], stateLedger: {},

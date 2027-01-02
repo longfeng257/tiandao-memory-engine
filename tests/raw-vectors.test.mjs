@@ -53,6 +53,25 @@ function legacyRawSignature(text) {
     return `${text.length}:${(hash >>> 0).toString(36)}`;
 }
 
+test('single and batch vectors preserve a provider subpath and query outside the chat backend', async t => {
+    const { settings } = fixture('direct');
+    settings.apiTransport = 'tavern';
+    settings.embeddingApiUrl = 'https://example.invalid/channel/v1/embeddings/?region=east#ignored';
+    const requests = mockVectors(t);
+    assert.deepEqual(await getEmbeddingVector(settings, '单条'), [1, 0]);
+    assert.deepEqual(await getEmbeddingVectors(settings, ['甲', '乙']), [[1, 0], [1, 0]]);
+    assert.equal(requests.mock.callCount(), 2);
+    for (const { arguments: [url, options] } of requests.mock.calls) {
+        assert.equal(url, 'https://example.invalid/channel/v1/embeddings?region=east');
+        assert.equal(options.method, 'POST');
+        assert.equal(options.headers['X-Test-Host'], undefined);
+        const payload = JSON.parse(options.body);
+        assert.equal(payload.model, settings.embeddingModel);
+        assert.equal(payload.chat_completion_source, undefined);
+        assert.equal(payload.messages, undefined);
+    }
+});
+
 test('raw indexes isolate services with the same model and preserve their opaque scope on reload', async t => {
     const { settings, memory, chat } = fixture('service-a');
     const mock = mockVectors(t);

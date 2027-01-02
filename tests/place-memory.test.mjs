@@ -1,3 +1,4 @@
+import "./fixtures/tavern-host.mjs";
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { buildPlaceAtlas, recallPlaces, normalizePlaceNotes, placeArchiveHints, placeHistory, formatPlaceHit } from '../place-memory.js';

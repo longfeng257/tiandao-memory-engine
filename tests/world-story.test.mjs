@@ -1,3 +1,4 @@
+import "./fixtures/tavern-host.mjs";
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { normalizeWorldNotes, worldStoryRecords, currentWorldThreads, worldStoryHints, worldProgressForPrompt } from '../world-story.js';

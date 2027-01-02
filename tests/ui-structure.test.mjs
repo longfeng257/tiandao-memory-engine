@@ -182,9 +182,11 @@ test("story range exposes fill, view and rebuild modes plus recovery entry", () 
     assert.match(styleSource, /\.tiandao-story-range-mode/);
 });
 
-test("API controls expose retry and JSON mode without an output token cap", () => {
+test("API controls expose retries and streaming without an output token cap", () => {
     assert.match(indexSource, /id="tiandao_summary_retry"/);
-    assert.match(indexSource, /id="tiandao_use_json_mode"/);
+    assert.doesNotMatch(indexSource, /tiandao_use_json_mode/);
+    assert.doesNotMatch(engineSource, /\buseJsonMode\b/);
+    assert.doesNotMatch(llmClientSource, /\bresponse_format\b/);
     assert.match(indexSource, /id="tiandao_request_timeout"/);
     assert.match(indexSource, /bindInput\("tiandao_request_timeout", "requestTimeoutSeconds", true\)/);
     assert.match(indexSource, /id="tiandao_stream_mode"/);
@@ -378,10 +380,11 @@ test("manual ledger edits are stamped into the latest L0 state storage", () => {
 });
 
 test("model lists normalize full endpoint URLs and the launcher uses native keyboard activation", () => {
-    assert.match(indexSource, /apiEndpoint\(base, 'models'\)/);
-    assert.match(indexSource, /id="tiandao_api_transport"/);
-    assert.match(indexSource, /bindInput\("tiandao_api_transport", "apiTransport"\)/);
-    assert.match(indexSource, /API_PROFILE_FIELDS = \[[^\]]*apiTransport/);
+    assert.match(indexSource, /tavernRequest\(base,/);
+    assert.doesNotMatch(indexSource, /tiandao_api_transport|自动（拉取时检测）/);
+    assert.doesNotMatch(indexSource, /API_PROFILE_FIELDS = \[[^\]]*(?:apiTransport|useJsonMode)/);
+    assert.doesNotMatch(engineSource + llmClientSource, /\bapiTransport\b/);
+    assert.match(indexSource, /模型列表、测试和总结均由酒馆后端转发/);
     assert.match(indexSource, /<button type="button" id="tiandao_widget_pill"[^>]*aria-haspopup="dialog"/);
     assert.doesNotMatch(indexSource, /pill\.addEventListener\("keydown"/);
     assert.match(indexSource, /pill\.addEventListener\("click", \(\) => setWidgetExpanded\(true\)\)/);
@@ -557,7 +560,7 @@ test("switching API profiles cancels pending lookups and clears stale model opti
     assert.ok(start >= 0 && end > start, "model lookup invalidation must be defined");
     assert.match(indexSource.slice(start, end), /request\?\.abort\(\)/);
     assert.match(indexSource.slice(start, end), /applyNames\(\[\]\)/);
-    assert.match(indexSource, /模型列表已清空，请重新拉取/);
+    assert.match(indexSource, /可直接使用已填模型/);
 });
 
 test("todo save failure restores the previous completion state", () => {

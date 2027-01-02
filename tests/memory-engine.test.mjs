@@ -1,3 +1,4 @@
+import "./fixtures/tavern-host.mjs";
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
@@ -2670,32 +2671,33 @@ test("large character ledgers keep player and recent entries", () => {
     assert.equal(data.stateLedger.characters.角色0, undefined);
 });
 
-test("JSON mode falls back once when a provider rejects response_format", async () => {
-    const bodies = [];
-    globalThis.fetch = async (_url, options = {}) => {
-        const body = JSON.parse(options.body || "{}");
-        bodies.push(body);
-        if (bodies.length === 1) {
-            return new Response("response_format unsupported", { status: 400 });
-        }
-        return new Response(JSON.stringify({ choices: [{ message: { content: "连接成功" } }] }), {
-            status: 200,
-            headers: { "Content-Type": "application/json" },
-        });
-    };
-    const reply = await callIndependentLLM(
-        { ...SETTINGS, useJsonMode: true },
-        [{ role: "user", content: "测试" }],
-    );
-    assert.equal(reply, "连接成功");
-    assert.equal(bodies.length, 2);
-    assert.equal(bodies[0].response_format.type, "json_object");
-    assert.equal(bodies[1].response_format, undefined);
-    assert.equal(bodies[0].max_tokens, undefined);
-    assert.equal(bodies[1].max_tokens, undefined);
+test("manual text generation uses only the host route for all legacy profiles", async t => {
+    const calls = [];
+    t.mock.method(globalThis, "fetch", async (url, options) => {
+        calls.push({ url, options, body: JSON.parse(options.body) });
+        return Response.json({ choices: [{ message: { content: "连接成功" } }] });
+    });
+    const messages = [{ role: "user", content: "测试" }];
+    for (const legacy of [{}, { apiTransport: "auto" }, { apiTransport: "direct" }, { apiTransport: "tavern" }]) {
+        const settings = Object.freeze({ ...SETTINGS, ...legacy, useJsonMode: true, temperature: 0 });
+        const reply = await callIndependentLLM(settings, messages);
+        assert.equal(reply, "连接成功");
+        const { url, options, body } = calls.at(-1);
+        assert.equal(url, "/api/backends/chat-completions/generate");
+        assert.equal(options.method, "POST");
+        assert.equal(options.mode, "same-origin");
+        assert.equal(options.redirect, "error");
+        assert.equal(body.chat_completion_source, "openai");
+        assert.equal(body.model, settings.model);
+        assert.equal(body.temperature, 0);
+        assert.deepEqual(body.messages, messages);
+        assert.equal(body.response_format, undefined);
+        assert.equal(body.max_tokens, undefined);
+    }
+    assert.equal(calls.length, 4);
 });
 
-test("JSON mode does not retry unrelated 400 errors", async () => {
+test("ordinary requests do not retry unrelated 400 errors", async () => {
     let calls = 0;
     globalThis.fetch = async () => {
         calls++;
@@ -2711,24 +2713,20 @@ test("JSON mode does not retry unrelated 400 errors", async () => {
     assert.equal(calls, 1);
 });
 
-test("aborting during the JSON fallback probe still surfaces AbortError", async () => {
+test("stopping while reading a stream rejection does not send an ordinary retry", async t => {
     const controller = new AbortController();
-    const makeResponse = () => ({
-        ok: false,
-        status: 400,
-        headers: { get: () => null },
-        body: { cancel: () => Promise.resolve() },
-        text: () => new Promise(() => {}),
-        clone: () => makeResponse(),
-    });
-    globalThis.fetch = async () => makeResponse();
-    const request = callIndependentLLM(
-        { ...SETTINGS, useJsonMode: true },
-        [{ role: "user", content: "测试" }],
+    const request = t.mock.method(globalThis, "fetch", async () => ({
+        ok: false, status: 422,
+        text: async () => {
+            controller.abort();
+            return "stream is not supported";
+        },
+    }));
+    await assert.rejects(callIndependentLLM(
+        { ...SETTINGS, model: "cancel-rejection", streamMode: "stream" }, [],
         { signal: controller.signal },
-    );
-    setTimeout(() => controller.abort(), 5);
-    await assert.rejects(request, error => error?.name === "AbortError");
+    ), { name: "AbortError" });
+    assert.equal(request.mock.callCount(), 1);
 });
 
 test("stopping while reading an API error body still surfaces AbortError", async () => {
@@ -2741,7 +2739,7 @@ test("stopping while reading an API error body still surfaces AbortError", async
         text: () => new Promise(() => {}),
     });
     const request = callIndependentLLM(
-        { ...SETTINGS, useJsonMode: false },
+        SETTINGS,
         [{ role: "user", content: "测试" }],
         { signal: controller.signal },
     );
@@ -2784,7 +2782,7 @@ test("rate limit responses expose Retry-After to the retry loop", async () => {
         headers: { "Retry-After": "2" },
     });
     await assert.rejects(
-        () => callIndependentLLM({ ...SETTINGS, useJsonMode: false }, [{ role: "user", content: "测试" }]),
+        () => callIndependentLLM(SETTINGS, [{ role: "user", content: "测试" }]),
         error => error.status === 429 && error.retryAfterMs === 2000,
     );
 });
@@ -2803,7 +2801,7 @@ test("truncated model output is reported instead of parsed as a valid response",
 
     await assert.rejects(
         () => callIndependentLLM(
-            { ...SETTINGS, useJsonMode: false },
+            SETTINGS,
             [{ role: "user", content: "测试" }],
         ),
         error => error.code === "OUTPUT_TRUNCATED"
@@ -2821,7 +2819,7 @@ test("finish reason variants and provider-specific fields are recognized", async
     });
     await assert.rejects(
         () => callIndependentLLM(
-            { ...SETTINGS, useJsonMode: false },
+            SETTINGS,
             [{ role: "user", content: "测试" }],
         ),
         error => error.code === "OUTPUT_TRUNCATED"
@@ -2842,7 +2840,7 @@ test("blocked provider responses are surfaced without retrying", async () => {
     });
     await assert.rejects(
         () => callIndependentLLM(
-            { ...SETTINGS, useJsonMode: false },
+            SETTINGS,
             [{ role: "user", content: "测试" }],
         ),
         error => error.code === "OUTPUT_BLOCKED"
@@ -2864,7 +2862,7 @@ test("streaming chat completions concatenate SSE deltas and metadata", async () 
     };
 
     const result = await callIndependentLLM(
-        { ...SETTINGS, model: "stream-model-a", useJsonMode: false, streamMode: "stream" },
+        { ...SETTINGS, model: "stream-model-a", streamMode: "stream" },
         [{ role: "user", content: "测试" }],
         { returnMetadata: true },
     );
@@ -2886,7 +2884,7 @@ test("streaming chat completions support multi-line SSE data", async () => {
     ]);
 
     const reply = await callIndependentLLM(
-        { ...SETTINGS, model: "stream-model-multiline", useJsonMode: false, streamMode: "stream" },
+        { ...SETTINGS, model: "stream-model-multiline", streamMode: "stream" },
         [{ role: "user", content: "测试" }],
     );
 
@@ -2906,7 +2904,7 @@ test("non-stream mode omits the stream flag", async () => {
     };
 
     const reply = await callIndependentLLM(
-        { ...SETTINGS, model: "nonstream-model", useJsonMode: false, streamMode: "non_stream" },
+        { ...SETTINGS, model: "nonstream-model", streamMode: "non_stream" },
         [{ role: "user", content: "测试" }],
     );
 
@@ -2927,7 +2925,7 @@ test("streaming mode accepts a provider that ignores the stream flag", async () 
     };
 
     const reply = await callIndependentLLM(
-        { ...SETTINGS, model: "stream-model-json", useJsonMode: false, streamMode: "stream" },
+        { ...SETTINGS, model: "stream-model-json", streamMode: "stream" },
         [{ role: "user", content: "测试" }],
     );
 
@@ -2952,7 +2950,7 @@ test("streaming mode falls back to non-stream when the provider rejects stream",
     };
 
     const reply = await callIndependentLLM(
-        { ...SETTINGS, model: "stream-model-reject", useJsonMode: false, streamMode: "stream" },
+        { ...SETTINGS, model: "stream-model-reject", streamMode: "stream" },
         [{ role: "user", content: "测试" }],
     );
 
@@ -2979,7 +2977,7 @@ test("stream rejection detection recognizes stream_mode spelling", async () => {
     };
 
     const reply = await callIndependentLLM(
-        { ...SETTINGS, model: "stream-model-underscore", useJsonMode: false, streamMode: "stream" },
+        { ...SETTINGS, model: "stream-model-underscore", streamMode: "stream" },
         [{ role: "user", content: "测试" }],
     );
 
@@ -2989,7 +2987,7 @@ test("stream rejection detection recognizes stream_mode spelling", async () => {
     assert.equal(bodies[1].stream, undefined);
 });
 
-test("streaming mode removes rejected JSON and stream features in one retry", async () => {
+test("explicit streaming rejection permits one ordinary retry on the same host", async () => {
     const bodies = [];
     globalThis.fetch = async (_url, options = {}) => {
         const body = JSON.parse(options.body || "{}");
@@ -3001,7 +2999,7 @@ test("streaming mode removes rejected JSON and stream features in one retry", as
             );
         }
         return new Response(JSON.stringify({
-            choices: [{ message: { content: "双回退成功" }, finish_reason: "stop" }],
+            choices: [{ message: { content: "普通请求成功" }, finish_reason: "stop" }],
         }), {
             status: 200,
             headers: { "Content-Type": "application/json" },
@@ -3013,10 +3011,10 @@ test("streaming mode removes rejected JSON and stream features in one retry", as
         [{ role: "user", content: "测试" }],
     );
 
-    assert.equal(reply, "双回退成功");
+    assert.equal(reply, "普通请求成功");
     assert.equal(bodies.length, 2);
     assert.equal(bodies[0].stream, true);
-    assert.equal(bodies[0].response_format.type, "json_object");
+    assert.equal(bodies[0].response_format, undefined);
     assert.equal(bodies[1].stream, undefined);
     assert.equal(bodies[1].response_format, undefined);
 });
@@ -3036,6 +3034,14 @@ test("unrelated unsupported 400 errors do not trigger feature fallback", async (
         error => error.status === 400,
     );
     assert.equal(calls, 1);
+});
+
+test("mentioning streaming alongside a different invalid field is not an explicit rejection", async t => {
+    const request = t.mock.method(globalThis, "fetch", async () =>
+        Response.json({ error: { message: "Invalid model name for stream mode" } }, { status: 422 }));
+    await assert.rejects(callIndependentLLM({ ...SETTINGS, model: "bad-model", streamMode: "stream" }, []),
+        { status: 422 });
+    assert.equal(request.mock.callCount(), 1);
 });
 
 test("error bodies echoing request features do not trigger fallback", async () => {
@@ -3079,7 +3085,7 @@ test("streaming responses apply the idle timeout", async () => {
     try {
         await assert.rejects(
             () => callIndependentLLM(
-                { ...SETTINGS, model: "stream-model-timeout", useJsonMode: false, streamMode: "stream" },
+                { ...SETTINGS, model: "stream-model-timeout", streamMode: "stream" },
                 [{ role: "user", content: "测试" }],
                 { timeoutMs: 100 },
             ),
@@ -3105,7 +3111,7 @@ test("streaming responses can be stopped by the shared abort signal", async () =
     const controller = new AbortController();
     try {
         const request = callIndependentLLM(
-            { ...SETTINGS, model: "stream-model-stop", useJsonMode: false, streamMode: "stream" },
+            { ...SETTINGS, model: "stream-model-stop", streamMode: "stream" },
             [{ role: "user", content: "测试" }],
             { signal: controller.signal, timeoutMs: 0 },
         );
@@ -3125,7 +3131,7 @@ test("streaming only reasoning content is reported clearly", async () => {
     try {
         await assert.rejects(
             () => callIndependentLLM(
-                { ...SETTINGS, model: "stream-model-reasoning", useJsonMode: false, streamMode: "stream" },
+                { ...SETTINGS, model: "stream-model-reasoning", streamMode: "stream" },
                 [{ role: "user", content: "测试" }],
             ),
             error => error.code === "EMPTY_STREAM_CONTENT"
@@ -3144,7 +3150,7 @@ test("streaming malformed data is reported as a parse error", async () => {
     try {
         await assert.rejects(
             () => callIndependentLLM(
-                { ...SETTINGS, model: "stream-model-malformed", useJsonMode: false, streamMode: "stream" },
+                { ...SETTINGS, model: "stream-model-malformed", streamMode: "stream" },
                 [{ role: "user", content: "测试" }],
             ),
             error => error.code === "STREAM_PARSE_ERROR" && /无法解析/.test(error.message),
@@ -3163,7 +3169,7 @@ test("streaming responses are capped to prevent unbounded memory use", async () 
     try {
         await assert.rejects(
             () => callIndependentLLM(
-                { ...SETTINGS, model: "stream-model-too-large", useJsonMode: false, streamMode: "stream" },
+                { ...SETTINGS, model: "stream-model-too-large", streamMode: "stream" },
                 [{ role: "user", content: "测试" }],
             ),
             error => error.code === "RESPONSE_TOO_LARGE",
@@ -3210,7 +3216,7 @@ test("callIndependentLLM honors a zero timeout for a slow response", async () =>
     };
     try {
         const reply = await callIndependentLLM(
-            { ...SETTINGS, useJsonMode: false, requestTimeoutSeconds: 0 },
+            { ...SETTINGS, requestTimeoutSeconds: 0 },
             [{ role: "user", content: "测试" }],
         );
         assert.equal(reply, "慢响应成功");
@@ -3241,6 +3247,46 @@ test("embedding vectors are capped and validated", async () => {
     } finally {
         globalThis.fetch = originalFetch;
     }
+});
+
+for (const [scenario, makeResponse, code] of [
+    ["request disconnected", () => { throw new TypeError("offline fixture-value"); }, "TAVERN_CONNECTION"],
+    ["response disconnected", () => ({ ok: true, text: async () => { throw new Error("offline fixture-value"); } }), "TAVERN_CONNECTION"],
+    ["error body disconnected", () => ({ ok: false, status: 500, text: async () => { throw new Error("offline fixture-value"); } }), "TAVERN_CONNECTION"],
+    ["request timeout response", () => new Response(null, { status: 408 }), "TAVERN_CONNECTION"],
+    ["unreadable envelope", () => new Response("<html>fixture-value</html>"), "TAVERN_CONNECTION"],
+    ["gateway failure", () => new Response("backend unavailable", { status: 502 }), "TAVERN_CONNECTION"],
+    ["gateway timeout", () => new Response("backend timeout", { status: 504 }), "TAVERN_CONNECTION"],
+    ["wrapped refusal", () => Response.json({ error: true, choices: [{ message: { content: "ignored" } }] }), "API_ERROR_RESPONSE"],
+    ["wrapped message", () => Response.json({ error: { message: "denied fixture-value" } }), "API_ERROR_RESPONSE"],
+    ["stream error", () => new Response('data: {"error":{"message":"denied fixture-value"}}\n\n',
+        { headers: { "Content-Type": "text/event-stream" } }), "API_ERROR_RESPONSE"],
+    ["stream disconnected", () => new Response(new ReadableStream({
+        start(controller) { controller.error(Object.assign(new Error("offline fixture-value"), { code: "ECONNRESET" })); },
+    }), { headers: { "Content-Type": "text/event-stream" } }), "STREAM_INCOMPLETE"],
+]) {
+    test("summary does not replay a host failure or save partial output: " + scenario, async t => {
+        const memory = createEmptyMemoryData();
+        const request = t.mock.method(globalThis, "fetch", async () => makeResponse());
+        await assert.rejects(summarizeSingleTurn(
+            { ...SETTINGS, apiKey: "fixture-value", apiTransport: "direct", summaryRetryCount: 1 },
+            memory, {
+                roundNumber: 1, startMessageId: 0, endMessageId: 1, shouldCommit: () => true,
+                dialogueText: "旅人在城门口停下。",
+            },
+        ), error => error.code === code && !error.message.includes("fixture-value"));
+        assert.equal(request.mock.callCount(), 1);
+        assert.equal(request.mock.calls[0].arguments[0], "/api/backends/chat-completions/generate");
+        assert.equal(memory.archivePool.length, 0);
+    });
+}
+
+test("an error echoing the request without a message cannot trigger a second generation", async t => {
+    const request = t.mock.method(globalThis, "fetch", async () =>
+        Response.json({ error: true, request: { model: "invalid", stream: true, data: "do-not-echo" } }, { status: 400 }));
+    await assert.rejects(callIndependentLLM({ ...SETTINGS, model: "echo-test", streamMode: "stream" }, []),
+        error => error.status === 400 && !error.message.includes("do-not-echo"));
+    assert.equal(request.mock.callCount(), 1);
 });
 
 test("timeout errors are not retried to avoid duplicate billing", async () => {
@@ -3399,7 +3445,7 @@ test("error response body timeouts stay timeouts instead of becoming retryable H
     try {
         await assert.rejects(
             () => callIndependentLLM(
-                { ...SETTINGS, useJsonMode: false },
+                SETTINGS,
                 [{ role: "user", content: "测试" }],
                 { timeoutMs: 100 },
             ),
@@ -3534,41 +3580,16 @@ test("omitting a todo preserves pending and completed agreements", () => {
     assert.equal(completed.find(todo => todo.id === "todo_gate").completedBy, "model");
 });
 
-test("stream and JSON capabilities can be downgraded in consecutive retries", async () => {
-    const bodies = [];
-    globalThis.fetch = async (_url, options = {}) => {
-        bodies.push(JSON.parse(options.body || "{}"));
-        if (bodies.length === 1) {
-            return new Response("response_format unsupported", { status: 400 });
-        }
-        if (bodies.length === 2) {
-            return new Response("stream is not supported", { status: 400 });
-        }
-        return new Response(JSON.stringify({
-            choices: [{ message: { content: "第三次成功" } }],
-        }), {
-            status: 200,
-            headers: { "Content-Type": "application/json" },
-        });
-    };
-
-    const reply = await callIndependentLLM(
-        {
-            ...SETTINGS,
-            model: "consecutive-downgrade-model",
-            useJsonMode: true,
-            streamMode: "stream",
-        },
-        [{ role: "user", content: "测试" }],
-    );
-    assert.equal(reply, "第三次成功");
-    assert.equal(bodies.length, 3);
-    assert.equal(bodies[0].response_format.type, "json_object");
-    assert.equal(bodies[0].stream, true);
-    assert.equal(bodies[1].response_format, undefined);
-    assert.equal(bodies[1].stream, true);
-    assert.equal(bodies[2].response_format, undefined);
-    assert.equal(bodies[2].stream, undefined);
+test("a format error alone never replays a streaming request", async t => {
+    const request = t.mock.method(globalThis, "fetch", async () =>
+        new Response("response_format unsupported", { status: 400 }));
+    await assert.rejects(callIndependentLLM(
+        { ...SETTINGS, model: "no-format-fallback", useJsonMode: true, streamMode: "stream" }, [],
+    ), { status: 400 });
+    assert.equal(request.mock.callCount(), 1);
+    const body = JSON.parse(request.mock.calls[0].arguments[1].body);
+    assert.equal(body.stream, true);
+    assert.equal(body.response_format, undefined);
 });
 
 test("import normalization drops unknown fields and bounds snapshots and vectors", () => {

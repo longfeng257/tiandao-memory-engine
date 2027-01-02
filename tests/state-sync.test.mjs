@@ -1,3 +1,4 @@
+import "./fixtures/tavern-host.mjs";
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createEmptyMemoryData, normalizeMemoryData, applyStateChanges, ensureLiveStateStorage,
@@ -502,6 +503,7 @@ test('local optional archive errors never repeat a paid catch-up or discard vali
     assert.equal(bad.ledger.time, '午后');
     assert.equal(bad.archiveSource, null);
     assert.equal(requests.mock.callCount(), 2);
+    for (const call of requests.mock.calls) assert.equal(call.arguments[0], '/api/backends/chat-completions/generate');
 });
 
 test('combined L0 uses only the missing round as archive evidence even when the whole summary is sent', async t => {
