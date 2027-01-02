@@ -1,5 +1,6 @@
 import { characterNameIndex } from './character-memory.js';
-import { normalizeDetails } from './character-details.js';
+import { characterDetailKey as signature, normalizeDetailId, normalizeDetails, normalizeHiddenExperienceIds } from './character-details.js';
+import { stableArchiveId } from './archive-events.js';
 
 // Legacy L0 rows are read-only compatibility data. New experiences live with
 // the owner in stateLedger, including when narrative extraction is disabled.
@@ -109,16 +110,24 @@ function legacyExperience(event) {
 
 // Read the same rows in the summary, detail panel and timeline. An ambiguous
 // spelling cannot assign an old entry to a new person of the same name.
-export function characterExperiences(info = {}, archive = [], name, characters = {}) {
+export function characterExperiences(info = {}, archive = [], name, characters = {}, { legacyIds } = {}) {
     const rows = new Map(), seen = new Map();
     const names = characterNameIndex(characters);
     const owns = row => (row.ownerEntityId ?? names.get(fold(row.name))) === name;
-    const signature = row => JSON.stringify([row.time || '', row.place || '', compact(row.body)]);
+    // Generated legacy IDs and old narrative topics can exceed the ledger's ID rules.
+    const legacyId = id => normalizeDetailId(id) || stableArchiveId('legacy', id);
     function insert(row) {
         const previous = rows.get(row.id);
         if (previous) seen.delete(signature(previous));
         const key = signature(row);
-        if (seen.has(key)) rows.delete(seen.get(key));
+        if (seen.has(key)) {
+            const duplicate = seen.get(key);
+            rows.delete(duplicate);
+            if (legacyIds?.has(duplicate)) {
+                legacyIds.set(row.id, [...(legacyIds.get(row.id) || []), ...legacyIds.get(duplicate)]);
+                legacyIds.delete(duplicate);
+            }
+        }
         rows.set(row.id, row);
         seen.set(key, row.id);
     }
@@ -131,7 +140,7 @@ export function characterExperiences(info = {}, archive = [], name, characters =
             if (!owns(event)) continue;
             const body = legacyExperience(event);
             if (!body) continue;
-            insert({ id: event.id || 'legacy:' + (entry.id ?? sourceRound) + ':' + index, body,
+            insert({ id: event.id || legacyId('legacy:' + (entry.id ?? sourceRound) + ':' + index), body,
                 sourceRound: event.offset === undefined ? sourceRound : range[0] + event.offset,
                 ...(event.time ? { time: event.time } : {}), ...(event.place ? { place: event.place } : {}) });
         }
@@ -141,10 +150,17 @@ export function characterExperiences(info = {}, archive = [], name, characters =
             const body = legacyExperience({ name: note.name, category: '经历', body: note.state });
             if (!body) continue;
             const place = Array.isArray(note.places) ? note.places.filter(item => validText(item, 200)).join('、') : '';
-            insert({ id: note.topic, body, sourceRound, ...(validText(note.occurredAt, 100) ? { time: note.occurredAt } : {}),
+            insert({ id: legacyId(note.topic), body, sourceRound, ...(validText(note.occurredAt, 100) ? { time: note.occurredAt } : {}),
                 ...(place ? { place } : {}) });
         }
     }
+    // Apply corrections after folding older versions so removing the latest
+    // entry cannot reveal its predecessor. Keep the source summaries intact.
+    for (const id of normalizeHiddenExperienceIds(info.hiddenExperienceIds)) {
+        const row = rows.get(id);
+        if (row) { seen.delete(signature(row)); rows.delete(id); }
+    }
+    if (legacyIds) for (const id of rows.keys()) legacyIds.set(id, [id]);
     for (const row of normalizeDetails(info.experiences)) insert(row);
     return [...rows.values()].sort((a, b) => (a.sourceRound || 0) - (b.sourceRound || 0));
 }

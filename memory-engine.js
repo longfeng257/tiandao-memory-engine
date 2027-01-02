@@ -1,6 +1,7 @@
 import { normalizeFarHistory, trimFarHistoryFromRound, invalidateFarHistoryRange, mapFarHistoryAfterDeletion, chooseFarHistorySegmentBaseline, buildFarHistoryCommit } from './far-history.js';
 import { compareStoryTime, parseStoryTime, storyTimeMentions } from './story-clock.js';
 import { normalizeStatusStory, rebaseStatusStory, syncCharacterStatus, roleplayVariables } from './character-status-sync.js';
+import { characterDetailKey, characterDetailValue } from './character-details.js';
 import { characterExperiences, normalizeCharacterEvents } from './character-events.js';
 export { characterStatusHistory } from './character-status-sync.js';
 import { buildEvidenceView, publicEvidenceText } from './evidence-view.js';
@@ -75,7 +76,7 @@ export {
 
 import { CHARACTER_CONTINUITY_RULES, normalizeCharacterMemory, normalizeGrowth, normalizeGrowthRemovals, mergeGrowth, formatGrowthRecall, shouldTrackCharacter, formatCharacterGrowth, rebaseGrowthStorage, isGenericCharacterAlias, characterDisplayName, characterNameIndex, characterKnowledge, mergeCharacterDetails } from "./character-memory.js";
 export { formatCharacterGrowth, formatGrowthTimeline, characterDisplayName } from "./character-memory.js";
-import { normalizeTodoList, pruneExpiredCompletedTodos, mergeTodoList, applyTodoChanges, isTodoActive, isTodoKnown, isTodoInvolved, isTodoOverdue, validateTodo, expireTodosByStoryTime, filterDeletedTodos, normalizeDeletedTodos, todoForViewer, sameTodoPlan } from './todo-memory.js';
+import { normalizeTodoList, pruneExpiredCompletedTodos, mergeTodoList, applyTodoChanges, isTodoActive, isTodoKnown, isTodoInvolved, isTodoOverdue, validateTodo, expireTodosByStoryTime, filterDeletedTodos, normalizeDeletedTodos, todoForViewer, sameTodoPlan, describeTodo } from './todo-memory.js';
 export { normalizeTodoList, pruneExpiredCompletedTodos, mergeTodoList, isTodoActive, isTodoKnown, isTodoInvolved };
 import { normalizeStateVariables, normalizeVariableAtPath, MAX_VARIABLE_OPERATIONS } from './state-variables.js';
 export { normalizeStateVariables, mergeStateVariables, stateVariableRows } from './state-variables.js';
@@ -832,6 +833,7 @@ function statusSources(turn) {
 function extractionLedger(ledger, settings) {
     const characters = Object.fromEntries(Object.entries(ledger.characters || {}).map(([name, info]) => {
         const record = { ...info };
+        delete record.hiddenExperienceIds;
         const knowledge = characterKnowledge(info);
         if (knowledge.length) record.knowledge = knowledge;
         if (settings.relationshipMemory === false) {
@@ -2689,7 +2691,7 @@ function sanitizeBoundedJsonValue(value, depth = 0, path = []) {
     if (Array.isArray(value)) {
         // Item and accumulated growth arrays can exceed the per-command limit in saved deltas.
         if (path.length === 3 && path[0] === "characters") {
-            if (['experiences', 'knowledge', 'statusVariablePaths'].includes(path[2])) {
+            if (['experiences', 'knowledge', 'hiddenExperienceIds', 'statusVariablePaths'].includes(path[2])) {
                 return value.map(item => sanitizeBoundedJsonValue(item, depth + 1, [...path, '[]']));
             }
             if (path[2] === "growth") return normalizeGrowth(value);
@@ -3553,11 +3555,19 @@ function resolveTodoPeople(items, characters) {
         if (!isPlainObject(item)) return item;
         const todo = { ...item };
         if (todo.ownerId) todo.ownerId = resolve(todo.ownerId);
-        for (const field of ['participantIds', 'awareIds', 'statusAwareIds', 'planAwareIds']) {
+        for (const field of ['participantIds', 'counterpartyIds', 'awareIds', 'statusAwareIds', 'planAwareIds']) {
             if (Array.isArray(todo[field])) todo[field] = [...new Set(todo[field].map(resolve))];
         }
         if (isPlainObject(todo.viewerPlans)) {
-            todo.viewerPlans = Object.fromEntries(Object.entries(todo.viewerPlans).map(([id, plan]) => [resolve(id), plan]));
+            todo.viewerPlans = Object.fromEntries(Object.entries(todo.viewerPlans).map(([id, plan]) => {
+                if (!isPlainObject(plan)) return [resolve(id), plan];
+                const snapshot = { ...plan };
+                if (plan.ownerId) snapshot.ownerId = resolve(plan.ownerId);
+                for (const field of ['participantIds', 'counterpartyIds']) {
+                    if (Array.isArray(plan[field])) snapshot[field] = [...new Set(plan[field].map(resolve))];
+                }
+                return [resolve(id), snapshot];
+            }));
         }
         return todo;
     });
@@ -3656,7 +3666,7 @@ function mergeCharacterRecord(previousName, oldInfo, incoming, incomingName, rou
     const addressingRound = addressing !== (oldInfo?.addressing || '') ? seenRound : numOr(oldInfo?.addressingRound, 0);
     const characterMemory = {
         ...normalizeCharacterMemory({ ...oldInfo, ...incoming, variables: undefined, statusVariablePaths: undefined,
-            experiences: undefined, knowledge: undefined, growth: undefined }),
+            experiences: undefined, knowledge: undefined, growth: undefined, hiddenExperienceIds: oldInfo?.hiddenExperienceIds }),
         ...mergeCharacterDetails(oldInfo || {}, incoming || {}, roundNumber, characters, options),
     };
     const enabled = entry => options.relationshipMemory !== false || entry.dimension !== 'relationship';
@@ -4701,10 +4711,11 @@ function matchesCharacterTopic(text, tokens) {
 function personalRecall(info, name, chars, time, options, tokens, identityJson) {
     const current = numOr(options.currentRound, numOr(options.snapshotRound, 0));
     const seen = new Set(), lines = [];
-    const add = (row, label) => {
-        if ((current && row.sourceRound > current) || compareStoryTime(row.time, time) === 'after') return;
+    const add = (raw, label) => {
+        const row = characterDetailValue(raw);
+        if (!row.body || (current && row.sourceRound > current) || compareStoryTime(row.time, time) === 'after') return;
         const stamp = [row.time, row.place].filter(Boolean).join(' · ');
-        const key = row.body.replace(/[。.!！\s]+$/u, '');
+        const key = label + characterDetailKey(row);
         if (seen.has(key)) return;
         if (options.contextText && row.sourceRound && current > row.sourceRound + 2
             && !matchesCharacterTopic(stamp + ' ' + row.body, tokens)
@@ -4834,13 +4845,15 @@ export function buildInjectedMemoryPrompt(
             if (todo.permanent && !matchesCharacterTopic(todo.text, tokens)) return [];
             return [todo];
         });
-    const displayPerson = key => key === owner ? characterDisplayName(key, chars[key]) : key;
+    // 用账本键区分同名双方，也不向另一方透露尚未得知的真名。
+    const displayPerson = key => {
+        const name = key === owner ? characterDisplayName(key, chars[key]) : key;
+        return name === key ? name : name + '（' + key + '）';
+    };
     const todoLines = activeTodos.length > 0
         ? activeTodos.map(todo => {
-            const details = [todo.ownerId ? '主责：' + displayPerson(todo.ownerId) : '归属待定'];
-            if (todo.participantIds?.length) details.push('参与：' + todo.participantIds.map(displayPerson).join('、'));
+            const details = [describeTodo(todo, '', displayPerson).summary];
             for (const id of viewers) if (!isTodoInvolved(todo, id)) details.push(displayPerson(id) + '仅知情，不参与');
-            if (todo.counterparty) details.push('约定对象：' + todo.counterparty);
             if (todo.time) details.push('时间：' + todo.time);
             if (todo.permanent) details.push('永久约定');
             else {
@@ -5051,7 +5064,7 @@ export function buildNarrativeStoryView(memoryData) {
 
     const activeTodos = normalizeTodoList(ledger.todosAndPromises).filter(isTodoActive);
     if (activeTodos.length > 0) {
-        lines.push(`📌 待办与约定事项：\n${activeTodos.map(todo => "  • 【" + (todo.ownerId || "归属待定") + "】" + todo.text).join("\n")}\n`);
+        lines.push(`📌 待办与约定事项：\n${activeTodos.map(todo => "  • 【" + describeTodo(todo).summary + "】" + todo.text).join("\n")}\n`);
     }
 
     lines.push(`📜 剧情时间线脉络（按一问一答轮数）：`);

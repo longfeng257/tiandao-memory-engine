@@ -175,6 +175,7 @@ test('随总结、独立提取、正文状态块各使用同一份人物和知�
     const turn = { roundNumber: 1, startMessageId: 0, endMessageId: 1, dialogueText: '苏晚收到核账安排。', shouldCommit: () => true };
     const memory = createEmptyMemoryData();
     memory.stateLedger.characters = { 苏晚: actor({ present: true }), 林舟: actor({ present: true }) };
+    memory.stateLedger.characters.苏晚.hiddenExperienceIds = ['旧案已删'];
     memory.stateLedger.todosAndPromises = [{ id: 'check', text: '周五核账', ownerId: '林舟', participantIds: ['苏晚'],
         viewerPlans: { 苏晚: { text: '周三核账' } }, status: 'cancelled' }];
     const requests = [];
@@ -190,7 +191,7 @@ test('随总结、独立提取、正文状态块各使用同一份人物和知�
     for (const messages of requests) {
         const snapshot = messages.find(message => message.role === 'user').content;
         assert.match(snapshot, /周五核账/);
-        assert.doesNotMatch(snapshot, /viewerPlans|周三核账/);
+        assert.doesNotMatch(snapshot, /viewerPlans|周三核账|hiddenExperienceIds|旧案已删/);
     }
     const systems = requests.map(messages => messages[0].content).concat(buildStateUpdateInstruction(0, true, settings));
     for (const system of systems) {

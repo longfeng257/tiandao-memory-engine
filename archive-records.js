@@ -6,14 +6,17 @@ import { normalizeNarrativeNotes } from './narrative-memory.js';
 import { consequenceStatus, consequenceTitle, consequenceTypes } from './story-consequences.js';
 import { buildRelationshipIndex, effectiveRelationKind, normalizeRelationNotes, RELATION_KINDS, validAnniversaryDate } from './relationship-memory.js';
 import { normalizeGrowth } from './character-memory.js';
-import { editTodo, normalizeTodoList, rememberTodoDeletion, todoEditFields } from './todo-memory.js';
+import { characterDetailKey, characterDetailValue, characterKnowledge, normalizeDetails } from './character-details.js';
+import { characterExperiences } from './character-events.js';
+import { editTodo, isTodoInvolved, normalizeTodoList, rememberTodoDeletion, sameTodoView, todoEditFields, todoForViewer } from './todo-memory.js';
 import { getStateLedgerCursor, todoViewerId } from './memory-engine.js';
 import { getActiveFacts } from './long-term-memory.js';
 
 const validators = { placeNotes: normalizePlaceNotes, worldNotes: normalizeWorldNotes,
     narrativeNotes: normalizeNarrativeNotes, relationNotes: normalizeRelationNotes };
 const labels = { placeNotes: '地点', worldNotes: '支线', narrativeNotes: '脉络', relationNotes: '往来',
-    growth: '成长', todo: '待办' };
+    growth: '成长', todo: '待办', experiences: '个人经历', knowledge: '知情范围' };
+const characterDetail = field => field === 'experiences' || field === 'knowledge';
 const canonical = value => JSON.stringify(value, (_, item) => item && typeof item === 'object' && !Array.isArray(item)
     ? Object.fromEntries(Object.keys(item).sort().map(key => [key, item[key]])) : item);
 const changed = () => { throw Error('记录已变更或无法唯一定位，请刷新档案后重试'); };
@@ -36,11 +39,11 @@ function liveSources(memory) {
         ...(memory.stateSync?.entries || []).flatMap(item => item.archiveSource ? [item.archiveSource] : [])];
 }
 
-export function locateArchiveRecord(memory, scope, field, key) {
-    return locateArchiveRecords(memory, scope, field, [key])[0];
+export function locateArchiveRecord(memory, scope, field, key, todoViewer) {
+    return locateArchiveRecords(memory, scope, field, [key], todoViewer)[0];
 }
 
-function locateArchiveRecords(memory, scope, field, keys) {
+function locateArchiveRecords(memory, scope, field, keys, todoViewer) {
     const wanted = new Set(keys), matches = new Map();
     if (wanted.size !== keys.length) changed();
     function visit(record, source) {
@@ -48,12 +51,44 @@ function locateArchiveRecords(memory, scope, field, keys) {
         if (!wanted.has(key)) return;
         if (matches.has(key)) changed();
         const { note, point } = record;
-        const value = field !== 'growth' || point === 'current' ? note
+        let value = field !== 'growth' || point === 'current' ? note
             : point === 'signal' ? note.signal : note.history[point];
+        if (field === 'todo' && todoViewer) {
+            value = todoForViewer(note, todoViewer);
+            if (!isTodoInvolved(value, todoViewer) || !sameTodoView(value, note)) throw Error('该事项暂时无法从当前视角修改，请核对后再操作');
+        }
+        if (characterDetail(field)) {
+            // Keep the full identity for stale-button checks, but never put
+            // embedded source labels or quotations in the editor or confirmation.
+            value = characterDetailValue(note);
+        }
         matches.set(key, { ...record, value, source, field, label: labels[field] });
     }
     if (field === 'todo') {
         for (const note of normalizeTodoList(memory.stateLedger.todosAndPromises)) visit({ note });
+    } else if (characterDetail(field)) {
+        const { round, endMessageId } = getStateLedgerCursor(memory);
+        const characters = memory.stateLedger.characters;
+        const archive = field === 'experiences' && getArchiveReadView(memory,
+            endMessageId < 0 ? Infinity : endMessageId, { includeLegacyNarrative: true });
+        for (const [sourceId, info] of Object.entries(characters)) {
+            const legacyIds = new Map();
+            const rows = field === 'knowledge' ? characterKnowledge(info)
+                : characterExperiences(info, archive, sourceId, characters, { legacyIds });
+            const siblings = rows.filter(row => !round || !(row.sourceRound > round));
+            // Older manual edits could leave multiple ledger IDs behind one visible event.
+            const copies = new Map();
+            if (field === 'experiences') for (const item of normalizeDetails(info.experiences)) {
+                if (round && item.sourceRound > round) continue;
+                const signature = characterDetailKey(item);
+                if (!copies.has(signature)) copies.set(signature, []);
+                copies.get(signature).push(item.id);
+            }
+            for (const note of siblings) {
+                const copyIds = copies.get(characterDetailKey(note))?.filter(id => id !== note.id) || [];
+                visit({ sourceId, note, siblings, copyIds, legacyIds: legacyIds.get(note.id) });
+            }
+        }
     } else if (field === 'growth') {
         for (const [person, info] of Object.entries(memory.stateLedger.characters)) {
             for (const entry of normalizeGrowth(info.growth)) {
@@ -132,6 +167,10 @@ export function archiveEditFields({ field, value }) {
         input('stage', '进展', 0, true, value.stage, { active: '进行中', resolved: '已完成' }),
     ];
     if (field === 'growth') return [input('time', '时间', 300), input('state', '变化', 300, true), input('trigger', '契机', 300)];
+    if (characterDetail(field)) {
+        const when = field === 'experiences' ? '发生' : '获知';
+        return [input('time', when + '时间', 100), input('place', when + '地点', 200), input('body', '内容', 1000, true)];
+    }
     if (field === 'todo') return todoEditFields(value);
     return [];
 }
@@ -145,6 +184,11 @@ function editedValue(target, patch) {
         if ((required && !text) || (max && text.length > max) || /[<>\u0000-\u001f]/u.test(text)
             || (choices && !Object.hasOwn(choices, text))) throw Error(label + '格式无效，请检查内容或长度');
         next[name] = name === 'people' ? [...new Set(text.split(/[、,，]/).map(s => s.trim()).filter(Boolean))] : text;
+    }
+    if (characterDetail(field)) {
+        const clean = characterDetailValue(next);
+        if (!clean.body || !/[\p{L}\p{N}\p{S}]/u.test(clean.body)) throw Error('请填写概述，不能只保存来源或引文');
+        return clean;
     }
     if (field === 'relationNotes') {
         if (next.kind === 'anniversary' && !validAnniversaryDate(next.time)) throw Error('请填写明确的纪念日期，如 4月3日');
@@ -160,6 +204,70 @@ function editedValue(target, patch) {
     if (!Object.hasOwn(validators, field)) return next;
     const [result] = validators[field]([next], { strict: true });
     return result;
+}
+
+function mergedGrowth(info, from, to) {
+    if (!info.growth?.length) return;
+    const growth = normalizeGrowth(info.growth, { strict: true, maxEntries: Infinity });
+    let moved = false;
+    for (const entry of growth) {
+        for (const point of [entry, ...entry.history || [], entry.signal].filter(Boolean)) {
+            for (const source of [point, point.support]) {
+                if (!from.has(source?.experienceId)) continue;
+                source.experienceId = to;
+                moved = true;
+            }
+            if (point.support?.experienceId === to && point.experienceId === to) {
+                throw Error('这两条经历分别支撑同一项成长，请保留两条并核对发生时间或地点');
+            }
+        }
+    }
+    if (moved) return growth;
+}
+
+function updateCharacterDetail(memory, { sourceId, field, note, siblings, copyIds, legacyIds }, next, scope, mergeKey) {
+    const info = memory.stateLedger.characters[sourceId];
+    const rows = normalizeDetails(info[field], { strict: true }).filter(row => !copyIds.includes(row.id));
+    const index = rows.findIndex(row => row.id === note.id);
+    const keyOf = item => archiveRecordKey(scope, field, { sourceId, note: item });
+    const signature = next && characterDetailKey(next);
+    const conflicts = next ? siblings.filter(item => item.id !== note.id && characterDetailKey(item) === signature) : [];
+    if (conflicts.length > 1) throw Error('有多条相同记录，请先核对时间、地点和内容');
+    const [duplicate] = conflicts;
+    if (mergeKey !== undefined && (!duplicate || mergeKey !== keyOf(duplicate))) changed();
+    const sources = new Set([...copyIds, ...(legacyIds || []), note.id]);
+    const growth = next && field === 'experiences' && (duplicate || sources.size > 1)
+        && mergedGrowth(info, sources, duplicate?.id || note.id);
+    let updatedKey;
+    if (duplicate) {
+        updatedKey = keyOf(duplicate);
+        if (!mergeKey) {
+            const error = Error('已有相同时间、地点和内容的' + labels[field] + '记录');
+            error.duplicateKey = updatedKey;
+            throw error;
+        }
+        // Keep the original destination and its provenance. Deleting the source
+        // through the normal path also covers read-only legacy events and private views.
+        next = null;
+    }
+    const mirror = field === 'knowledge' && (note.id === 'viewTarget'
+        || (info.viewTargetVisible !== false && info.viewTarget === note.body && !rows.some(row => row.id === 'viewTarget')));
+    if (next) {
+        const [row] = normalizeDetails([next], { strict: true });
+        updatedKey = keyOf(row);
+        if (index < 0) rows.push(row);
+        else rows[index] = row;
+    } else if (index >= 0) rows.splice(index, 1);
+    if (growth) info.growth = growth;
+    if (rows.length) info[field] = rows;
+    else delete info[field];
+    if (legacyIds?.length) info.hiddenExperienceIds = [...new Set([...(info.hiddenExperienceIds || []), ...legacyIds])];
+    if (mirror) {
+        info.viewTarget = next?.body || '';
+        info.viewTargetVisible = Boolean(next);
+        info.viewSeenRound = next?.sourceRound || 0;
+    }
+    return updatedKey;
 }
 
 function updateGrowth(memory, target, next) {
@@ -201,9 +309,10 @@ function updateGrowth(memory, target, next) {
 
 // Mutate a disposable draft only. Keep both L0 representations and any overlapping
 // live copy in sync, without changing summary text, coverage, or the state cursor.
-export function changeArchiveRecord(memory, scope, field, key, patch, playerNames, historyKeys) {
+export function changeArchiveRecord(memory, scope, field, key, patch, playerNames, historyKeys, todoViewer, mergeKey) {
     if (historyKeys !== undefined && (field !== 'relationNotes' || !Array.isArray(historyKeys))) changed();
-    const [target, ...previous] = locateArchiveRecords(memory, scope, field, [key, ...(historyKeys || [])]);
+    if (mergeKey !== undefined && !characterDetail(field)) changed();
+    const [target, ...previous] = locateArchiveRecords(memory, scope, field, [key, ...(historyKeys || [])], todoViewer);
     if (historyKeys !== undefined) {
         const expected = earlierRelationKeys(memory, scope, target);
         if (expected.length !== historyKeys.length || expected.some((id, i) => id !== historyKeys[i])) changed();
@@ -217,16 +326,37 @@ export function changeArchiveRecord(memory, scope, field, key, patch, playerName
             rememberTodoDeletion(ledger, target.note, round);
             todos.splice(index, 1);
         } else {
-            todos[index] = editTodo(target.note, patch, round, name => todoViewerId(ledger.characters || {}, name), ledger.time);
+            const chars = ledger.characters || {};
+            const revised = editTodo(target.note, patch, round, name => todoViewerId(chars, name), ledger.time);
+            const roster = item => [...new Set([item.ownerId, ...(item.participantIds || []), ...(item.counterpartyIds || [])].filter(Boolean))];
+            const prior = new Set(roster(target.note));
+            const unknown = roster(revised).filter(id => !Object.hasOwn(chars, id) && !prior.has(id));
+            if (unknown.length && JSON.stringify(unknown) !== JSON.stringify(patch.confirmUnlisted)) {
+                const last = !roster(revised).some(id => Object.hasOwn(chars, id) && isTodoInvolved(revised, id));
+                const error = Error('未找到人物档案「' + unknown.join('、') + '」。请检查姓名或别名。'
+                    + (last ? '保存后这项安排将不在任何人物卡上显示，可在总览查找。' : '未建档的人暂时没有对应人物卡。'));
+                error.unlisted = unknown;
+                throw error;
+            }
+            todos[index] = revised;
         }
         ledger.todosAndPromises = todos;
+        if (patch) return archiveRecordKey(scope, field, { note: todos[index] });
         return;
     }
     const next = patch === null ? null : editedValue(target, patch);
     if (next && field === 'worldNotes' && involvesPlayer(next, worldPlayerNames(memory.stateLedger?.characters, playerNames))) {
         throw Error('支线只记录玩家未参与的场外事件，请检查人物和事件内容');
     }
-    if (field === 'growth') return updateGrowth(memory, target, next);
+    if (field === 'growth') {
+        updateGrowth(memory, target, next);
+        if (!next) return;
+        const entry = memory.stateLedger.characters[target.sourceId].growth.find(item =>
+            item.dimension === target.note.dimension && item.key === target.note.key && item.target === target.note.target);
+        if (entry) return archiveRecordKey(scope, field, { ...target, note: entry });
+        return;
+    }
+    if (characterDetail(field)) return updateCharacterDetail(memory, target, next, scope, mergeKey);
     const live = liveSources(memory);
     const pending = new Map(), deletedIds = new Set();
     if (previous.length && next && Object.hasOwn(patch, 'kind') && next.kind !== effectiveRelationKind(target.note)) {
@@ -254,7 +384,7 @@ export function changeArchiveRecord(memory, scope, field, key, patch, playerName
                 !deletedIds.has(change.id) || remainingIds.has(change.id));
         }
     }
-    if (field === 'relationNotes' && next) return archiveRecordKey(scope, field, { ...target, note: next });
+    if (next && ['relationNotes', 'worldNotes'].includes(field)) return archiveRecordKey(scope, field, { ...target, note: next });
 }
 
 function planArchiveUpdate(memory, target, patch, next, live, pending, deletedIds) {

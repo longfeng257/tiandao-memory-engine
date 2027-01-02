@@ -226,6 +226,24 @@ test('裸名歧义和拆开的转交均不生成可误选的删除行', () => {
     assert.deepEqual(review(m, [source(3, edit(person({ inventoryRemove: ['手机'] }), '手机坏了。'))]).rows, []);
 });
 
+test('整理账本时按约定双方预览方向，补全对象不自动扩散到未通知的旧版本', () => {
+    const m = fixture(), scopes = new Set(['todos']);
+    const proposal = patch => review(m, [source(3, edit({ todosAdd: [{ id: 'shared', ...patch }] },
+        '林舟答应阿宁五点回来给她做饭。'))], scopes);
+    const patch = { kind: 'promise', promiseType: 'unilateral', counterpartyIds: ['阿宁'],
+        text: '五点回来做饭', planAwareIds: ['林舟'] };
+    const { rows, warnings } = proposal(patch);
+    assert.deepEqual(warnings, []);
+    assert.match(rows[0].after, /林舟 答应 阿宁/);
+    rows[0].apply(m);
+    const request = ledgerCleanupRequest(m, scopes);
+    assert.match(request.instruction, /promiseType.*counterpartyIds/);
+    assert.deepEqual(request.context.todosAndPromises[0].counterpartyIds, ['阿宁']);
+    assert.doesNotMatch(JSON.stringify(request.context), /viewerPlans|还书/);
+    assert.equal(todoForViewer(m.stateLedger.todosAndPromises[1], '阿宁').text, '还书');
+    assert.deepEqual(proposal({ counterpartyIds: ['不存在的人'] }).rows, []);
+});
+
 test('更新共享待办期限可见，改动后保留参与者与原 ID，新增和结算互不覆盖', () => {
     const m = fixture();
     const { rows, warnings } = review(m, [source(3,

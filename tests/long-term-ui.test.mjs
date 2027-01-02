@@ -7,13 +7,14 @@ import { buildLedgerOverview } from '../ledger-overview.js';
 import { characterExperiences } from '../character-events.js';
 import { characterKnowledge } from '../character-memory.js';
 import { buildCharacterPlans } from '../character-plans.js';
-import { canCheckTodo, sameTodoPlan, setTodoCompletion, todoForViewer, todoStatus } from '../todo-memory.js';
+import { canCheckTodo, describeTodo, sameTodoView, setTodoCompletion, todoForViewer, todoStatus } from '../todo-memory.js';
 import * as characterArchiveView from '../character-archive.js';
 import * as facts from '../long-term-memory.js';
 import * as places from '../place-memory.js';
 import * as placeArchiveView from '../place-archive-view.js';
 import * as relationships from '../relationship-memory.js';
 import * as world from '../world-story.js';
+import { renderWorldEmpty } from '../world-empty.js';
 import { renderNarrativeView } from '../narrative-view.js';
 import { normalizeNarrativeNotes } from '../narrative-memory.js';
 import { paginateArchive } from '../archive-view-ui.js';
@@ -51,7 +52,7 @@ function harness(count = 2) {
     const nodes = new Map();
     const scope = vm.createContext({ ...engine, ...facts, ...places, ...relationships, ...world, ...vectors, ...history, ...recovery, ...persistence, ...roleplayContext, ...archiveIndexCache, ...archiveRecords, ...liveArchive, ...evidence, paginateArchive,
         renderNarrativeView, normalizeNarrativeNotes, buildLedgerOverview, ...characterArchiveView, characterExperiences, characterKnowledge, buildCharacterPlans,
-        canCheckTodo, sameTodoPlan, setTodoCompletion, todoForViewer, todoStatus, ...placeArchiveView,
+        canCheckTodo, describeTodo, sameTodoView, setTodoCompletion, todoForViewer, todoStatus, ...placeArchiveView,
         createSummaryTaskGate, createDebouncedTask, createPromptTextReader, isSubstantiveStoryText, AbortController, structuredClone, setTimeout, clearTimeout, console,
         document: { getElementById: id => nodes.get(id) }, window: {}, SillyTavern: { getContext: () => current },
         confirm: text => { confirmations.push(text); return true; },
@@ -153,6 +154,34 @@ test('人物目录和详情标明在途目的地与同行者，隐藏轮次，�
     assert.match(arrival, /class="sw-cast-place".*在渡口 · 同行 舟子/);
 });
 
+test('人物名录可按在场地点、离场上次位置或在途目的地找人，同行者与私下知情不参与地点匹配', () => {
+    const h = harness(), memory = h.current().chatMetadata.tiandao_memory;
+    memory.stateLedger.characters = {
+        旅人: { present: true, location: '城门', knowledge: [{ id: 'k', body: '隐秘山谷' }] },
+        舟子: { present: false, location: '旧城', aliases: ['阿舟'] },
+        甲: { present: false, location: '起点' }, 乙: { present: false, location: '起点' },
+        丙: { present: false, location: '旧城' },
+    };
+    memory.stateLedger.sceneState = { routes: [
+        { key: '甲', status: 'travel', destination: '北港', companions: ['乙'], round: 1 },
+        { key: '乙', status: 'travel', destination: '北港', companions: ['甲'], round: 1 },
+        { key: '丙', status: 'away', companions: [], round: 1 },
+    ] };
+    const page = characterQuery => h.api.buildLedgerHtml(memory, undefined, { view: 'characters', selectedOnly: true, characterQuery });
+    const ids = query => [...page(query).matchAll(/data-ledger-person="([^"]+)"/g)].map(m => m[1]);
+    assert.deepEqual(ids('城门'), ['旅人']);
+    assert.deepEqual(ids('旧城'), ['舟子']);
+    assert.deepEqual(ids('北港'), ['甲', '乙']);
+    assert.deepEqual(ids('乙'), ['乙']);
+    assert.deepEqual(ids('隐秘山谷'), []);
+    assert.deepEqual(ids('起点'), []);
+    const html = page('');
+    assert.match(html, /data-match="[^"]*阿舟[^"]*旧城"/);
+    assert.match(html, /data-match="甲 北港"/);
+    assert.match(html, /data-place="上次位置 · 旧城"/);
+    assert.equal(html.match(/data-ledger-card=/g).length, 1);
+});
+
 test('伏笔间隔可设为仅首次或按剧情日重复，输入截断到范围内并在本地保存', () => {
     const h = harness(1), events = new Map(), saved = [];
     const el = { addEventListener(type, callback) { events.set(type, callback); } };
@@ -242,6 +271,105 @@ test('人物数值保留零与布尔值，总览只列变化的子键且转义�
     assert.doesNotMatch(overview, /<img src=x>|同盟|体力/);
 });
 
+test('人物本轮变化按字段路径定位数值和关系阶段，保留零、否和旧称，不显示已移除的内容', () => {
+    const h = harness(), memory = h.current().chatMetadata.tiandao_memory;
+    const ledger = current => ({ characters: {
+        旅人: { present: true, variables: {
+            体力: current ? 0 : 40, 许可: !current, '状态 › 值': current ? 11 : 10, 状态: { 值: current ? 22 : 20 },
+            relationships: { 舟子: { 信任: current ? 68 : 54, 关系阶段: current ? '同盟' : '初识' },
+                东港医师: { 信任: 33 } },
+            ...(current ? { '<新项>': '<值>' } : { 旧项: '旧值不可见' }),
+        }, knowledge: current ? [] : [{ id: 'old', body: '旧知情不可见', sourceRound: 1 }] },
+        舟子: { canonicalName: '尚未得知的真名', present: false }, 东港医师: { present: false },
+    } });
+    const render = () => h.api.buildLedgerHtml(memory, undefined, { view: 'characters', selectedOnly: true });
+    engine.recordStateLedger(memory, { endMessageId: 1, roundNumber: 1 }, ledger(false));
+    assert.doesNotMatch(render(), /data-value-target|data-removed-changes/);
+    engine.recordStateLedger(memory, { endMessageId: 3, roundNumber: 2 }, ledger(true));
+    const snapshot = copy(memory.stateLedger), page = render();
+    const updates = page.split('class="sw-cast-updates"')[1].split('data-fold="now:当前状态"')[0];
+    assert.match(updates, /体力<\/b><span>40 → 0/);
+    assert.match(updates, /许可<\/b><span>是 → 否/);
+    assert.match(updates, /对舟子的信任<\/b><span>54 → 68/);
+    assert.match(updates, /对舟子的关系阶段<\/b><span>初识 → 同盟/);
+    assert.match(updates, /&lt;新项&gt;<\/b><span>新增.*&lt;值&gt;/);
+    assert.match(updates, /已移除.*知情.*1.*数值.*1/);
+    assert.doesNotMatch(updates, /尚未得知的真名|东港医师|旧值不可见|旧知情不可见|<新项>|<值>/);
+    const keys = name => [...page.matchAll(new RegExp(name + '="([^"]+)"', 'g'))].map(m => m[1]).sort();
+    assert.equal(new Set(keys('data-value-target')).size, 7);
+    assert.deepEqual(keys('data-value-target'), keys('data-value-id'));
+    assert.deepEqual(memory.stateLedger, snapshot);
+});
+
+test('关系成长本轮可定位，同条态度合并后只有一个变动入口，仍有两个编辑入口', () => {
+    const h = harness(), memory = h.current().chatMetadata.tiandao_memory;
+    const state = '愿意一起核对账册';
+    const item = { dimension: 'relationship', key: '信任', target: '林舟', state, sourceRound: 2 };
+    const snapshot = growth => ({ characters: { 旅人: { present: true, growth }, 林舟: { present: false } } });
+    engine.recordStateLedger(memory, { endMessageId: 1, roundNumber: 1 }, snapshot([]));
+    engine.recordStateLedger(memory, { endMessageId: 3, roundNumber: 2 }, snapshot([item]));
+    const render = entries => {
+        const relations = relationships.buildRelationshipIndex(entries, memory.stateLedger.characters, { includeGrowth: true });
+        return h.api.buildLedgerHtml(memory, undefined, { view: 'characters', selectedOnly: true, relations })
+            .split('data-cast-pane="relations"')[1].split('data-cast-pane="tasks"')[0];
+    };
+    assert.match(render([]), /data-this-round data-archive-field="growth"/);
+    const merged = render([{ level: 0, roundRange: '2', startMessageId: 2, endMessageId: 3, id: 'r',
+        relationNotes: [{ from: '旅人', to: '林舟', topic: '信任', kind: 'attitude', state, visibility: 'limited', status: 'active' }] }]);
+    assert.equal(merged.match(/data-this-round/g)?.length, 1);
+    assert.equal(merged.match(/data-archive-action="edit"/g)?.length, 2);
+    assert.match(merged, /data-this-round data-archive-field="relationNotes"/);
+    assert.doesNotMatch(merged, /data-this-round data-archive-field="growth"/);
+});
+
+test('仅往来变化时只标记可见的发起人，旧承诺和上一轮往来不触发近况', () => {
+    const h = harness(), memory = h.current().chatMetadata.tiandao_memory;
+    const ledger = { characters: { 旅人: { present: true }, 林舟: { present: true } } };
+    for (const n of [1, 2]) engine.recordStateLedger(memory, { endMessageId: n * 2 - 1, roundNumber: n }, ledger);
+    const render = (kind, n) => {
+        const note = { from: '旅人', to: '林舟', topic: '信任', kind, state: '愿意分享账本', status: 'active', visibility: 'limited' };
+        const relations = relationships.buildRelationshipIndex([{ level: 0, id: 'test', startMessageId: n * 2 - 2,
+            endMessageId: n * 2 - 1, roundRange: String(n), relationNotes: [note] }], ledger.characters);
+        const html = h.api.buildLedgerHtml(memory, undefined, { view: 'characters', selectedOnly: true, relations });
+        return [[...html.matchAll(/data-ledger-person="([^"]+)"[^>]*data-changed="true"/g)].map(m => m[1]),
+            (html.match(/data-this-round data-archive-field="relationNotes"/g) || []).length];
+    };
+    assert.deepEqual(render('attitude', 2), [['旅人'], 1]);
+    assert.deepEqual(render('attitude', 1), [[], 0]);
+    assert.deepEqual(render('promise', 2), [[], 0]);
+});
+
+test('已移除待办只在原本知情的参与者卡片提示数量，不显示旧正文', () => {
+    const h = harness(), memory = h.current().chatMetadata.tiandao_memory;
+    const characters = { 旅人: { present: true }, 林舟: { present: true } };
+    const todo = { id: 'p', ownerId: '旅人', participantIds: ['林舟'], text: '旧待办内容', viewerPlans: { 林舟: null } };
+    engine.recordStateLedger(memory, { endMessageId: 1, roundNumber: 1 }, { characters, todosAndPromises: [todo] });
+    engine.recordStateLedger(memory, { endMessageId: 3, roundNumber: 2 }, { characters, todosAndPromises: [] });
+    const page = h.api.buildLedgerHtml(memory, undefined, { view: 'characters' });
+    assert.match(page, /data-ledger-card="旅人"[\s\S]*已移除 · 待办 1/);
+    assert.doesNotMatch(page.split('data-ledger-card="林舟"')[1], /data-removed-changes/);
+    assert.doesNotMatch(page, /旧待办内容|data-ledger-person="林舟"[^>]*data-changed="true"/);
+});
+
+test('成长轨迹标记未收录的旧记录，时间线筛选无结果可以清除或回到本人轨迹', () => {
+    const h = harness(), memory = h.current().chatMetadata.tiandao_memory;
+    engine.recordStateLedger(memory, { endMessageId: 3, roundNumber: 2 }, { characters: { 旅人: { growth: [
+        { dimension: 'values', key: '承诺', state: '慎重承诺', sourceRound: 1 },
+        { dimension: 'cognition', key: '核对', state: '查验原件', turningPoint: true, sourceRound: 2 },
+    ] } } });
+    const page = h.api.buildLedgerHtml(memory, undefined, { view: 'characters', selectedOnly: true });
+    assert.equal(page.match(/data-growth-unlisted/g)?.length, 1);
+    assert.match(page, /慎重承诺.*未列入时间线/);
+    const { timelineEmpty } = characterArchiveView;
+    assert.match(timelineEmpty('成长', false, 1), /1 条.*查看成长轨迹/);
+    assert.doesNotMatch(timelineEmpty('成长', false, 0), /暂无个人经历|查看成长轨迹/);
+    assert.doesNotMatch(timelineEmpty('经历', false, 1), /查看成长轨迹/);
+    assert.match(timelineEmpty('全部', false, 0), /经历.*成长/);
+    assert.match(timelineEmpty('成长', true, 1), /没有符合.*清除筛选/);
+    assert.match(timelineEmpty('成长', false, 1, true), /查看成长轨迹.*清除筛选/);
+    assert.match(timelineEmpty('经历', false, 0, true), /暂无个人经历.*清除筛选/);
+});
+
 test('人物档案在同一张人物卡中同时保留经历、时间线、关系和待办分区', () => {
     const h = harness(2), memory = h.current().chatMetadata.tiandao_memory;
     const ledger = structuredClone(memory.stateLedger);
@@ -254,6 +382,24 @@ test('人物档案在同一张人物卡中同时保留经历、时间线、关�
         assert.match(card, new RegExp(heading));
     }
     assert.doesNotMatch(card, /tiandao_character_view|人物视图|衣物与随身记录/);
+});
+
+test('人物名录保留同名区分，只构建当前人物卡，本轮变化仅标记本人收到的内容', () => {
+    const h = harness(), memory = h.current().chatMetadata.tiandao_memory;
+    const ledger = { characters: { 旅人: { present: true }, 东港医师: { canonicalName: '阿青' }, 西港船夫: { canonicalName: '阿青' } },
+        todosAndPromises: [{ id: 'meet', text: '南门接货', ownerId: '东港医师', participantIds: ['旅人'] }] };
+    engine.recordStateLedger(memory, { endMessageId: 1, roundNumber: 1 }, ledger);
+    const after = engine.applyStateChanges(ledger, { version: 1, baseRound: 1, changes: {
+        characters: { 旅人: { knowledge: [{ id: 'k', body: '听闻城门开放。' }] } },
+        todosAdd: [{ id: 'meet', text: '北港接货', planAwareIds: ['东港医师'] }] } }, 2);
+    engine.recordStateLedger(memory, { endMessageId: 3, roundNumber: 2 }, after);
+    const html = h.api.buildLedgerHtml(memory, undefined, { view: 'characters', selectedOnly: true });
+    assert.equal(html.match(/data-ledger-card=/g).length, 1);
+    assert.match(html, /阿青 · 东港医师/);
+    assert.match(html, /阿青 · 西港船夫/);
+    assert.match(html, /data-this-round data-archive-field="knowledge"/);
+    assert.match(html, /data-knowledge-search/);
+    assert.doesNotMatch(html, /北港接货|data-this-round data-archive-field="todo"/);
 });
 
 test('人物档案不带账本同步或重新整理入口', () => {
@@ -489,6 +635,125 @@ test('人物时间线和人物卡按本人已知安排检查编辑与删除，�
     assert.equal(memory.stateLedger.todosAndPromises[0].text, '桥头会合');
 });
 
+test('档案内安排未改但本人尚未获知取消时，编辑、直接保存和删除都不泄露或覆盖真实状态', async () => {
+    const h = harness(), memory = h.current().chatMetadata.tiandao_memory, listeners = {};
+    h.nodes.set('tiandao_tab_archive_content', { addEventListener(type, listener) { listeners[type] = listener; } });
+    h.api.bindArchiveRecordUI();
+    const viewerId = '旅人';
+    memory.stateLedger = engine.applyStateChanges({ characters: { 旅人: {}, 守卫: {} }, todosAndPromises: [
+        { id: 'meet', ownerId: '守卫', participantIds: [viewerId], text: '码头会合' },
+    ] }, { version: 1, baseRound: 1, changes: { todosAdd: [{ id: 'meet', status: 'cancelled', statusAwareIds: ['守卫'] }] } }, 2);
+    const [sourceNote] = memory.stateLedger.todosAndPromises, before = structuredClone(sourceNote);
+    const html = h.api.archiveRecordActions('todo', { note: todoForViewer(sourceNote, viewerId), sourceNote, viewerId });
+    const archiveKey = html.match(/data-archive-key="([^"]+)"/)[1];
+    const alert = {}, editor = { querySelector: () => alert,
+        querySelectorAll: () => [{ dataset: { archiveInput: 'status' }, value: 'completed' }] };
+    for (const timeline of [true, false]) for (const action of ['edit', 'save', 'delete']) {
+        const row = { dataset: { archiveField: 'todo', archiveKey, todoViewer: timeline ? viewerId : '' },
+            querySelector: () => action === 'save' ? editor : null };
+        const button = { dataset: { archiveAction: action }, closest: selector => selector === '[data-archive-key]'
+            ? row : timeline ? null : { dataset: { ledgerCard: viewerId } } };
+        await listeners.click({ target: { closest: () => button } });
+        assert.match(h.status.at(-1), /无法从当前视角修改/);
+        assert.doesNotMatch(h.status.at(-1), /取消|失约|完成|cancelled/);
+        if (action === 'save') assert.match(alert.textContent, /无法从当前视角修改/);
+    }
+    assert.deepEqual(h.confirmations, []);
+    assert.equal(h.saves(), 0);
+    assert.deepEqual(memory.stateLedger.todosAndPromises, [before]);
+    assert.equal(memory.stateLedger.deletedTodos, undefined);
+});
+
+test('总览补通知失败保留原知情范围和恢复点，原键重试仅发安排，再补结果才恢复人物编辑', async () => {
+    const h = harness(), metadata = h.current().chatMetadata, memory = metadata.tiandao_memory;
+    const ledger = { characters: { 小满: { aliases: ['满满'] }, 林舟: {}, 沈知微: {} },
+        todosAndPromises: [{ id: 'letter', text: '查收商会来信', kind: 'task', ownerId: '小满', participantIds: ['林舟'],
+            status: 'cancelled', statusAwareIds: ['沈知微'], viewerPlans: { 小满: null, 林舟: null } }] };
+    for (const roundNumber of [1, 2]) engine.recordStateLedger(memory, { roundNumber, endMessageId: 2 * roundNumber - 1 }, ledger);
+    const overview = () => h.api.buildLedgerHtml(h.api.getChatMemory(), undefined, { view: 'overview' });
+    const key = () => overview().match(/data-archive-field="todo" data-archive-key="([^"]+)"/)?.[1];
+    const note = () => h.api.getChatMemory().stateLedger.todosAndPromises[0];
+    const snapshot = index => engine.getStateLedgerAtMessage(memory, index).ledger.todosAndPromises[0];
+    const original = copy(note());
+    for (const noticeScope of ['plan', 'result']) {
+        const recordKey = key(), before = copy(note()), points = copy(metadata.suwei_memory_recovery_v1);
+        assert.ok(recordKey);
+        const save = () => h.api.saveArchiveRecord('todo', recordKey, { noticeScope, noticePeople: '满满、小满' });
+        h.fail(true);
+        await assert.rejects(save(), /offline/);
+        assert.equal(key(), recordKey);
+        assert.deepEqual(note(), before);
+        assert.deepEqual(snapshot(3), before);
+        assert.deepEqual(metadata.suwei_memory_recovery_v1, points);
+        assert.equal(h.api.memoryOperationBusy(), false);
+        h.fail(false);
+        await save();
+        const sent = note();
+        assert.equal(todoStatus(sent), 'cancelled');
+        assert.equal(todoForViewer(sent, '林舟'), null);
+        assert.equal(todoForViewer(sent, '沈知微'), null);
+        assert.deepEqual(snapshot(1), original);
+        assert.deepEqual(snapshot(3), sent);
+        assert.equal(metadata.suwei_memory_recovery_v1.length, (points?.length || 0) + 1);
+        assert.deepEqual(metadata.suwei_memory_recovery_v1.at(-1).memory.stateLedger.todosAndPromises, [before]);
+        const view = todoForViewer(sent, '小满');
+        assert.equal(view.text, '查收商会来信');
+        const actions = h.api.archiveRecordActions('todo', { note: view, sourceNote: sent, viewerId: '小满' });
+        if (noticeScope === 'plan') {
+            assert.equal(todoStatus(view), 'pending');
+            assert.deepEqual(sent.statusAwareIds, ['沈知微']);
+            assert.match(actions, /此视角只读/);
+            assert.doesNotMatch(actions, /data-archive-action=/);
+            assert.match(overview(), /管理待办/);
+        } else {
+            assert.equal(todoStatus(view), 'cancelled');
+            assert.deepEqual(sent.statusAwareIds, ['沈知微', '小满']);
+            assert.match(actions, /data-archive-action="edit"/);
+            assert.doesNotMatch(overview(), /管理待办/);
+        }
+    }
+    assert.equal(h.saves(), 4);
+});
+
+test('补通知等待保存确认时，生成提示仍使用原知情范围，失败重试成功才更新', async t => {
+    const h = harness(), ctx = h.current(), memory = ctx.chatMetadata.tiandao_memory;
+    ctx.characters[0].name = '小满';
+    const ledger = { characters: { 小满: {}, 沈知微: {} }, todosAndPromises: [
+        { id: 'mail', text: '查收商会来信', kind: 'task', ownerId: '小满', status: 'cancelled',
+            statusAwareIds: ['沈知微'], viewerPlans: { 小满: null } },
+    ] };
+    engine.recordStateLedger(memory, { roundNumber: 1, endMessageId: 1 }, ledger);
+    const seesPlan = async () => (await h.api.refreshPromptInjection('', { coreChat: copy(ctx.chat) })).text.includes('查收商会来信');
+    const persist = h.scope.saveAndVerifyChatMetadata;
+    for (const noticeScope of ['plan', 'result']) {
+        const html = h.api.buildLedgerHtml(h.api.getChatMemory(), undefined, { view: 'overview' });
+        const key = html.match(/data-archive-field="todo" data-archive-key="([^"]+)"/)[1];
+        const save = () => h.api.saveArchiveRecord('todo', key, { noticeScope, noticePeople: '小满' });
+        const started = deferred(), release = deferred();
+        t.after(() => release.resolve());
+        h.scope.saveAndVerifyChatMetadata = async () => {
+            started.resolve();
+            await release.promise;
+            return { status: 'failed', reason: '测试保存失败' };
+        };
+        const before = noticeScope === 'result';
+        assert.equal(await seesPlan(), before);
+        const pending = assert.rejects(save(), /测试保存失败/);
+        await started.promise;
+        // 用户在宿主保存期间发出新消息，旧聊天原文和记忆基线不变。
+        if (noticeScope === 'plan') ctx.chat.push({ is_user: true, mes: '今天有什么安排？' });
+        const during = await seesPlan();
+        release.resolve();
+        await pending;
+        assert.equal(during, before, noticeScope);
+        assert.equal(await seesPlan(), before);
+        h.scope.saveAndVerifyChatMetadata = persist;
+        await save();
+        assert.equal(await seesPlan(), !before);
+        assert.equal(ctx.chat.at(-1).mes, '今天有什么安排？');
+    }
+});
+
 test('有历史的往来改分类要明确选择范围，改回原分类会清空选择，整组只保存一次', async () => {
     const h = harness(), memory = h.current().chatMetadata.tiandao_memory;
     const base = { from: '小满', to: '沈知微', fromKey: '小满', toKey: '沈知微', kind: 'other', topic: '城门托付',
@@ -699,6 +964,50 @@ function worldDOM(h) {
 
 const worldNote = (extra = {}) => ({ id: 'w1', actor: '沈舟', thread: '修船', activity: '沈舟修好了渡船', location: '北城', time: '三日后',
     stage: 'resolved', kind: 'proposed', impact: 'major', visibility: 'observable', observable: '船匠寄来完工通知', evidence: '三日后。', decision: 'pending', ...extra });
+
+test('支线初始页复用推进选择框，搜索无结果和仅有已完成支线时保留原工具栏', () => {
+    const h = harness(1), { node, listeners } = worldDOM(h);
+    const mode = node('world_mode'), list = node('world_list');
+    const slot = { append(select) { select.parentNode = slot; } };
+    const label = { after(select) { select.parentNode = node('world_panel'); } };
+    h.nodes.set('tiandao_world_mode_label', label);
+    Object.assign(mode, { setAttribute() {}, removeAttribute() {} });
+    Object.assign(h.scope, { renderWorldEmpty, bindArchiveHelp() {} });
+    Object.defineProperty(list, 'innerHTML', {
+        set(html) {
+            this.firstElementChild = html.includes('data-world-mode-slot') ? {
+                dataset: {}, querySelector: selector => selector === '[data-world-mode-slot]' ? slot : null,
+            } : null;
+        },
+    });
+
+    h.api.renderWorldStory();
+    const empty = list.firstElementChild;
+    assert.equal(mode.parentNode, slot);
+    mode.value = 'review';
+    listeners.get('world_mode:change')();
+    assert.equal(h.settings.worldMode, 'review');
+    assert.equal(list.firstElementChild, empty);
+    assert.equal(empty.dataset.mode, 'review');
+
+    node('world_search').value = '渡船';
+    h.api.renderWorldStory();
+    assert.equal(mode.parentNode, node('world_panel'));
+    assert.match(list.textContent, /暂无匹配进展/);
+    node('world_search').value = '';
+    h.api.renderWorldStory();
+    assert.equal(mode.parentNode, slot);
+
+    const memory = engine.createEmptyMemoryData();
+    memory.archivePool = [{ id: 'e1', level: 0, text: '三日后。', roundRange: '1', startMessageId: 0, endMessageId: 1,
+        worldNotes: [worldNote({ decision: 'accepted' })] }];
+    h.api.renderWorldStory(memory);
+    assert.equal(mode.parentNode, node('world_panel'));
+    assert.equal(node('world_count').textContent, '0 条 · 1/1 页');
+    node('world_filter').value = 'resolved';
+    h.api.renderWorldStory(memory);
+    assert.equal(node('world_count').textContent, '1 条 · 1/1 页');
+});
 
 test('旧档支线面板与编年记录按证据显示待核实，查找时不修改源记录', () => {
     const h = harness(2), { node } = worldDOM(h), memory = h.current().chatMetadata.tiandao_memory;
@@ -956,7 +1265,8 @@ test('近况优先最近有效对象，已结束的事项按原分类保留历�
     };
     const { content, lead } = render(archive);
     assert.match(lead, /data-contact-target="苏晚"/);
-    assert.doesNotMatch(lead, /托她照看书铺|另有一件事|林钰|沈舟/);
+    assert.match(lead, /公开<\/small>托她照看书铺。/);
+    assert.doesNotMatch(lead, /另有一件事|林钰|沈舟/);
     assert.doesNotMatch(content, /来源于|第\s*\d+\s*轮/);
     const [, first, second, last] = content.split('<article class="sw-cast-edge"');
     assert.match(first, /data-towards="苏晚">\s*<details data-fold="contact" open>[\s\S]*?data-contact-latest/);
@@ -1007,7 +1317,7 @@ test('关系页同一变化只展示一次，关系与成长按钮分别操作�
     };
     const html = card();
     assert.equal(html.split('data-cast-pane="relations"')[1].split(state).length, 2);
-    assert.doesNotMatch(html.split('data-cast-pane="relations"')[0], /愿意让沈舟保管账册|阿绫委托沈舟/);
+    assert.doesNotMatch(html.split('data-cast-pane="relations"')[0], /阿绫委托沈舟/);
     const relation = html.match(/data-archive-field="relationNotes" data-archive-key="([^"]+)">\s*<small>关系<\/small>/)?.[1];
     const growth = html.match(/data-archive-field="growth" data-archive-key="([^"]+)">\s*<small>成长<\/small>/)?.[1];
     assert.ok(relation && growth && relation !== growth);
@@ -1648,4 +1958,81 @@ test('脉络面板的行为后果可切换、搜索历史和查看当前结算�
     assert.match(node('narrative_list').innerHTML, /details open/);
     assert.match(node('narrative_list').innerHTML, /还清船款/);
     assert.equal(network.mock.callCount(), 0);
+});
+
+test('人物编辑确认合并前不写档，保存失败保留两条，重试只合并本人选中的两条', async () => {
+    const h = harness(2), memory = h.current().chatMetadata.tiandao_memory;
+    const first = { id: 'first', body: '受托审账', sourceRound: 1 };
+    const second = { id: 'second', body: '接管船厂。', sourceRound: 2 };
+    const actor = { importance: 'core', knowledge: [first, second] };
+    for (const roundNumber of [1, 2]) engine.recordStateLedger(memory, { roundNumber, endMessageId: 2 * roundNumber - 1 },
+        { characters: { 小满: actor, 阿宁: actor }, todosAndPromises: [] });
+    const markup = h.api.buildLedgerHtml(h.api.getChatMemory(), undefined, { view: 'characters' });
+    const card = markup.split('data-ledger-card="小满"')[1].split('data-ledger-card=')[0];
+    const keys = [...card.matchAll(/data-archive-field="knowledge" data-archive-key="([^"]+)"/g)].map(match => match[1]);
+    const save = () => h.api.saveArchiveRecord('knowledge', keys[1], { body: '接管船厂。原文：不能进弹窗' });
+    const people = () => h.api.getChatMemory().stateLedger.characters;
+    h.scope.confirm = text => {
+        assert.match(text, /确定合并/);
+        assert.doesNotMatch(text, /不能进弹窗/);
+        return false;
+    };
+    await save();
+    assert.equal(h.saves(), 0);
+    assert.deepEqual(people().小满.knowledge, [first, second]);
+    h.scope.confirm = () => true;
+    h.fail(true);
+    await assert.rejects(save());
+    assert.deepEqual(people().小满.knowledge, [first, second]);
+    h.fail(false);
+    const result = await save();
+    assert.equal(result.updatedKey, keys[0]);
+    assert.deepEqual(people().小满.knowledge, [second]);
+    assert.deepEqual(people().阿宁.knowledge, [first, second]);
+    assert.deepEqual(engine.getStateLedgerAtMessage(memory, 1).ledger.characters.小满.knowledge, [first, second]);
+});
+
+test('近况逐条编辑经历与知情，编辑和删除隐藏来源，保存失败恢复原档，旧快照保持原貌', async () => {
+    const h = harness(2), memory = h.current().chatMetadata.tiandao_memory;
+    const event = { id: '船厂', body: '接管船厂', time: '三月初一', place: '南港', sourceRound: 1 };
+    const belief = { id: '传闻', body: '听说船队已出港【来源第1轮】 原文：秘密引文', time: '三月初二', sourceRound: 1 };
+    const ledger = { characters: { 小满: { importance: 'core', experiences: [event], knowledge: [belief] } }, todosAndPromises: [] };
+    for (const roundNumber of [1, 2]) engine.recordStateLedger(memory, { roundNumber, endMessageId: 2 * roundNumber - 1 }, ledger);
+    const render = () => h.api.buildLedgerHtml(h.api.getChatMemory(), undefined, { view: 'characters' });
+    const key = field => render().match(new RegExp('data-archive-field="' + field + '" data-archive-key="([^"]+)"'))?.[1];
+    const original = key('experiences');
+    assert.ok(original && key('knowledge'));
+    assert.doesNotMatch(render(), /秘密引文|来源第1轮/);
+    h.fail(true);
+    await assert.rejects(h.api.saveArchiveRecord('experiences', original, { body: '错误保存' }));
+    assert.equal(key('experiences'), original);
+    h.fail(false);
+    await h.api.saveArchiveRecord('experiences', original, { body: '受托管理船厂' });
+    assert.doesNotMatch(render(), /接管船厂/);
+    assert.match(render(), /受托管理船厂/);
+    const events = {}, alert = {}, input = { dataset: { archiveInput: 'body' }, value: '收到船队已出港的消息', focus() {} };
+    const form = { querySelectorAll: () => [input], querySelector: () => alert };
+    const row = { dataset: { archiveField: 'knowledge', archiveKey: key('knowledge') }, children: [],
+        insertAdjacentHTML(_pos, content) { this.content = content; },
+        querySelector(selector) { return selector === '.sw-record-fields' ? this.content && form : input; } };
+    h.nodes.set('tiandao_tab_archive_content', { addEventListener(type, listener) { events[type] = listener; } });
+    h.api.bindArchiveRecordUI();
+    const click = (action, owner = '小满') => events.click({ target: { closest: () => ({ dataset: { archiveAction: action },
+        closest: selector => selector === '[data-archive-key]' ? row : { dataset: { ledgerCard: owner } } }) } });
+    await click('edit', '阿宁');
+    assert.equal(row.content, undefined);
+    await click('edit');
+    assert.match(row.content, /获知时间.*获知地点.*<textarea data-archive-input="body"[^>]*>听说船队已出港<\/textarea>/s);
+    assert.doesNotMatch(row.content, /秘密引文|来源第1轮|sourceRound|data-archive-input="id"/);
+    await click('save');
+    assert.match(render(), /收到船队已出港的消息/);
+    assert.deepEqual(engine.getStateLedgerAtMessage(memory, 1).ledger.characters.小满.knowledge, [belief]);
+    assert.equal(memory.stateSync.entries.at(-1).postStateSnapshot.characters.小满.knowledge[0].time, belief.time);
+    row.dataset.archiveKey = key('knowledge');
+    await click('delete');
+    assert.match(h.confirmations.at(-1), /确定删除这条知情范围记录？.*收到船队已出港的消息/s);
+    assert.doesNotMatch(render(), /知情范围|收到船队已出港的消息/);
+    const loaded = engine.normalizeMemoryData(copy(memory));
+    assert.equal(loaded.stateLedger.characters.小满.knowledge, undefined);
+    assert.deepEqual(loaded.stateLedger.characters.小满.experiences, [{ ...event, body: '受托管理船厂' }]);
 });

@@ -1,6 +1,6 @@
 import { characterDisplayName, characterNameIndex, normalizeGrowth } from './character-memory.js';
 import { growthSource, isPublicGrowth } from './growth-continuity.js';
-import { isTodoActive, isTodoInvolved, normalizeTodoList, sameTodoPlan, todoForViewer } from './todo-memory.js';
+import { describeTodo, isTodoActive, isTodoInvolved, normalizeTodoList, sameTodoPlan, todoForViewer, todoKind } from './todo-memory.js';
 import { matchScenePlace } from './place-memory.js';
 import { resolvePlace } from './place-identity.js';
 import { publicEvidenceText } from './evidence-view.js';
@@ -419,9 +419,8 @@ export function worldStoryBaseline(characters = {}, factions = [], {
         if (goals.has(name)) person.goals = goals.get(name);
         // 先还原当事人收到的安排再排序，未送达的改期和结算不能改变其行动优先级。
         const ownTodos = todos.flatMap(record => {
-            if (!isTodoInvolved(record, name)) return [];
             const todo = todoForViewer(record, name);
-            if (!isTodoActive(todo)) return [];
+            if (!isTodoInvolved(todo, name) || !isTodoActive(todo)) return [];
             if (publicOnly) {
                 const visible = todoForViewer(record, viewerKey);
                 if (!isTodoActive(visible) || !sameTodoPlan(todo, visible)) return [];
@@ -429,6 +428,7 @@ export function worldStoryBaseline(characters = {}, factions = [], {
             return [todo];
         }).sort(deadlineOrder).slice(0, 3).map(todo => ({
             text: todo.text.slice(0, 120), ...(usable(todo.due) ? { due: todo.due.slice(0, 80) } : {}),
+            ...(todoKind(todo) === 'promise' ? { roles: describeTodo(todo).summary } : {}),
         }));
         if (ownTodos.length) person.todos = ownTodos;
         if (includePersonality) {

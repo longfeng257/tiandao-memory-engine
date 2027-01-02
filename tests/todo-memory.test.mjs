@@ -45,7 +45,7 @@ test('共同约定共用一个 ID，只有明确参与者与额外知情人知�
     assert.equal(isTodoKnown({ participantIds: ['甲', '乙'] }, '乙'), true);
 });
 
-test('同文多主责的 ID 与排列顺序无关，生成的重复 ID 可稳定读档', () => {
+test('同文多执行人的 ID 与排列顺序无关，生成的重复 ID 可稳定读档', () => {
     const pair = ['甲', '乙'].map(ownerId => ({ ownerId, text: '守夜' }));
     const both = normalizeTodoList(pair);
     assert.notEqual(both[0].id, both[1].id);
@@ -59,7 +59,7 @@ test('同文多主责的 ID 与排列顺序无关，生成的重复 ID 可稳定
     assert.notEqual(duplicate.id, saved.id);
 });
 
-test('无主责但参与者不同的同文约定不会共享私密信息', () => {
+test('无执行人但参与者不同的同文约定不会共享私密信息', () => {
     const pair = ['甲', '乙'].map(id => ({ text: '整理行装', participantIds: [id] }));
     for (const todos of [applyTodoChanges([], { todosAdd: pair }, 1), mergeTodoList([], pair, 1)]) {
         assert.equal(todos.length, 2);
@@ -80,7 +80,7 @@ test('超过八项时，空全量、增量补丁和跨轮清理均保留其余�
     assert.equal(pruneExpiredCompletedTodos(next, 5).length, 33);
 });
 
-test('原文歧义时增量与全量均不完成，指定 ID 只完成对应主责的一项', () => {
+test('原文歧义时增量与全量均不完成，指定 ID 只完成对应执行人的一项', () => {
     const todos = applyTodoChanges([], { todosAdd: [joint, { ownerId: '丁', text: joint.text }] }, 2);
     assert.equal(todos.length, 2);
     assert.deepEqual(applyTodoChanges(todos, { todosComplete: [joint.text] }, 3), todos);
@@ -114,7 +114,7 @@ test('增量兼容旧字符串及别名，按原有规则去重并记录新增�
     assert.ok(todos.every(todo => todo.sourceRound === 6 && isTodoActive(todo)));
 });
 
-test('已有 ID 可补全主责、变化文案与知情范围，全量省略原字段仍保留', () => {
+test('已有 ID 可补全执行人、变化文案与知情范围，全量省略原字段仍保留', () => {
     const previous = normalizeTodoList([{ id: 'gate', text: '会合', participantIds: ['乙'], sourceRound: 1 }]);
     const before = structuredClone(previous);
     const added = applyTodoChanges(previous, { todosAdd: [{ id: 'gate', ownerId: '甲', awareIds: ['丙'] }] }, 3);
@@ -126,7 +126,7 @@ test('已有 ID 可补全主责、变化文案与知情范围，全量省略原�
     assert.deepEqual(revised[0].awareIds, ['丙']);
 });
 
-test('未知 ID 和无主责同文不能覆盖、完成或扩散原约定', () => {
+test('未知 ID 和无执行人同文不能覆盖、完成或扩散原约定', () => {
     const previous = normalizeTodoList([joint]);
     const unknown = { ...joint, id: 'unknown', awareIds: ['玩家'] };
     assert.deepEqual(mergeTodoList(previous, [{ ...unknown, completed: true }], 4), previous);
@@ -225,7 +225,7 @@ test('引擎全量和增量按稳定人物键合并，省略与空占位保留�
     }
 });
 
-test('同文不同主责的指定 ID 不可串改，跨轮保留已完成项时也不把歧义原文转给另一人', () => {
+test('同文不同执行人的指定 ID 不可串改，跨轮保留已完成项时也不把歧义原文转给另一人', () => {
     const other = { id: 'other', ownerId: '丁', text: joint.text, awareIds: ['戊'] };
     const ledger = change(createEmptyMemoryData().stateLedger, { todosAdd: [joint, other] }, 2);
     const collision = { ...joint, ownerId: other.ownerId };

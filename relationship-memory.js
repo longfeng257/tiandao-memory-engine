@@ -233,6 +233,23 @@ function combinePrivateChanges(rows, includeRecords) {
     });
 }
 
+// Compare membership only. Keep the recorded names and their order for display and editing.
+function audienceKey(owners, owner, from, { visibility, knownBy }) {
+    const members = new Set(), idWord = fold(owner), fromWord = fold(from);
+    for (const name of knownBy) {
+        const word = fold(name), matches = owners.get(word);
+        const id = matches?.size === 1 ? matches.values().next().value : null;
+        if (id === owner || word === idWord || word === fromWord) continue;
+        members.add(id ? 'id:' + id : 'name:' + word);
+    }
+    return JSON.stringify([visibility, [...members].sort()]);
+}
+
+// Keep the directory's change indicator consistent with the visible relationship rows.
+export function relationshipCardText(note) {
+    return legacyKinds.has(note.kind) ? '' : note.state || legacyState(note);
+}
+
 // Player-facing semantic projection. Legacy action/debt/promise records remain available via outgoingRelationships,
 // but are intentionally absent here. Limited records stay in a separate private bucket with their exact audience.
 export function projectRelationships(index, personId, { includeRecords = false } = {}) {
@@ -259,21 +276,27 @@ export function projectRelationships(index, personId, { includeRecords = false }
             // A single past event may be corrected to a narrower audience. Keep
             // each revision in its history, with the original audience on it.
             const bucket = milestones.has(edge.kind) ? edge.kind : current.visibility === 'public' ? 'public' : 'private';
-            const text = current.state || legacyState(current);
+            const text = relationshipCardText(current);
             if (!text) continue;
-            if (!buckets.has(bucket)) buckets.set(bucket, []);
-            const states = buckets.get(bucket);
+            if (!buckets.has(bucket)) buckets.set(bucket, { states: [] });
+            const lane = buckets.get(bucket), { states } = lane;
             const previous = states.at(-1);
             const state = { text, status: current.status, audience: { visibility: current.visibility,
                 knownBy: Array.isArray(current.knownBy) ? current.knownBy.slice() : [] },
                 ...(current.time ? { time: current.time } : {}), ...(current.place ? { place: current.place } : {}),
                 roundRange: record.roundRange || '', ...(includeRecords ? { record } : {}) };
-            // Keep edit/delete attached to the most recent copy, not a stale shadow.
-            if (previous?.text === text && previous.status === current.status && previous.time === current.time
-                && previous.place === current.place && JSON.stringify(previous.audience) === JSON.stringify(state.audience)) states.pop();
+            const audience = audienceKey(index.owners, edge.from.id, current.from, state.audience);
+            if (previous && lane.audience !== audience) {
+                previous.audienceChanged = true;
+            } else if (previous?.text === text && previous.status === current.status && previous.time === current.time
+                && previous.place === current.place) {
+                // Keep edit/delete attached to the most recent copy, not a stale shadow.
+                states.pop();
+            }
+            lane.audience = audience;
             states.push(state);
         }
-        for (const [bucket, states] of buckets) {
+        for (const [bucket, { states }] of buckets) {
             const latest = states.at(-1);
             group[bucket].push({ from: { id: edge.from.id, name: edge.from.name }, to: group.target,
                 kind: edge.kind, topic: note.topic, status: latest.status, states, audience: { ...latest.audience,
@@ -366,7 +389,9 @@ export function knowsRelationship(index, edge, record, viewers) {
 
 export function recallRelationships(index, query, { viewerIds = [], storyTime = '' } = {}) {
     const viewers = [...new Set(viewerIds)];
-    const current = parseStoryTime(storyTime);
+    // The story date may use the same spaced or 号 spelling as the anniversary.
+    // Recurring dates without a year and named calendars never supply a Gregorian anchor.
+    const current = parseStoryTime(storyTime) ?? anniversaryDate(storyTime)?.point;
     const matches = mentionedPeople(index, query), hits = [], events = new Map();
     const past = /当年|当时|记得|曾经|过去|从前|往事|回忆|想起|重逢|久别|好久不见|往来|相处|矛盾|冲突|决裂|和好|和解|第一次|怎么认识|如何认识|初遇|那次|那晚|以前/u.test(query);
     const celebrating = /纪念|庆祝|周年/u.test(query);

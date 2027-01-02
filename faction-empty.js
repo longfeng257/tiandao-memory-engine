@@ -1,5 +1,6 @@
 import { renderArchiveEmpty } from './archive-view-ui.js';
-import { renderArchiveTrim } from './character-empty.js';
+import { renderArchiveMotif } from './character-empty.js';
+import { renderArchiveFrameDefs } from './archive-frame.js';
 
 // 势力空页的矢量插画。色彩跟随当前主题，图形只引用本页的定义。
 const round = (n) => Math.round(n * 100) / 100;
@@ -733,12 +734,8 @@ const themes = {
 };
 
 function renderFactionArt(key) {
-    const mark = key === 'moonveil' ? 'butterfly' : 'mark-' + key;
-    const { motif, edge } = renderArchiveTrim(key, {
-        mark: '<use href="#sw-flag-' + mark + '"/>',
-        trim: gilt,
-    });
-    const defs = (key === 'moonveil' ? '' : group(mark, motif)) + group('edge', g(edge, 'stroke-linecap="round" stroke-linejoin="round"')) + themes[key];
+    const motif = key === 'moonveil' ? '' : group('mark-' + key, renderArchiveMotif(key, gilt));
+    const defs = motif + renderArchiveFrameDefs(key, 'sw-flag') + themes[key];
     return (
         '<svg class="sw-flag-art" xmlns="http://www.w3.org/2000/svg" viewBox="-328 -2 656 408" aria-hidden="true" focusable="false"><defs><clipPath id="sw-flag-skyclip"><circle cy="192" r="152"/></clipPath>' +
         gradients +
@@ -764,7 +761,7 @@ export function renderFactionEmpty(theme, enabled) {
     const key = Object.hasOwn(themes, theme) ? theme : 'rose';
     if (cached?.key === key && cached.enabled === enabled) return cached.html;
     const html = renderArchiveEmpty({
-        subject: '势力', className: 'sw-flag-empty', art: renderFactionArt(key), corner: 'sw-flag-edge',
+        subject: '势力', className: 'sw-flag-empty', art: renderFactionArt(key), frame: 'sw-flag',
         description: '势力的成员、驻地与关系变化', disabledSetting: !enabled && '剧情脉络',
         helpId: 'sw-flag-guide',
         dialog: `<dialog id="sw-flag-guide" class="sw-flag-dialog" aria-labelledby="sw-flag-guide-title">

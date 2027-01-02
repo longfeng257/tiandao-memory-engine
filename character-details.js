@@ -5,7 +5,62 @@ const clean = (value, max) => typeof value === 'string' && value.trim().length <
     && !/[<>\u0000-\u001f]/u.test(value) ? value.trim() : '';
 const validRound = n => Number.isSafeInteger(n) && n >= 0;
 const idOf = id => clean(id, 100) && !/^(?:__proto__|prototype|constructor)$/iu.test(id.trim()) ? id.trim() : '';
+export { idOf as normalizeDetailId };
 const signature = row => JSON.stringify([row.time, row.place, row.body]);
+
+// Old imports can include source labels in the summary itself. Clean only the
+// copy used for display, manual edits and recall. A story date like 第三天 or an event like 第二轮谈判 is meaningful.
+const turn = /第\s*[\d０-９一二三四五六七八九十百千万零〇两]+(?:\s*[-–—~～至到]\s*第?\s*[\d０-９一二三四五六七八九十百千万零〇两]+)?\s*轮|[\d０-９]+(?:\s*[-–—~～至到]\s*[\d０-９]+)?\s*轮|\bR\d+(?:\s*[-–—~～→]\s*R?\d+)?\b/giu;
+const chapter = /第\s*[\d０-９一二三四五六七八九十百千万零〇两]+\s*(?:回合|章|幕|回|卷|节)/u;
+const marker = '(?:' + turn.source + '|' + chapter.source + ')';
+// Strip only a source label, a self-contained annotation, or a whole metadata
+// segment. A comma or a sentence end does not turn story text into metadata.
+const citation = new RegExp([
+    '(?:来源于?|来自|出自)\\s*[:：]?\\s*' + marker + '(?![\\p{L}\\p{N}])',
+    '[【（(\\[]\\s*' + marker + '\\s*[】）)\\]]',
+    '(?:^|\\s*·\\s*)' + marker + '(?=\\s*(?:$|·))',
+].join('|'), 'giu');
+
+export function characterSummary(value) {
+    if (typeof value !== 'string') return '';
+    return value.replace(/(?:^|[\s·，,；;（(【\[]|(?<=[。！？!?】）)\]]))(?:原文(?:引用|摘录)?|原话|引文|证据)\s*[:：].*$/su, '')
+        .replace(citation, '')
+        .replace(/(?:【\s*】|\[\s*\]|（\s*）|\(\s*\))/gu, '')
+        .replace(/^[\s·，,：:]+|[\s·，,：:]+$/gu, '');
+}
+
+export function characterDetailText(value) {
+    return characterSummary(value).replace(/<chapter\b[^>]*>[\s\S]*?<\/chapter\s*>/giu, '').replace(/<[^>]*>/gu, '')
+        .replace(/(?:【\s*】|\[\s*\]|（\s*）|\(\s*\))/gu, '')
+        .replace(/^[\s·，,：:]+|[\s·，,：:]+$/gu, '').trim();
+}
+
+export function characterStamp(value) {
+    const label = characterDetailText(value);
+    return /^(?:(?:时间|地点|位置)?(?:未记(?:录)?|不详|未知)|未知(?:时间|地点|位置)|无)$/u.test(label) ? '' : label;
+}
+
+export function characterDetailValue(row) {
+    return { ...row, body: characterDetailText(row.body), time: characterStamp(row.time), place: characterStamp(row.place) };
+}
+
+export function characterDetailKey(row) {
+    const { time, place, body } = characterDetailValue(row);
+    // Treat a final full stop as optional, but keep meaningful punctuation
+    // inside a number or a name. Empty legacy quotations are not duplicates.
+    const content = body.normalize('NFKC').toLowerCase().replace(/[\s。.]+$/gu, '');
+    return JSON.stringify([time, place, content || { id: row.id }]);
+}
+
+// Local overrides for read-only experiences imported from old summaries.
+export function normalizeHiddenExperienceIds(value, strict = false) {
+    if (value === undefined) return [];
+    if (!Array.isArray(value) || !value.every(idOf)) {
+        if (strict) throw Error('旧版经历的隐藏标记须为稳定 id 数组');
+        return [];
+    }
+    return [...new Set(value.map(idOf))];
+}
 
 // The ledger owns these rows. A model supplies a local id, never a source round,
 // a quotation, or a second person's account of the same incident.

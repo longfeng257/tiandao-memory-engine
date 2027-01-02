@@ -5,6 +5,7 @@ import { createEmptyMemoryData, DEFAULT_SETTINGS, summarizeSingleTurn, rollbackM
 import { createMemoryBackup, parseMemoryBackup } from '../memory-backup.js';
 import { buildChatHistoryReplacement } from '../history-builder.js';
 import { buildLiveArchiveSource } from '../live-archive.js';
+import { bindCharacterArchive, characterRelations } from '../character-archive.js';
 
 const note = (extra = {}) => ({ from: '阿绫', to: '沈舟', fromKey: '阿绫', toKey: '沈舟', kind: 'debt', topic: '铜印',
     status: 'active', visibility: 'public', knownBy: ['阿绫', '沈舟'], evidence: '阿绫当众向沈舟借走铜印。', ...extra });
@@ -55,6 +56,27 @@ test('同一经历收窄知情范围后不回退旧的公开版本，旧时点�
     assert.equal(recallRelationships(index, query, { viewerIds: ['维安诺'] })[0].note.time, key.time);
     const [row] = projectRelationships(index, '维安诺')[0].interaction;
     assert.deepEqual(row.states.map(s => s.audience.visibility), ['public', 'limited']);
+    assert.equal(row.states[0].audienceChanged, true);
+});
+
+test('同一知情范围的换序、别名和本人不增加历史，真实变化只标在旧版并保留每版称谓', () => {
+    const people = { ...characters, 秦伯: { canonicalName: '秦章' }, 林舟: {} };
+    const original = { ...summary(friend, '托他保管钥匙'), visibility: 'limited', knownBy: ['秦章', '林舟'] };
+    const repeated = { ...original, knownBy: ['林舟', '绫姑娘', '秦伯', '阿绫'] };
+    const changed = { ...original, knownBy: ['林舟'] };
+    const archive = [entry(1, original), entry(2, repeated), entry(3, changed), entry(4, { ...changed, state: '仍保留一把备用钥匙' })];
+    const before = structuredClone(archive);
+    const rows = projectRelationships(buildRelationshipIndex(archive, people), '阿绫', { includeRecords: true });
+    const { states } = rows[0].private[0];
+    assert.deepEqual(states.map(state => state.record.sourceId), ['L0_2', 'L0_3', 'L0_4']);
+    assert.equal(states[0].record.note, repeated);
+    assert.deepEqual(states[0].audience.knownBy, repeated.knownBy);
+    assert.deepEqual(states.map(state => !!state.audienceChanged), [true, false, false]);
+    const { content } = characterRelations('阿绫', people, rows, [], true, () => '');
+    assert.match(content, /此前记录 · 2 条[\s\S]*另有林舟、秦伯知情[\s\S]*知情范围有变/);
+    assert.equal(content.match(/知情范围有变/g).length, 1);
+    assert.doesNotMatch(content, /秦章|绫姑娘|刚刚得知|不再知情/);
+    assert.deepEqual(archive, before);
 });
 
 test('写入排除日常提醒，保留有后果的互动，模型无法自行锁定分类', () => {
@@ -112,6 +134,14 @@ test('纪念日校验和周年触发共用日期规则，保留原写法且不�
         assert.deepEqual(normalizeRelationNotes([anniversary(time)], { characters: cast, fromModel: true }), [], time);
     }
     assert.deepEqual(recall('2028 年 4 月 3 号', '2027-04-03', '维安诺庆祝周年'), []);
+    for (const suffix of ['日', '号', ' 号']) {
+        assert.deepEqual(recall('2028年4月3号', '2027年4月3' + suffix, '维安诺庆祝周年'), []);
+        assert.equal(recall('2028年4月3号', '2029年4月3' + suffix).length, 1);
+        assert.deepEqual(recall('2028年4月3日21:00', '2028年4月3' + suffix + '20:59', '维安诺庆祝周年'), []);
+    }
+    assert.deepEqual(recall('第3天', '第二日', '维安诺庆祝周年'), []);
+    assert.equal(recall('第3天', '第三日', '维安诺庆祝周年').length, 1);
+    assert.deepEqual(recall('4月3日', '教历三年4月3号'), []);
     assert.deepEqual(recall('2026-04-03T21:00', '2026-04-03 20:59', '维安诺庆祝周年'), []);
     assert.equal(recall('2月29号', '2028-02-29').length, 1);
     assert.deepEqual(recall('2月29号', '2027-02-28'), []);
@@ -121,6 +151,42 @@ test('纪念日校验和周年触发共用日期规则，保留原写法且不�
         assert.deepEqual(recall(time, '2027-01-02'), []);
         assert.equal(recall(time, '2027-01-02', '维安诺庆祝周年')[0]?.note.time, time);
     }
+});
+
+test('纪念日只链接同方向唯一可见的相处经历，不跨人物、反向、已结束的记录或归档边界', () => {
+    const anniversary = { ...staff, kind: 'anniversary', topic: '初遇Ａ', time: '4月3号', state: '初遇纪念日' };
+    const meeting = { ...staff, kind: 'interaction', topic: '初遇a', state: '在南门相识' };
+    const source = entry(1, anniversary, { ...meeting, to: '苏晚' }, { ...meeting, from: staff.to, to: staff.from });
+    const project = (note, generationEnd = 3) => projectRelationships(buildRelationshipIndex([source, entry(2, note)], cast,
+        { generationEnd }), staff.from, { includeRecords: true });
+    const render = rows => characterRelations(staff.from, cast, rows, [], true, () => '').content;
+    const rows = project(meeting);
+    const content = render(rows);
+    assert.equal(content.match(/data-contact-interaction=/g).length, 1);
+    assert.match(content, /data-interaction-id="1" tabindex="-1"[\s\S]*在南门相识/);
+    assert.match(content, /data-contact-interaction="1">查看相处经历/);
+    for (const absent of [project(meeting, 1), project({ ...meeting, status: 'ended' }), project({ ...meeting, state: '原文：不应展示' })]) {
+        assert.doesNotMatch(render(absent), /data-contact-interaction|data-interaction-id|不应展示/);
+    }
+    rows[0].interaction.push({ ...rows[0].interaction[0] });
+    assert.doesNotMatch(render(rows), /data-contact-interaction|data-interaction-id/);
+});
+
+test('纪念日跳转仅在本对象内展开相处经历并定位到对应事项', () => {
+    const clicks = [], group = { open: false }, actions = [];
+    const target = { dataset: { interactionId: '2' }, closest: () => group,
+        focus: () => actions.push('focus'), scrollIntoView: () => actions.push('scroll') };
+    const edge = { querySelectorAll: () => [{ dataset: { interactionId: '1' } }, target] };
+    const picker = { addEventListener() {}, querySelector: () => picker };
+    const root = { closest: () => picker, addEventListener(type, fn) { if (type === 'click') clicks.push(fn); } };
+    bindCharacterArchive(root);
+    const button = { dataset: { contactInteraction: '2' }, closest: selector => {
+        if (selector === '[data-ledger-card]') return {};
+        return selector === '[data-towards]' ? edge : null;
+    } };
+    for (const fn of clicks) fn({ target: { closest: () => button } });
+    assert.ok(group.open);
+    assert.deepEqual(actions, ['focus', 'scroll']);
 });
 
 test('outgoing lookup uses stable subject keys, includes empty ledger people and never mirrors a note', () => {

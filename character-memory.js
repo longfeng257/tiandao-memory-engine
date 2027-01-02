@@ -1,6 +1,6 @@
 import { advanceGrowth, growthSituationMatches, growthSource, independentGrowth, isPrivateGrowth, safeGrowthCue } from './growth-continuity.js';
 import { normalizeStateVariables } from './state-variables.js';
-import { characterKnowledge, mergeDetailsAndVariables, normalizeDetails, statusPaths } from './character-details.js';
+import { characterKnowledge, mergeDetailsAndVariables, normalizeDetails, normalizeHiddenExperienceIds, statusPaths } from './character-details.js';
 export { characterKnowledge } from './character-details.js';
 
 // Character continuity is stored with the branch ledger, never written into cards or presets.
@@ -281,6 +281,8 @@ export function normalizeCharacterMemory(info = {}, { strict = false, maxGrowthE
         if (rows.length) result[field] = rows;
     }
     if (stored) {
+        const hidden = normalizeHiddenExperienceIds(info.hiddenExperienceIds, strict);
+        if (hidden.length) result.hiddenExperienceIds = hidden;
         const paths = statusPaths(info.statusVariablePaths, result.variables, strict);
         if (paths.length) result.statusVariablePaths = paths;
     }
@@ -409,7 +411,9 @@ export function formatGrowthTimeline(info = {}, characters = {}, { includeRecord
         // Newest first within an aspect also resolves ties for legacy / unknown rounds.
         for (const point of [entry, ...(entry.history || []).slice().reverse()]) {
             if (point.phase === 'tentative') continue;
-            rows.push({ label, ...(includeRecords ? { entry, point } : {}), before: point.before || '', state: growthState(point), trigger: point.trigger || '',
+            // Older growth records may describe a baseline without establishing a transition.
+            const onTimeline = Boolean(point.turningPoint || point.phase === 'stable' || (point.before && point.before !== point.state));
+            rows.push({ label, ...(includeRecords ? { entry, point, onTimeline } : {}), before: point.before || '', state: growthState(point), trigger: point.trigger || '',
                 time: point.time || '', place: point.place || '', sourceRound: point.sourceRound });
         }
     }

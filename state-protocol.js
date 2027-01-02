@@ -106,10 +106,13 @@ export const CURRENT_CHARACTER_STATE_RULES = [
     '穿戴和卸下记录均用“衣服名：介绍”，每件一项，wear 按顿号分隔，例如“白衬衫：袖口卷起、黑裤：裤脚沾泥”。同一件衣物沿用稳定名称，颜色、编号、所有者等实物差异保留在名称中。卸下记录如“黑外套：搭在椅背”，介绍写最新位置、持有人或状态，不用括号追加介绍或已脱下标签。穿脱、转交和重穿要在 wear 与卸下记录中反映本段结束时的最终结果，不能同时把同件物品写为已穿和已脱。',
 ].join('\n');
 
+export const PROMISE_RULE = '约定用 promiseType 区分 unilateral（一方答应另一方）、mutual（双方互相答应）、joint（大家约好一起做，列入 participantIds，不设对象）。ownerId 填谁来做或谁答应的，counterpartyIds 列明确答应了谁。双方互相答应时分别填两边的人物键。谁来做、和谁约的或类型不明就留空，不能从名单顺序或视角推断。只列对象不代表知情。participantIds 列其余当事人，含明确知道约定的对象。旁听者只列 awareIds。text 写清谁为谁做什么，双方分工不同须分别写清。例：A 答应五点回来给 B 做饭，双方知情，只记一条 {"kind":"promise","promiseType":"unilateral","ownerId":"A","counterpartyIds":["B"],"participantIds":["B"],"text":"A 五点回来给 B 做饭","time":"五点"}。';
+
 export const TODO_RULES = [
-    '只记录已经说定且需要跨轮跟进的事项，未被接受的邀请、愿望和备选方案不收。每条有执行人和可判断的结果。kind 用 task（工作、比赛、委托等事件）或 promise（生活安排、长期承诺）。ownerId 是主责人物键，participantIds 只列共同参与者，awareIds 只列其他明确知情者，玩家不默认参与或知情。',
+    '只记录已经说定且需要跨轮跟进的事项，未被接受的邀请、愿望和备选方案不收。kind 用 task（工作、比赛、委托等事件）或 promise（生活安排、长期承诺）。玩家不默认参与或知情。',
+    PROMISE_RULE,
     'time 是执行时间，due 是期限，未明示留空。permanent 仅用于无期限的永久约定。routine=true 仅用于无须决定的日常安排，如普通例会。跳时不代替人物做决定，不编造结果。status 用 pending、completed、missed（明确失约）、cancelled，不另写 completed 布尔值。过期不能推断失约或取消。',
-    '改期、纠正、补通知或结算沿用原 id。变更安排用 planAwareIds，结算结果用 statusAwareIds，分别列出实际获知者的账本键，含已获知的主责人。变更当时全员已知才可省略对应数组。其余人沿用各自的旧信息。补通知始终列出新获知者，如甲私下改期写 planAwareIds=["甲"]，次日告知乙再写 planAwareIds=["乙"]。私下安排不进公共摘要。',
+    '改期、纠正、补通知或结算沿用原 id。变更安排用 planAwareIds，结算结果用 statusAwareIds，分别列出实际获知者的账本键。变更当时全员已知才可省略对应数组。其余人沿用各自的旧信息。只补类型或人物信息不代表补通知。补通知始终列出新获知者，如甲私下改期写 planAwareIds=["甲"]，次日告知乙再写 planAwareIds=["乙"]。私下安排不进公共摘要。',
 ].join('\n');
 
 export const GROWTH_FIELDS = { key: '该方面稳定名称', dimension: 'cognition', target: '', before: '变化前状态',
@@ -118,7 +121,8 @@ export const PERSONAL_FIELDS = {
     experiences: [{ id: '事件标识', time: '', place: '', body: '有持续影响的亲身遭遇或决定' }], experiencesRemove: [],
     knowledge: [{ id: '认知标识', time: '', place: '', body: '此人当时所知，听说或怀疑须注明' }], knowledgeRemove: [],
 };
-export const PLAN_FIELDS = { kind: 'task', status: 'pending', text: '已确定的事项', ownerId: '主责人物键', participantIds: [], awareIds: [], counterparty: '', time: '', due: '', permanent: false, routine: false };
+export const PLAN_FIELDS = { kind: 'task', status: 'pending', text: '已确定的事项', ownerId: '人物键，不明时留空',
+    participantIds: [], awareIds: [], promiseType: '', counterpartyIds: [], time: '', due: '', permanent: false, routine: false };
 
 export const STATE_VARIABLE_RULE = 'variables 仅记录本段正文或状态栏明确给出的人物状态值，按原键名、层级和类型写入变化后的值，可为数字、布尔、文本、数组或对象。无须固定字段，不猜测、不因人物离场而清零，不从对话态度推算好感，不将私密内容、脚本、MVU 更新指令或整张卡写入。关系数值按对象的账本人物键放在 variables.relationships 下，已有路径照旧。只写变化项，省略沿用，数组整项替换。仅明确失效时用 variablesRemove 删除，如 ["relationships.乙.好感"]，键名含点号时用分段数组。';
 

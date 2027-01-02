@@ -14,6 +14,8 @@ allowed.add("relationship-memory.js");
 allowed.add("world-story.js");
 allowed.add("widget-template.js");
 allowed.add("archive-view-ui.js");
+allowed.add("archive-frame.js");
+allowed.add("world-empty.js");
 for (const module of ["character-plans", "character-details", "todo-memory", "archive-cleanup", "ledger-cleanup", "memory-cleanup", "scene-memory", "narrative-memory", "narrative-view",
     "character-status-sync", "character-status", "character-events", "character-archive", "character-art", "character-empty", "character-timeline",
     "ledger-overview", "ledger-art", "world-delivery", "story-consequences", "scene-journeys", "clue-reminders",

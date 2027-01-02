@@ -8,7 +8,7 @@ import { buildLedgerOverview } from '../ledger-overview.js';
 import { characterExperiences } from '../character-events.js';
 import { characterKnowledge } from '../character-memory.js';
 import { buildCharacterPlans } from '../character-plans.js';
-import { canCheckTodo, sameTodoPlan, setTodoCompletion, todoForViewer, todoStatus } from '../todo-memory.js';
+import { canCheckTodo, describeTodo, sameTodoView, setTodoCompletion, todoForViewer, todoStatus } from '../todo-memory.js';
 import * as characterArchiveView from '../character-archive.js';
 import { bindMvuReader } from '../mvu-reader.js';
 import * as cleanup from '../memory-cleanup.js';
@@ -96,7 +96,7 @@ function harness({ renderTimeline = false, nativeSync = false, events = false } 
     installStorage(current);
     const scope = vm.createContext({
         buildLedgerOverview, ...characterArchiveView, bindMvuReader, characterExperiences, characterKnowledge, buildCharacterPlans,
-        canCheckTodo, sameTodoPlan, setTodoCompletion, todoForViewer, todoStatus,
+        canCheckTodo, describeTodo, sameTodoView, setTodoCompletion, todoForViewer, todoStatus,
         ...cleanup, ...engine, ...recovery, ...history, ...hostPrompt, ...stateProtocol, ...hostPersistence, ...visibility, ...bridge, ...memoryBackup, ...longTermMemory, ...factVectors, ...roleplayContext, ...archiveIndexCache, ...archiveRecords, ...liveArchive, ...world, ...evidence, createSummaryTaskGate, createDebouncedTask,
         window: {}, SillyTavern: { getContext: () => current },
         document: { getElementById: id => nodes.get(id) || null },
@@ -2078,7 +2078,7 @@ test("character growth shows editable transitions without quotes or round labels
         trigger: "询问新约定的条件", time: "第三日", evidence: "询问新约定的条件后才同意同行", sourceRound: 12,
     }];
     const html = h.api.buildLedgerHtml(memory);
-    const state = html.split('成长轨迹</h4>')[1].split('</section>')[0];
+    const state = html.split('data-fold="now:成长轨迹"')[1].split('</details>')[0];
     assert.equal(state.match(/class="sw-cast-entry"/g)?.length, 1);
     assert.match(state, /data-archive-field="growth"/);
     assert.match(state, /价值与动机 · 处理承诺\s+只凭感觉答应 → 先确认代价，再作承诺/);
@@ -2100,7 +2100,7 @@ test("character appearance renders body, action and wear on separate rows withou
     const before = structuredClone(memory.stateLedger);
     const html = h.api.buildLedgerHtml(memory);
     const fields = html.split('<div class="sw-ledger-fields">')[1];
-    assert.deepEqual([...fields.matchAll(/<div class="tiandao-char-prop"><b>([^<]+)<\/b> (.*?)<\/div>/g)].map(([, label, value]) =>
+    assert.deepEqual([...fields.matchAll(/<div class="tiandao-char-prop" data-status-field="(?:wear|body)"><b>([^<]+)<\/b> (.*?)<\/div>/g)].map(([, label, value]) =>
         [label, label === '当前穿着' ? [...value.matchAll(/class="tiandao-item-text">([^<]+)/g)].map(m => m[1]) : value.replace(/<\/?span>/g, '')]), [
         ['当前穿着', ['靛蓝外套：羊毛、双排扣', '灰色长裤：裤脚卷起，沾有泥点']], ['身体状态', '左前臂擦伤已包扎'],
     ]);
@@ -2211,6 +2211,40 @@ test("a revealed name is displayed while card actions keep their stable storage 
  assert.match(html,/别名\/称号: 戴面具的引路人/);
 });
 
+test('做饭约定在总览只占一项，人物页按自己的视角展示，同名换人和私下更改只点亮收到消息的人', () => {
+    const h = harness(), memory = h.current().chatMetadata.tiandao_memory;
+    const item = { ownerId: 'A', kind: 'promise', promiseType: 'unilateral', text: '五点回来做饭',
+        counterpartyIds: ['B'], participantIds: ['B','D'], awareIds: ['C'], time: '五点' };
+    memory.stateLedger.characters = { A: {}, B: { canonicalName: '林辰' }, C: {}, D: { canonicalName: '林辰' } };
+    function advance(roundNumber, patch) {
+        const ledger = engine.applyStateChanges(memory.stateLedger, { version: 1, baseRound: roundNumber - 1,
+            changes: { todosAdd: [{ id: 'meal', ...patch }] } }, roundNumber);
+        engine.recordStateLedger(memory, { roundNumber, endMessageId: roundNumber * 2 - 1 }, ledger);
+        const [overview, people] = h.api.buildLedgerHtml(memory).split('<section class="sw-ledger-characters"');
+        const card = id => people.split('data-ledger-card="' + id + '"')[1].split('data-ledger-card=')[0];
+        return { overview, card, changed: [...people.matchAll(/data-ledger-person="([^"]+)"[^>]*data-changed="true"/g)].map(m => m[1]) };
+    }
+    const first = advance(1, item);
+    assert.equal((first.overview.match(/data-ledger-task="meal"/g) || []).length, 1);
+    assert.match(first.overview, /A 答应 林辰（B） · 参与：林辰（D）/);
+    assert.match(first.card('A'), /我答应 B/);
+    assert.match(first.card('B'), /A 答应我/);
+    assert.match(first.card('D'), /我参与的/);
+    assert.doesNotMatch(first.card('C'), /做饭|data-plan-summary/);
+    const revised = advance(2, { counterpartyIds: ['D'], planAwareIds: ['A'] });
+    assert.deepEqual(revised.changed, ['A']);
+    assert.match(revised.overview, /约定对象：林辰（B） → 林辰（D）/);
+    assert.match(revised.card('A'), /我答应 D/);
+    assert.match(revised.card('B'), /A 答应我[\s\S]*此视角只读/);
+    assert.doesNotMatch(revised.card('B'), /A 答应 D|data-todo-id="meal"/);
+    assert.deepEqual(advance(3, { planAwareIds: ['D'] }).changed, ['D']);
+    const mutual = advance(4, { promiseType: 'mutual', planAwareIds: ['D'] });
+    assert.deepEqual(mutual.changed, ['D']);
+    assert.match(mutual.overview, /约定类型：一方答应 → 互相答应/);
+    assert.doesNotMatch(mutual.card('A'), /互相答应/);
+    assert.match(mutual.card('D'), /彼此答应的/);
+});
+
 test('人物名录按各自所见提示私下改期、取消和补通知，重复通知不再点亮', () => {
     const h = harness(), memory = h.current().chatMetadata.tiandao_memory;
     memory.stateLedger.characters.守卫 = { location: '城门', importance: 'supporting', importanceReason: '长期同行，负责护送旅人' };
@@ -2248,7 +2282,10 @@ test('尚未收到取消消息的人勾选共享事项不会改写结果或知�
     await h.api.updateTodoCompletion(item.id, true, '旅人');
     assert.deepEqual(memory.stateLedger.todosAndPromises, [item]);
     const cards = h.api.buildLedgerHtml(memory, undefined, { view: 'characters' });
-    assert.match(cards, /data-plan-summary="cancelled"[^>]*>[\s\S]*?data-todo-id="cancelled"(?! checked)/);
+    const viewer = cards.split('data-ledger-card="旅人"')[1].split('data-ledger-card=')[0];
+    assert.match(viewer, /data-plan-summary="cancelled"[\s\S]*?共同巡城[\s\S]*?此视角只读/);
+    assert.match(viewer, /data-plan-row="cancelled"[\s\S]*?此视角只读/);
+    assert.doesNotMatch(viewer, /data-todo-id="cancelled"|data-archive-action="(?:edit|delete)"/);
 });
 
 test("manual todo completion uses the state round when narrative summaries lag behind", async () => {
@@ -3455,7 +3492,7 @@ test('director overview stays global through selection, comparison and chat swit
 
     const guardOverview = h.api.buildLedgerHtml(memory).split('<section class="sw-ledger-characters"')[0];
     assert.match(guardOverview, /本轮变化 · 3/);
-    assert.match(guardOverview, /旅人私事[\s\S]*准备替换衣物[\s\S]*主责：阿斯塔[\s\S]*清晨议事/);
+    assert.match(guardOverview, /旅人私事[\s\S]*准备替换衣物[\s\S]*谁来做：阿斯塔[\s\S]*清晨议事/);
     assert.equal((guardOverview.match(/data-reorganize-round-state/g) || []).length, 0);
     ctx.name1 = '旁白';
     ctx.chat.forEach(message => { delete message.name; });

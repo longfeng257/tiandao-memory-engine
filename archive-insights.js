@@ -5,7 +5,7 @@ import { currentNarrativeRecord, narrativeGroups, stateHasEvidence } from './nar
 import { consequenceAvailable, consequenceStatus, consequenceTitle } from './story-consequences.js';
 import { buildPlaceAtlas, placeEventText, PLACE_KINDS } from './place-memory.js';
 import { buildRelationshipIndex, RELATION_KINDS } from './relationship-memory.js';
-import { isTodoActive, isTodoInvolved, normalizeTodoList, todoForViewer } from './todo-memory.js';
+import { describeTodo, isTodoActive, isTodoInvolved, normalizeTodoList, todoForViewer, todoKind, TODO_KINDS } from './todo-memory.js';
 import { compareTime, currentWorldThreads, worldEvolutionDetails, worldMessageVersions, worldStoryRecords, checkDelivery } from './world-story.js';
 import { deliveryLabels } from './world-delivery.js';
 import { compareStoryTime, parseStoryTime } from './story-clock.js';
@@ -104,8 +104,7 @@ function focus(memory, scene, index, atlas, groups, world) {
     }
     const reviews = [];
     for (const todo of normalizeTodoList(ledger.todosAndPromises).filter(isTodoActive)) {
-        const owners = [...new Set([todo.ownerId, ...(todo.participantIds || [])].filter(Boolean))];
-        reviews.push(editable('todo', { note: todo }, [join('待办', list(owners.map(id => nameOf(chars, id))), todo.counterparty),
+        reviews.push(editable('todo', { note: todo }, [join(TODO_KINDS[todoKind(todo)], describeTodo(todo).summary),
             todo.text, field('期限', todo.due)]));
     }
     for (const r of active) if (r.note.kind === 'clue') reviews.push(prefix(join('未解线索', r.note.name, r.note.topic), noteRow(r)));
@@ -244,10 +243,12 @@ function timeline(memory, person, index, atlas, groups, world) {
         }
         for (const { n, label, row } of growthRows(chars[active], chars, active)) cards.push({ n, ...card('成长与习惯', label, row) });
         for (const sourceNote of normalizeTodoList(memory.stateLedger?.todosAndPromises)) {
-            if (!isTodoInvolved(sourceNote, active)) continue;
             const note = todoForViewer(sourceNote, active);
-            const row = editable('todo', { note, sourceNote, viewerId: active }, [join(isTodoActive(note) ? '未完成' : '已结束', note.due)]);
-            cards.push({ n: note.sourceRound, ...card('约定', note.text, row) });
+            if (!isTodoInvolved(note, active)) continue;
+            const { perspective, caption } = describeTodo(note, active);
+            const row = editable('todo', { note, sourceNote, viewerId: active },
+                [join(isTodoActive(note) ? '未完成' : '已结束', note.due, note.time), join(perspective, caption)]);
+            cards.push({ n: note.sourceRound, ...card(TODO_KINDS[todoKind(note)], note.text, row) });
         }
     }
     cards.sort((a, b) => (a.n || Infinity) - (b.n || Infinity));
@@ -411,7 +412,7 @@ function checks(memory, index, atlas, world, groups) {
 
     for (const todo of normalizeTodoList(memory.stateLedger?.todosAndPromises).filter(isTodoActive)) {
         if (todo.sourceRound > 0 && cursor.round - todo.sourceRound >= 30) {
-            cards.push(card('长期未推进待办', join(round(todo.sourceRound), todo.ownerId && nameOf(chars, todo.ownerId)),
+            cards.push(card('长期未推进待办', join(round(todo.sourceRound), describeTodo(todo).summary),
                 todo.text, field('期限', todo.due)));
         }
     }

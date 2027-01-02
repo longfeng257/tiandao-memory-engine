@@ -170,7 +170,7 @@ export function buildWidgetMarkup() {
                     <section class="tiandao-story-operations" id="tiandao_characters_panel" role="tabpanel" aria-labelledby="tiandao_book_characters">
                         <dialog id="tiandao_character_picker" aria-label="人物名录">
                             <div class="sw-cast-row"><strong>人物名录</strong><button type="button" class="tiandao-btn" data-close-picker aria-label="关闭名录">关闭</button></div>
-                            <input id="tiandao_characters_search" type="search" class="tiandao-input tiandao-full-width" aria-label="搜索人物姓名或别名" aria-controls="tiandao_character_matches" placeholder="搜索人物姓名或别名" />
+                            <input id="tiandao_characters_search" type="search" class="tiandao-input tiandao-full-width" aria-label="搜索姓名、别名或地点" aria-controls="tiandao_character_matches" placeholder="搜索姓名、别名或地点" />
                             <div class="sw-cast-filters" role="group" aria-label="筛选人物">
                                 <button type="button" data-cast-filter="all" aria-pressed="true">全部</button>
                                 <button type="button" data-cast-filter="here" aria-pressed="false">在场</button>
@@ -203,7 +203,7 @@ export function buildWidgetMarkup() {
                     </section>
                     <section class="tiandao-story-operations" id="tiandao_world_panel" role="tabpanel" aria-labelledby="tiandao_book_world" hidden>
                         <h3 class="tiandao-book-heading"><span class="tiandao-sec-mark" aria-hidden="true"></span><span class="tiandao-sec-title">幕后支线</span></h3>
-                        <label class="tiandao-field-caption" for="tiandao_world_mode">剧情推进方式</label>
+                        <label id="tiandao_world_mode_label" class="tiandao-field-caption" for="tiandao_world_mode">剧情推进方式</label>
                         <select id="tiandao_world_mode" class="tiandao-select tiandao-full-width">
                             <option value="off">关闭剧情推进</option>
                             <option value="routine">日常自动推进 · 重大转折待审阅</option>

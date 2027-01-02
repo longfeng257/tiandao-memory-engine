@@ -1,22 +1,13 @@
 import { renderArchiveEmpty } from './archive-view-ui.js';
-import { renderArchiveTrim } from './character-empty.js';
+import { renderArchiveFrameDefs } from './archive-frame.js';
 
 const repeat = (n, fn) => Array.from({ length: n }, (_, i) => fn(i)).join('');
-
-function cornerDefs(theme) {
-    const { edge, motif } = renderArchiveTrim(theme, {
-        mark: '<use href="#sw-at-mark"/>',
-        trim: 'url(#sw-at-gold)',
-    });
-    return (`<g id="sw-at-mark">${motif}</g><g id="sw-at-edge" stroke-linecap="round" stroke-linejoin="round">${edge}</g>`)
-        .replaceAll('sw-meet-metal', 'sw-at-gold').replaceAll('sw-meet-purpleR', 'sw-at-lilac');
-}
 
 export function renderPlaceEmpty(enabled, progress, art) {
     const status = enabled && progress
         ? `<small role="status"><span>${progress.replaceAll('（', '</span><span>（')}</span></small>` : '';
     return renderArchiveEmpty({
-        subject: '地点', className: 'sw-place-blankwrap', art, corner: 'sw-at-edge',
+        subject: '地点', className: 'sw-place-blankwrap', art, frame: 'sw-at',
         description: '各地的变迁、要事与约定', disabledSetting: !enabled && '地点档案',
         status, helpId: 'tiandao_places_dialog', helpAttrs: ' data-place-action="rules"',
     });
@@ -40,7 +31,6 @@ function drawMap(theme, src) {
     return `<svg class="sw-at-print" viewBox="0 0 660 366" xmlns="http://www.w3.org/2000/svg" fill="none" stroke-linecap="round" stroke-linejoin="round" focusable="false" aria-hidden="true">
     <defs>
         <linearGradient id="sw-at-gold" x1=".2" y1=".12" x2=".8" y2=".86"><stop stop-color="#94612f"/><stop offset=".24" stop-color="#fff1b4"/><stop offset=".42" stop-color="#dc953f"/><stop offset=".64" stop-color="#ffedac"/><stop offset="1" stop-color="#ad692d"/></linearGradient>
-        <linearGradient id="sw-at-lilac" x2=".67" y2=".96"><stop stop-color="#f3e6ff"/><stop offset="1" stop-color="#9284db"/></linearGradient>
         <linearGradient id="sw-at-dawn" x2="0" y2="1"><stop stop-color="var(--at-sky)"/><stop offset=".75" stop-color="var(--at-sun)"/><stop offset="1" stop-color="#ffe6a7"/></linearGradient>
         <linearGradient id="sw-at-map" x2="0" y2="1"><stop stop-color="var(--at-paper)"/><stop offset=".63" stop-color="var(--at-shade)"/><stop offset="1" stop-color="var(--at-paper)"/></linearGradient>
         <linearGradient id="sw-at-fold"><stop stop-color="#653527" stop-opacity=".02"/><stop offset=".32" stop-color="#683524" stop-opacity=".18"/><stop offset=".34" stop-color="#fffced" stop-opacity=".55"/><stop offset=".5" stop-color="#fffced" stop-opacity=".02"/><stop offset=".66" stop-color="#fff9d9" stop-opacity=".5"/><stop offset=".67" stop-color="#91522b" stop-opacity=".18"/><stop offset="1" stop-color="#91522b" stop-opacity="0"/></linearGradient>
@@ -81,7 +71,7 @@ function drawMap(theme, src) {
         <mask id="sw-at-image-waves" maskUnits="userSpaceOnUse" x="10" y="150" width="218" height="173">
             <ellipse fill="url(#sw-at-fade)" cx="138" cy="246" rx="87" ry="52"/>
         </mask>
-        ${cornerDefs(theme)}
+        ${renderArchiveFrameDefs(theme, 'sw-at')}
     </defs>
     <ellipse cx="330" cy="307" rx="277" ry="39" fill="url(#sw-at-shadow)"/>
     <g stroke="var(--empty-foil)" stroke-width="1">

@@ -615,10 +615,10 @@ test('retrieval sources, shared embedding connection and index maintenance have 
 });
 
 test("character biography and inventory disclosures preserve their state independently", () => {
-    assert.match(indexSource, /const expandedCharacterCards = new Set\(\)/);
+    assert.match(characterSource, /state\(card\)\.summaryExpanded \?\? !narrow/);
     assert.match(indexSource, /const collapsedInventoryCards = new Set\(\)/);
     assert.match(characterSource, /data-char-toggle=.*aria-expanded=.*aria-controls=.*-bio"/);
-    assert.match(characterSource, /class="sw-cast-bio" .*expanded.*hidden/);
+    assert.match(characterSource, /class="sw-cast-side-extra" hidden/);
     assert.match(characterSource, /data-item-toggle="\$\{kind\}:\$\{html\(key\)\}"/);
     assert.match(characterSource, /class="tiandao-item-list" \$\{open \? '' : 'hidden'\}/);
     assert.match(indexSource, /const key = `\$\{getChatKey\(\)\}::\$\{itemToggle\.dataset\.itemToggle \|\| ""\}`/);
@@ -751,7 +751,8 @@ test("metadata saves have concrete fallbacks and failed destructive writes roll 
     assert.doesNotMatch(indexSource, /savers\.push\(\(\) => ctx\.saveMetadataDebounced\(\)\)/);
     assert.match(indexSource, /const result = await saveAndVerifyChatMetadata/);
     assert.match(indexSource, /async function saveReplacementMemory\(checkpoint, memory\)[\s\S]{0,600}metadata\.tiandao_memory = previousMemory/);
-    assert.match(indexSource, /async function saveCheckpointedEdit\(checkpoint, apply, rollback, \{ allowDetachedRollback = false \} = \{\}\)[\s\S]{0,1100}checkpoint\.rollback\(\)/);
+    assert.match(indexSource, /function captureMemoryRollbackGuard\(metadata, \{ allowDetachedRollback = false, allowAppendedMessages = false \} = \{\}\)/);
+    assert.match(indexSource, /async function saveCheckpointedEdit\(checkpoint, apply, rollback, rollbackOptions = \{\}\)[\s\S]{0,950}canRollback = captureMemoryRollbackGuard\(metadata, rollbackOptions\)[\s\S]{0,400}checkpoint\.rollback\(\)/);
     assert.match(indexSource, /await saveReplacementMemory\(checkpoint, createEmptyMemoryData\(\)\)/);
     assert.match(indexSource, /await saveReplacementMemory\(checkpoint, imported\.memory\)/);
 });
