@@ -21,7 +21,9 @@ function storyRow(value) {
     const legacyTitle = clean(value.chapter, 180);
     const raw = value.scene;
     const date = clean(raw?.date, 50), time = clean(raw?.time, 5), place = clean(raw?.place, 200), sky = clean(raw?.sky, 80);
-    const scene = date && place && sky && /^(?:[01]\d|2[0-3]):[0-5]\d$/.test(time) ? { date, time, place, sky } : null;
+    const stage = clean(raw?.stage, 100), countdown = clean(raw?.countdown, 160);
+    const scene = date && place && sky && /^(?:[01]\d|2[0-3]):[0-5]\d$/.test(time)
+        ? { date, time, place, sky, ...(stage ? { stage } : {}), ...(countdown ? { countdown } : {}) } : null;
     if (!legacyTitle && !scene) return null;
     const names = [...new Set(Array.isArray(value.names) ? value.names.filter(safe) : [])].slice(0, 100);
     return { round: value.round, ...(legacyTitle ? { chapter: legacyTitle } : {}), scene, names, avatar: names.includes(value.avatar) ? value.avatar : '',
@@ -211,7 +213,8 @@ function undoReverseCopies(chars, previous, identities, updates, applied, status
 // The caller supplies a detached, already validated ledger. Never parse a concatenation
 // of player messages and AI replies, or use a later reply when rebuilding an older range.
 export function syncCharacterStatus(ledger, previous, round, options = {}) {
-    delete ledger.statusStory;
+    const fillMissing = options.fillMissingPlayerScores === true;
+    if (!fillMissing) delete ledger.statusStory;
     if (!Number.isSafeInteger(round) || round < 1 || round <= (options.statusBaseRound || 0)) return;
     const batch = options.statusRounds || [{ round, statusText: options.statusText, statusAvatar: options.statusAvatar }];
     const replies = batch.filter(item => item.round > (options.statusBaseRound || 0) && item.round <= round
@@ -222,6 +225,7 @@ export function syncCharacterStatus(ledger, previous, round, options = {}) {
     const roster = Object.entries(chars).flatMap(([key, info]) => [key, info.canonicalName, ...(info.aliases || [])]);
     const primary = typeof options.primaryName === 'string' ? options.primaryName.trim() : '';
     const stories = [], updates = new Map(), unassigned = new Set();
+    const existingMetrics = new Map();
     function resolve(name, avatar) {
         if (!safe(name) || options.blocked?.(name)) return '';
         if (placeholder.test(name) && name !== avatar && !options.namesakes?.has(fold(name))
@@ -234,6 +238,7 @@ export function syncCharacterStatus(ledger, previous, round, options = {}) {
         const candidate = supplied || primary;
         const player = identities.get(fold(candidate));
         const offstage = item.offstage === true || options.offstage === true;
+        if (fillMissing && (!player || offstage)) continue;
         const avatar = player && (!placeholder.test(candidate) || playerLabel.test(candidate) || options.playerMode === 'player') ? candidate : '';
         const { rows, story } = readCharacterStatus(item.statusText, roster, { avatar, offstage, playerMode: options.playerMode,
             onUnassigned: offstage && !item.cutaway ? row => {
@@ -254,6 +259,19 @@ export function syncCharacterStatus(ledger, previous, round, options = {}) {
             const { from, to, label } = row;
             const path = variablePath(chars[from]?.variables, to, label);
             const old = readPath(chars[from]?.variables, path);
+            if (fillMissing) {
+                if (to !== player || old !== undefined || row.value === '待核') continue;
+                // An existing value may use an alias, a shortened metric or the legacy singular root.
+                if (!existingMetrics.has(from)) {
+                    const fields = new Set();
+                    for (const cell of relationshipCells(chars[from].variables || {})) {
+                        const target = identities.get(fold(cell.target));
+                        if (target) fields.add(direction(from, target, cell.label));
+                    }
+                    existingMetrics.set(from, fields);
+                }
+                if (existingMetrics.get(from).has(direction(from, player, label))) continue;
+            }
             // A status cell must never replace a subtree, or turn a scalar into a subtree.
             if (old === blocked || (old && typeof old === 'object')) continue;
             if (participants.size >= 100 && (!participants.has(from) || (to && !participants.has(to)))) continue;
@@ -263,7 +281,11 @@ export function syncCharacterStatus(ledger, previous, round, options = {}) {
             if (item.round < round && old !== row.value && old !== readPath(previous.characters?.[from]?.variables, path)) continue;
             updates.set(key, { ...row, path });
         }
-        if (!story) continue;
+        if (!story || fillMissing) continue;
+        for (const name of story.names) {
+            const key = resolve(name, avatar);
+            if (key && participants.size < 100) participants.add(key);
+        }
         if (player && story.avatar && Object.hasOwn(chars, player)) participants.add(player);
         const entry = storyRow({ scene: story.scene, offstage: story.offstage, focused: story.focused,
             names: [...participants], avatar: story.avatar ? player : '',
@@ -282,7 +304,7 @@ export function syncCharacterStatus(ledger, previous, round, options = {}) {
     const applied = new Set();
     for (const [from, { patch, paths }] of patches) {
         try {
-            chars[from].variables = mergeStateVariables(chars[from].variables, patch, [], identities);
+            chars[from].variables = mergeStateVariables(chars[from].variables, patch, [], fillMissing ? undefined : identities);
             const sources = statusPaths([...(chars[from].statusVariablePaths || []), ...paths], chars[from].variables);
             if (sources.length) chars[from].statusVariablePaths = sources;
             else delete chars[from].statusVariablePaths;
@@ -291,6 +313,7 @@ export function syncCharacterStatus(ledger, previous, round, options = {}) {
             // An optional extra field at the variable size limit must not fail a paid extraction.
         }
     }
+    if (fillMissing) return applied.size > 0;
     const corrected = options.relationshipMemory !== false
         && undoReverseCopies(chars, previous, identities, updates, applied, options.statusProse, unassigned);
     const latest = stories.pop();

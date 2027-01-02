@@ -541,6 +541,18 @@ export function buildWidgetMarkup() {
                                 <div id="tiandao_api_url_hint" class="tiandao-field-caption" style="margin:5px 0 0;">建议 HTTPS；HTTP 会明文传输 Key 与剧情内容。</div>
                             </div>
 
+                            <div class="tiandao-form-row">
+                                <label class="tiandao-field-label" for="tiandao_api_transport">连接方式</label>
+                                <select id="tiandao_api_transport" class="tiandao-select" aria-describedby="tiandao_api_transport_hint">
+                                    <option value="auto">自动（拉取时检测）</option>
+                                    <option value="tavern">酒馆后端</option>
+                                    <option value="direct">浏览器直连</option>
+                                </select>
+                            </div>
+                            <div id="tiandao_api_transport_hint" class="tiandao-field-caption">
+                                自动模式拉取列表时先直连。若改用酒馆后端成功，后续总结也由酒馆转发。仅在信任的酒馆上使用后端，Key 和请求内容会经过该服务器。后端不强制 JSON 格式。
+                            </div>
+
                             <div class="tiandao-input-block">
                                 <label class="tiandao-field-caption" for="tiandao_api_key">API Key</label>
                                 <div class="tiandao-input-wrapper">
@@ -629,7 +641,7 @@ export function buildWidgetMarkup() {
                                 <div class="tiandao-input-block">
                                     <label class="tiandao-field-caption" for="tiandao_emb_url">Embedding URL</label>
                                     <input id="tiandao_emb_url" type="text" class="tiandao-input" placeholder="https://api.siliconflow.cn/v1" aria-describedby="tiandao_emb_url_hint" />
-                                    <div id="tiandao_emb_url_hint" class="tiandao-field-caption">Base URL 或 /embeddings；建议 HTTPS。</div>
+                                    <div id="tiandao_emb_url_hint" class="tiandao-field-caption">Base URL 或 /embeddings。列表直连失败时会通过酒馆后端转发 Key 拉取，实际向量请求仍需直连。</div>
                                 </div>
                                 <div class="tiandao-input-block">
                                     <label class="tiandao-field-caption" for="tiandao_emb_key">Embedding API Key</label>

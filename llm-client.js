@@ -11,6 +11,8 @@ export const NON_RETRYABLE_COMPLETION_CODES = new Set([
     "STREAM_PARSE_ERROR",
     "STREAM_INCOMPLETE",
     "RESPONSE_TOO_LARGE",
+    "TAVERN_CONNECTION",
+    "API_ERROR_RESPONSE",
 ]);
 
 const jsonModeUnsupported = new Set();
@@ -46,6 +48,42 @@ export function createAbortError() {
 
 export function throwIfAborted(signal) {
     if (signal?.aborted) throw createAbortError();
+}
+
+// Use the same path for discovery, the connectivity test and actual requests.
+// Preserve provider subpaths and query parameters, even on full endpoint URLs.
+function apiBase(input) {
+    const url = String(input || '').trim().split('#', 1)[0];
+    const query = url.indexOf('?');
+    const path = (query < 0 ? url : url.slice(0, query)).replace(/\/+$/, '');
+    const base = path.replace(/(?<!\/)\/(?:chat\/completions|embeddings|models)$/iu, '');
+    return { base, query: query < 0 ? '' : url.slice(query) };
+}
+
+export function apiEndpoint(input, resource) {
+    const { base, query } = apiBase(input);
+    return base + '/' + resource + query;
+}
+
+export function apiTransport(value) {
+    return value === 'tavern' || value === 'direct' ? value : 'auto';
+}
+
+// Use ST's own OpenAI-compatible routes. A nonempty reverse_proxy makes ST
+// use this request's key instead of the host's configured chat credentials.
+export function tavernRequest(input, key, completion, context = globalThis.SillyTavern?.getContext?.()) {
+    const { base, query } = apiBase(input);
+    if (typeof context?.getRequestHeaders !== 'function' || !/^https?:\/\//iu.test(base) || query) return null;
+    let url;
+    try { url = new URL(base); } catch { return null; }
+    if (url.username || url.password) return null;
+    const headers = context.getRequestHeaders();
+    if (!headers) return null;
+    const body = { ...completion, chat_completion_source: 'openai', reverse_proxy: base, proxy_password: key };
+    return {
+        url: '/api/backends/chat-completions/' + (completion ? 'generate' : 'status'),
+        options: { method: 'POST', headers, body: JSON.stringify(body), redirect: 'error' },
+    };
 }
 
 /**
@@ -801,7 +839,7 @@ export async function callIndependentLLM(settings, messages, options = {}) {
 async function performIndependentLLM(settings, messages, options = {}) {
     const signal = options.signal || null;
     throwIfAborted(signal);
-    const baseUrl = (settings.apiUrl || "").trim().replace(/\/+$/, "");
+    const baseUrl = (settings.apiUrl || "").trim();
     if (!baseUrl) {
         throw new Error("未配置独立总结 API 地址 (API URL)");
     }
@@ -809,9 +847,8 @@ async function performIndependentLLM(settings, messages, options = {}) {
         throw new Error("未配置独立总结 API Key");
     }
 
-    const endpoint = baseUrl.endsWith("/chat/completions")
-        ? baseUrl
-        : `${baseUrl}/chat/completions`;
+    const endpoint = apiEndpoint(baseUrl, 'chat/completions');
+    const viaTavern = settings.apiTransport === 'tavern';
 
     const modelName = (settings.model || "").trim();
     if (!modelName) {
@@ -824,11 +861,12 @@ async function performIndependentLLM(settings, messages, options = {}) {
         messages: messages,
         temperature: normalizeTemperature(settings.temperature),
     };
-    const capabilityKey = `${endpoint}|${modelName}`;
+    const capabilityKey = `${viaTavern ? 'tavern' : 'direct'}|${endpoint}|${modelName}`;
     const jsonModeRequested = options.jsonMode === undefined
         ? settings.useJsonMode !== false
         : Boolean(options.jsonMode);
-    let useJsonMode = jsonModeRequested && !jsonModeUnsupported.has(capabilityKey);
+    // ST's OpenAI route constructs its own payload and does not pass response_format through.
+    let useJsonMode = !viaTavern && jsonModeRequested && !jsonModeUnsupported.has(capabilityKey);
     let useStreaming = (options.stream === undefined
         ? String(settings.streamMode || "non_stream") === "stream"
         : Boolean(options.stream))
@@ -838,7 +876,7 @@ async function performIndependentLLM(settings, messages, options = {}) {
         const payload = { ...body };
         if (useJsonMode) payload.response_format = { type: "json_object" };
         if (useStreaming) payload.stream = true;
-        return JSON.stringify(payload);
+        return payload;
     };
 
     const requestOptions = {
@@ -849,10 +887,21 @@ async function performIndependentLLM(settings, messages, options = {}) {
         },
     };
     const sendRequest = () => {
+        const payload = buildRequestBody();
+        if (viaTavern) {
+            const request = tavernRequest(baseUrl, settings.apiKey.trim(), payload);
+            if (!request) {
+                const error = new Error('酒馆后端不可用或地址含查询参数，请检查 API 地址或切换到浏览器直连');
+                error.code = 'TAVERN_CONNECTION';
+                throw error;
+            }
+            diagnostics.requests++;
+            return fetchWithTimeout(request.url, request.options, requestTimeoutMs, signal);
+        }
         diagnostics.requests++;
         return fetchWithTimeout(endpoint, {
             ...requestOptions,
-            body: buildRequestBody(),
+            body: JSON.stringify(payload),
         }, requestTimeoutMs, signal);
     };
 
@@ -933,6 +982,13 @@ async function performIndependentLLM(settings, messages, options = {}) {
             data = JSON.parse(responseText);
         } catch (_) {
             throw new Error("独立 API 返回了无法解析的响应体");
+        }
+        // ST can wrap an upstream refusal in an HTTP 200 response.
+        if (data?.error) {
+            const message = typeof data.error === 'string' ? data.error : data.error.message;
+            const error = new Error('独立 API 请求失败，' + maskSensitiveText(message || '渠道拒绝请求，请检查地址、Key 和模型', settings.apiKey).slice(0, 160));
+            error.code = 'API_ERROR_RESPONSE';
+            throw error;
         }
         result = getCompletionResult(data);
     }

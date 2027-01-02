@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import vm from "node:vm";
 import { readFileSync } from "node:fs";
 import { createSummaryTaskGate } from "../task-gate.js";
+import { apiEndpoint, apiTransport, tavernRequest, callIndependentLLM } from "../llm-client.js";
 
 // Exercise the widget's handlers without a host, DOM dependency, or network.
 const source = readFileSync(new URL("../index.js", import.meta.url), "utf8")
@@ -59,10 +60,10 @@ function harness() {
     }
     const scope = vm.createContext({
         document, window: { innerWidth: 1000, innerHeight: 720 }, Event, AbortController,
-        createSummaryTaskGate, settings, recordStatus: text => status.push(text),
+        createSummaryTaskGate, settings, apiEndpoint, apiTransport, tavernRequest, recordStatus: text => status.push(text),
         fetchWithTimeout: (url, options, _timeout, signal) => {
             const response = deferred();
-            lookups.push({ url, options, signal, ...response });
+            lookups.push({ url, options, signal, timeout: _timeout, ...response });
             return response.promise;
         },
         readResponseText: response => response.text(),
@@ -93,7 +94,7 @@ function harness() {
         nodes.set(id, el);
         return el;
     };
-    return { document, element, node, settings, status, lookups, completions, embeddingTests, ui: scope.ui };
+    return { document, element, node, settings, status, lookups, completions, embeddingTests, ui: scope.ui, host: scope.window };
 }
 
 test("tab arrows, Home/End and click keep one tab stop and exactly one panel visible", async () => {
@@ -360,4 +361,169 @@ test('main and nested tabs restore independent positions after layout clamps the
     assert.equal(body.scrollTop, 430);
     await settings[0].fire('click');
     assert.equal(body.scrollTop, 110);
+});
+
+const waitForLookup = () => new Promise(resolve => setImmediate(resolve));
+function mockLookup({ base = 'https://provider.invalid/v1/chat/completions/', route = 'auto', embedding = false } = {}) {
+    const h = harness();
+    h.host.getRequestHeaders = () => ({ 'Content-Type': 'application/json', 'X-CSRF-Token': 'test-csrf' });
+    const button = h.node(embedding ? 'tiandao_fetch_embedding_models_btn' : 'tiandao_fetch_models_btn');
+    const url = h.node(embedding ? 'tiandao_emb_url' : 'tiandao_api_url', base);
+    const key = h.node(embedding ? 'tiandao_emb_key' : 'tiandao_api_key', 'fixture-key');
+    const select = h.node('tiandao_api_transport', route);
+    Object.assign(h.settings, { apiTransport: route, apiUrl: base });
+    h.ui.bindModelLookups();
+    return { ...h, button, url, key, select };
+}
+
+for (const code of ['Failed to fetch', 'REQUEST_TIMEOUT', 'RESPONSE_TIMEOUT']) {
+    test('模型列表遇到 ' + code + ' 只尝试一次酒馆后端，成功后本次总结跟随连接方式', async () => {
+        const h = mockLookup();
+        const work = h.button.fire('click');
+        const first = h.lookups[0];
+        assert.equal(first.url, 'https://provider.invalid/v1/models');
+        assert.equal(first.options.headers['X-CSRF-Token'], undefined);
+        assert.equal(first.timeout, 8000);
+        const error = Object.assign(new TypeError('Failed to fetch fixture-key'), { code });
+        if (code === 'RESPONSE_TIMEOUT') first.resolve({ ok: true, text: async () => { throw error; } });
+        else first.reject(error);
+        await waitForLookup();
+        assert.equal(h.lookups.length, 2);
+        const second = h.lookups[1];
+        assert.equal(second.url, '/api/backends/chat-completions/status');
+        assert.equal(second.options.method, 'POST');
+        assert.equal(second.options.headers['X-CSRF-Token'], 'test-csrf');
+        assert.equal(second.options.headers.Authorization, undefined);
+        assert.equal(second.signal, first.signal);
+        assert.deepEqual(JSON.parse(second.options.body), {
+            chat_completion_source: 'openai', reverse_proxy: 'https://provider.invalid/v1', proxy_password: 'fixture-key',
+        });
+        second.resolve({ ok: true, text: () => JSON.stringify({ data: [{ id: 'model-a' }, { id: 'model-a' }, 'model-b'] }) });
+        await work;
+        assert.deepEqual(Array.from(h.ui.summaryModels()), ['model-a', 'model-b']);
+        assert.equal(h.select.value, 'tavern');
+        assert.equal(h.settings.apiTransport, 'tavern');
+        assert.match(h.status.at(-1), /酒馆后端已拉取 2 个模型/);
+        assert.doesNotMatch(h.status.join('\n'), /fixture-key|test-csrf/);
+    });
+}
+
+test('换 Key、换连接方式或切配置时取消后端拉取，忽略迟到的成功', async () => {
+    for (const field of ['key', 'select', 'profile']) {
+        const h = mockLookup();
+        const work = h.button.fire('click');
+        h.lookups[0].reject(new TypeError('Failed to fetch'));
+        await waitForLookup();
+        if (field === 'profile') h.ui.applyApiProfileToForm({ id: 'new', name: 'Test', apiUrl: h.url.value, apiKey: h.key.value });
+        else {
+            h[field].value = field === 'key' ? 'a-different-key' : 'direct';
+            await h[field].fire('change');
+        }
+        assert.equal(h.lookups[1].signal.aborted, true);
+        h.lookups[1].resolve({ ok: true, text: () => JSON.stringify(['stale-model']) });
+        await work;
+        assert.deepEqual(Array.from(h.ui.summaryModels()), []);
+        assert.notEqual(h.select.value, 'tavern');
+        assert.equal(h.settings.apiTransport, 'auto');
+    }
+});
+
+test('强制连接方式、酒馆 HTTP 200 错误体和鉴权失败不会触发多余的请求或暴露凭据', async () => {
+    for (const [route, reply, message] of [
+        ['direct', new TypeError('Failed to fetch fixture-key'), /浏览器直连失败/],
+        ['tavern', { ok: true, text: () => '{"error":true,"data":{"data":[]}}' }, /酒馆后端未能获取模型/],
+        ['tavern', { ok: false, status: 403 }, /酒馆后端 HTTP 403/],
+        ['auto', { ok: false, status: 401 }, /HTTP 401.*Key/],
+        ['auto', { ok: false, status: 429 }, /HTTP 429/],
+    ]) {
+        const h = mockLookup({ route });
+        const work = h.button.fire('click');
+        if (reply instanceof Error) h.lookups[0].reject(reply);
+        else h.lookups[0].resolve(reply);
+        await work;
+        assert.equal(h.lookups.length, 1);
+        assert.equal(h.settings.apiTransport, route);
+        assert.match(h.status.at(-1), message);
+        assert.doesNotMatch(h.status.join('\n'), /fixture-key|test-csrf/);
+    }
+});
+
+test('只填域名时仅在确认模型后补全 /v1，向量列表不会切换总结连接', async () => {
+    const h = mockLookup({ base: 'https://provider.invalid/', embedding: true });
+    const work = h.button.fire('click');
+    h.lookups[0].reject(new TypeError('Failed to fetch'));
+    await waitForLookup();
+    h.lookups[1].resolve({ ok: true, text: () => '{"error":true}' });
+    await waitForLookup();
+    assert.equal(h.url.value, 'https://provider.invalid/');
+    assert.equal(JSON.parse(h.lookups[2].options.body).reverse_proxy, 'https://provider.invalid/v1');
+    h.lookups[2].resolve({ ok: true, text: () => '{"models":[{"name":"e5-test"}]}' });
+    await work;
+    assert.deepEqual(Array.from(h.ui.embeddingModels()), ['e5-test']);
+    assert.equal(h.settings.embeddingApiUrl, 'https://provider.invalid/v1');
+    assert.equal(h.url.value, 'https://provider.invalid/v1');
+    assert.equal(h.settings.apiTransport, 'auto');
+});
+
+test('完整地址下保留渠道子路径与查询参数，浏览器直连成功无需请求酒馆', async () => {
+    const h = mockLookup({ base: 'https://provider.invalid/custom/api/v2/embeddings/?region=eu#local' });
+    const work = h.button.fire('click');
+    assert.equal(h.lookups[0].url, 'https://provider.invalid/custom/api/v2/models?region=eu');
+    h.lookups[0].resolve({ ok: true, text: () => '["model-a"]' });
+    await work;
+    assert.equal(h.settings.apiTransport, 'auto');
+    assert.equal(h.lookups.length, 1);
+});
+
+test('通过酒馆转发普通与流式总结，只给同源接口发送请求头和独立 Key，失败不换路重发', async t => {
+    const previous = globalThis.SillyTavern;
+    globalThis.SillyTavern = { getContext: () => ({ getRequestHeaders: () => ({ 'X-CSRF-Token': 'fixture' }) }) };
+    t.after(() => {
+        if (previous === undefined) delete globalThis.SillyTavern;
+        else globalThis.SillyTavern = previous;
+    });
+    const settings = { apiUrl: 'https://provider.invalid/path/v1/models', apiKey: 'fixture-key', model: 'model-a', apiTransport: 'tavern' };
+    const messages = [{ role: 'user', content: 'hello' }];
+    const calls = [];
+    t.mock.method(globalThis, 'fetch', async (url, options) => {
+        const payload = JSON.parse(options.body);
+        calls.push(payload);
+        assert.equal(url, '/api/backends/chat-completions/generate');
+        assert.equal(options.headers['X-CSRF-Token'], 'fixture');
+        assert.equal(options.redirect, 'error');
+        assert.equal(payload.reverse_proxy, 'https://provider.invalid/path/v1');
+        assert.equal(payload.proxy_password, 'fixture-key');
+        assert.equal(payload.chat_completion_source, 'openai');
+        assert.deepEqual(payload.messages, messages);
+        assert.equal(payload.model, 'model-a');
+        if (calls.length === 3) return Response.json({ error: { message: 'denied fixture-key' } });
+        if (calls.length === 4) throw new TypeError('Failed to fetch');
+        if (payload.stream) return new Response('data: {"choices":[{"delta":{"content":"stream ok"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n',
+            { headers: { 'Content-Type': 'text/event-stream' } });
+        return Response.json({ choices: [{ message: { content: 'ok' } }] });
+    });
+    assert.equal(await callIndependentLLM(settings, messages), 'ok');
+    assert.equal(await callIndependentLLM(settings, messages, { stream: true }), 'stream ok');
+    await assert.rejects(callIndependentLLM(settings, messages), error =>
+        error.code === 'API_ERROR_RESPONSE' && !error.message.includes('fixture-key'));
+    await assert.rejects(callIndependentLLM(settings, messages), /Failed to fetch/);
+    assert.equal(calls.length, 4);
+    for (const url of ['https://provider.invalid/v1?region=a', 'file:///example', '/relative/path']) {
+        await assert.rejects(callIndependentLLM({ ...settings, apiUrl: url }, messages), { code: 'TAVERN_CONNECTION' });
+    }
+    assert.equal(calls.length, 4);
+});
+
+test('自动模式未选酒馆时，直连保留查询参数、JSON 模式和调用者的 Key', async t => {
+    const settings = { apiUrl: 'https://provider.invalid/path/v1/models?region=eu', apiKey: 'fixture-key', model: 'model-b', apiTransport: 'auto' };
+    t.mock.method(globalThis, 'fetch', async (url, options) => {
+        assert.equal(url, 'https://provider.invalid/path/v1/chat/completions?region=eu');
+        assert.equal(options.headers.Authorization, 'Bearer fixture-key');
+        assert.equal(options.headers['X-CSRF-Token'], undefined);
+        const data = JSON.parse(options.body);
+        assert.equal(data.proxy_password, undefined);
+        assert.equal(data.response_format.type, 'json_object');
+        return Response.json({ choices: [{ message: { content: 'ok' } }] });
+    });
+    assert.equal(await callIndependentLLM(settings, [{ role: 'user', content: 'test' }]), 'ok');
 });

@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import vm from 'node:vm';
 import { readFileSync } from 'node:fs';
 import * as engine from '../memory-engine.js';
+import { stripStateUpdateMessage } from '../state-protocol.js';
 import { buildLedgerOverview } from '../ledger-overview.js';
 import { characterExperiences } from '../character-events.js';
 import { characterKnowledge } from '../character-memory.js';
@@ -56,7 +57,7 @@ function harness(count = 2) {
         createSummaryTaskGate, createDebouncedTask, createPromptTextReader, isSubstantiveStoryText, AbortController, structuredClone, setTimeout, clearTimeout, console,
         document: { getElementById: id => nodes.get(id) }, window: {}, SillyTavern: { getContext: () => current },
         confirm: text => { confirmations.push(text); return true; },
-        clearDryRunPrompts() {}, preparePromptHistory: chat => chat.map(message => ({ ...message })),
+        stripStateUpdateMessage, clearDryRunPrompts() {}, preparePromptHistory: chat => chat.map(message => ({ ...message })),
         loadHostPromptProcessor: async () => text => text,
         saveAndVerifyChatMetadata: async (_ctx, expected) => {
             saves++; if (failSave) return { status: 'unknown', reason: 'offline' };
@@ -94,6 +95,7 @@ function harness(count = 2) {
             resummarizeRoundInPlace, requestSummaryTaskStop, renderLongTermFacts, bindLongTermFactsUI,
             changeLongTermFact, registerMemoryEvents, memoryOperationBusy, bindSettingsUI, renderPlaceArchive, saveArchiveRecord, bindArchiveRecordUI, archiveRecordActions,
             renderNarrativeArchive, renderFactionArchive, renderCharacterArchive, renderWorldStory, changeWorldDecision, processSingleAiTurn, buildLedgerHtml,
+            restorePlayerScores, buildLedgerFreshnessHtml, getLedgerFreshness,
             pendingSaveCount: () => pendingSummarySaves.size + pendingStateSaves.size,
             confirm() { const ctx = getSTContext(); confirmedMemories.set(ctx.chatMetadata, clonePlainData(ctx.chatMetadata.tiandao_memory)); },
             invalidate() { invalidateActiveSummaryWork(); },
@@ -2149,4 +2151,61 @@ test('近况逐条编辑经历与知情，编辑和删除隐藏来源，保存�
     const loaded = engine.normalizeMemoryData(copy(memory));
     assert.equal(loaded.stateLedger.characters.小满.knowledge, undefined);
     assert.deepEqual(loaded.stateLedger.characters.小满.experiences, [{ ...event, body: '受托管理船厂' }]);
+});
+
+test('诊断页只补快照对应回复中的角色分数，写回快照并保留新楼层，重复操作不再保存', async t => {
+    const network = t.mock.method(globalThis, 'fetch', async () => { throw Error('不得请求模型'); });
+    for (const live of [true, false]) {
+        const h = harness(2), ctx = h.current(), memory = ctx.chatMetadata.tiandao_memory;
+        ctx.chat[0].name = '旅人';
+        ctx.chat[1].mes = '===SCENE_START===\n时间：9月5日 星期六 12:20\n地点：西区\n天气：晴\n人物：旅人、沈舟\n===SCENE_END===\n'
+            + '<chapter>第八节</chapter>\n『2026年9月5日｜12:20｜西区｜晴』\n『沈舟：❤️好感度 65｜💓心动值 0』\n正文。';
+        ctx.chat[3].mes = '沈舟：好感度 89';
+        const old = { time: '未知时间', characters: { 旅人: {}, 沈舟: {} }, todosAndPromises: [] };
+        if (live) engine.recordStateLedger(memory, { endMessageId: 1, roundNumber: 1 }, old);
+        else {
+            memory.archivePool = [{ id: 'one', level: 0, startMessageId: 0, endMessageId: 1,
+                roundRange: '1', text: '照旧。', postStateSnapshot: structuredClone(old) }];
+            memory.levels[0] = memory.archivePool.slice();
+            Object.assign(memory, { lastProcessedMessageId: 1, lastProcessedRound: 1, stateLedger: structuredClone(old) });
+        }
+        h.api.getChatMemory();
+        const html = h.api.buildLedgerFreshnessHtml(h.api.getLedgerFreshness(memory));
+        assert.match(html, /data-restore-player-scores[^>]*>补录第 1 轮/);
+        const savedChat = copy(ctx.chat);
+        await h.api.restorePlayerScores();
+        assert.match(h.status.at(-1), /已从第 1 轮补录/);
+        assert.deepEqual(ctx.chat, savedChat);
+        assert.equal(h.saves(), 1);
+        const restored = engine.normalizeMemoryData(copy(memory));
+        const ledger = engine.getStateLedgerAtMessage(restored, 1).ledger;
+        assert.deepEqual(ledger.characters.沈舟.variables.relationships.旅人, { 好感度: 65, 心动值: 0 });
+        assert.equal(ledger.characters.旅人.variables, undefined);
+        assert.equal(ledger.time, '未知时间');
+        assert.equal(engine.getStateLedgerCursor(restored).round, 1);
+        const page = h.api.buildLedgerHtml(memory, undefined, { view: 'characters' });
+        assert.match(page, /沈舟<\/span> → <strong>旅人<\/strong>/);
+        assert.match(page, /心动值<\/span><code>0<\/code>/);
+        await h.api.restorePlayerScores();
+        assert.match(h.status.at(-1), /没有可补录/);
+        assert.equal(h.saves(), 1);
+    }
+    assert.equal(network.mock.callCount(), 0);
+});
+
+test('补录无法确认保存时撤销操作，旁观、隐藏回复及快照错位不写入', async () => {
+    for (const reason of ['failed', 'observer', 'hidden', 'mismatch']) {
+        const h = harness(1), ctx = h.current(), memory = ctx.chatMetadata.tiandao_memory;
+        ctx.chat[1].mes = '『沈舟：好感 32』';
+        if (reason === 'hidden') ctx.chat[1].visibility = 'private';
+        if (reason === 'observer') memory.playerMode = 'observer';
+        if (reason === 'failed') h.fail(true);
+        engine.recordStateLedger(memory, { endMessageId: reason === 'mismatch' ? 2 : 1, roundNumber: 1 },
+            { characters: { 旅人: {}, 沈舟: {} } });
+        h.api.getChatMemory();
+        const before = copy(memory);
+        await h.api.restorePlayerScores();
+        assert.equal(h.saves(), reason === 'failed' ? 1 : 0, reason + ' ' + h.status.at(-1));
+        assert.deepEqual(copy(memory), before);
+    }
 });

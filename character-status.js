@@ -5,7 +5,7 @@ const HIDDEN_SECTIONS = new Set(['thinking', 'think', 'reasoning', 'private', 's
 const THINKING = new Set(['thinking', 'think', 'reasoning']);
 const RELATION = /(?:好感|心动|信任|信赖|亲密|戒备|警惕|敌意|亲近|爱意|依赖|忠诚|友好|厌恶|占有欲|羁绊)[度值]?|关系阶段|关系状态|关系|affection|favor(?:ability)?|trust|intimacy|rapport/iu;
 const PERSONAL = /体力值?|精力值?|体温|生命值?|健康值?|压力值?|专注度?|银两|声望|金钱|存款|金币|魔力值?|HP|MP/iu;
-const STATUS_HINT = new RegExp('『|' + RELATION.source + '|' + PERSONAL.source, 'iu');
+const STATUS_HINT = new RegExp('『|SCENE_START|' + RELATION.source + '|' + PERSONAL.source, 'iu');
 const STATUS_FIELD = new RegExp('^(' + RELATION.source + '|' + PERSONAL.source + ')', 'iu');
 const STAGE = /^(?:关系阶段|关系状态|关系)$/u;
 const EMOJI = /^(?:\p{Extended_Pictographic}\uFE0F?\s*)+/u;
@@ -91,6 +91,55 @@ function parseScene(parts) {
     if (!/^(?:.{1,32}年.{1,5}月.{1,5}日|\d{4}[-/.]\d{1,2}[-/.]\d{1,2})$/u.test(date)
         || !/^([01]\d|2[0-3]):[0-5]\d$/.test(time) || !place || !sky) return null;
     return { date, time, place, sky };
+}
+
+function sceneHeader(line) {
+    if (!line.startsWith('『') || !line.endsWith('』') || line.length > 1602) return;
+    const parts = line.slice(1, -1).split(/[|｜]/u).map(part => part.trim());
+    if (parts.length === 4 && /^\d{1,2}[:：]\d{2}$/u.test(parts[1])) return parseScene(parts);
+}
+
+// A card's scene block is separate from the preset's 『…』 rows. Consume only
+// complete, visible blocks so that an unrelated field cannot end a status run.
+function cardScenes(text) {
+    const scenes = [];
+    if (!/===SCENE_START===/iu.test(text)) return { text, scenes };
+    const lines = text.split('\n');
+    let start = -1;
+    for (let i = 0; i < lines.length; i++) {
+        const line = lines[i].trim();
+        if (line === '\u0001') start = -1;
+        if (/^\\?===SCENE_START===\\?$/iu.test(line)) start = i;
+        if (start < 0 || !/^\\?===SCENE_END===\\?$/iu.test(line)) continue;
+        const fields = new Map();
+        for (const row of lines.slice(start + 1, i)) {
+            const parts = row.match(/^\s*(时间|地点|天气|阶段|倒数|倒计时|人物)\s*[:：]\s*([^<>\u0000-\u001f]{1,1600})$/u);
+            if (parts) fields.set(parts[1], parts[2].trim());
+        }
+        const stamp = fields.get('时间')?.match(/^((?:\d{4}年)?\d{1,2}月\d{1,2}日|\d{4}[-/.]\d{1,2}[-/.]\d{1,2})\s*(?:(?:星期|周)[一二三四五六日天]\s*)?([01]?\d|2[0-3])[:：]([0-5]\d)$/u);
+        const place = fields.get('地点'), sky = fields.get('天气');
+        if (stamp && place && sky) {
+            const stage = fields.get('阶段'), countdown = fields.get('倒数') || fields.get('倒计时');
+            const scene = { date: stamp[1], time: stamp[2].padStart(2, '0') + ':' + stamp[3], place, sky,
+                ...(stage ? { stage } : {}), ...(countdown ? { countdown } : {}) };
+            const names = (fields.get('人物') || '').split(/[、，,|｜]/u).map(statusName).filter(Boolean);
+            scenes.push({ scene, names });
+        }
+        lines.fill('', start, i + 1);
+        lines[start] = '【状态栏】【/状态栏】';
+        start = -1;
+    }
+    return { text: lines.join('\n'), scenes };
+}
+
+function mergeScene(a, b) {
+    if (!a) return b;
+    const dateKey = date => date.replace(/[年/.]/gu, '-').replace('月', '-').replace(/日$/u, '').replace(/(^|-)0(?=\d)/gu, '$1');
+    const left = dateKey(a.date), right = dateKey(b.date);
+    const compatible = left === right || (/^\d{1,2}-\d{1,2}$/u.test(left) && right.endsWith('-' + left))
+        || (/^\d{1,2}-\d{1,2}$/u.test(right) && left.endsWith('-' + right));
+    if (!compatible || a.time !== b.time || a.place !== b.place || a.sky !== b.sky) return null;
+    return { ...a, ...b, date: left.length > right.length ? a.date : b.date };
 }
 
 // A plain row requires a roster match. The delimited preset may supply a
@@ -243,8 +292,9 @@ function statusTableRows(lines, roster, avatar) {
     return result;
 }
 
-// Only continuous status lines along the outside edges are eligible. If explicit
-// <content> tags exist, their entire contents are represented by the same boundary.
+// Plain fields must touch an outside edge. A second panel may be separated from
+// that edge by an unrelated widget. Only reopen an explicitly delimited panel
+// there, never free text or a name/field pair taken from the middle of the story.
 function edgeLines(text, roster, avatar) {
     const lines = statusTableRows(text.replace(/(【\/?状态栏】|『[^『』\u0001]{1,1600}』)/gu, '\n$1\n')
         .split('\n').map(s => s.trim()).filter(Boolean), roster, avatar);
@@ -267,7 +317,20 @@ function edgeLines(text, roster, avatar) {
     let start = 0, end = lines.length;
     while (start < end && (bar.has(start) || isStatus(lines[start]))) start = (bar.get(start) ?? start) + 1;
     while (end > start && (bar.has(end - 1) || isStatus(lines[end - 1]))) end = bar.get(end - 1) ?? end - 1;
-    return [lines.slice(0, start), lines.slice(end)];
+    const panels = [lines.slice(0, start)];
+    for (let i = start; i < end; i++) {
+        if (lines[i] === '【状态栏】' && bar.has(i)) {
+            panels.push(lines.slice(i, bar.get(i) + 1));
+            i = bar.get(i);
+        } else if (sceneHeader(lines[i])) {
+            const first = i;
+            while (i + 1 < end && /^『[^『』]{1,1600}』$/u.test(lines[i + 1])) i++;
+            const heading = statusPerspective(lines[first - 1] || '', roster, avatar);
+            panels.push(lines.slice(heading ? first - 1 : first, i + 1));
+        }
+    }
+    panels.push(lines.slice(end));
+    return panels;
 }
 
 /** Read a single reply, preserving numeric strings (including "0") and explicit unknowns. */
@@ -285,8 +348,23 @@ export function readCharacterStatus(text, names = [], { avatar = '', offstage = 
     avatar = offstage ? '' : statusName(avatar);
     const roster = [...new Set([...(Array.isArray(names) ? names : []), avatar].map(statusName).filter(Boolean))].sort((a, b) => b.length - a.length);
     const notes = new Set(), people = new Set(), records = new Map(), conflicts = new Set(), focus = new Set();
-    let scene = null, preset = false;
-    for (const lines of edgeLines(source.text, roster, avatar)) {
+    let scene = null, multipleScenes = false, preset = false;
+    function addScene(next) {
+        preset = true;
+        if (!next) { notes.add('场景日期、时间、地点或天气不完整。'); return; }
+        if (multipleScenes) return;
+        scene = mergeScene(scene, next);
+        if (!scene) {
+            multipleScenes = true;
+            notes.add('本条有多个场景，仅核对人物数值，不更新场景时间和地点。');
+        }
+    }
+    const panels = cardScenes(source.text);
+    for (const card of panels.scenes) {
+        addScene(card.scene);
+        for (const name of card.names) if (roster.includes(name)) people.add(name);
+    }
+    for (const lines of edgeLines(panels.text, roster, avatar)) {
         let scope = null, perspective;
         for (const line of lines) {
             if (AUXILIARY.test(line)) continue;
@@ -298,13 +376,9 @@ export function readCharacterStatus(text, names = [], { avatar = '', offstage = 
             }
             if (line.startsWith('『') && line.endsWith('』') && line.length <= 1602) {
                 scope = null;
-                const parts = line.slice(1, -1).split(/[|｜]/u).map(part => part.trim());
-                if (parts.length === 4 && /^\d{1,2}[:：]\d{2}$/u.test(parts[1])) {
-                    preset = true;
-                    const next = parseScene(parts);
-                    if (!next) { notes.add('场景日期、时间、地点或天气不完整。'); continue; }
-                    if (scene && JSON.stringify(scene) !== JSON.stringify(next)) return empty('多个场景混在同一条回复中，已跳过。');
-                    scene = next;
+                const next = sceneHeader(line);
+                if (next !== undefined) {
+                    addScene(next);
                 } else {
                     const item = parseStatusLine(line.slice(1, -1), null, roster, avatar, true, perspective);
                     if (!item) continue;
@@ -345,8 +419,8 @@ export function readCharacterStatus(text, names = [], { avatar = '', offstage = 
     }
     // Explicit relationship arrows can span different scenes. Only a solo header
     // or a single focused interaction identifies the people the header describes.
-    const focused = people.has(avatar) && (!rows.length || (people.size === 2 && focus.size === 1
+    const focused = people.has(avatar) && ((!rows.length && people.size === 1) || (people.size === 2 && focus.size === 1
         && rows.every(row => focus.has(row.from) && row.to === avatar)));
-    const story = preset ? { scene, names: [...people], avatar: people.has(avatar) ? avatar : '', offstage, focused } : null;
+    const story = preset && !multipleScenes ? { scene, names: [...people], avatar: people.has(avatar) ? avatar : '', offstage, focused } : null;
     return { rows, story, notes: [...notes] };
 }

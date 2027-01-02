@@ -2,6 +2,7 @@ import { cleanMessageText, isStoryMessage } from "./host-prompt.js";
 import { publicEvidenceText } from "./evidence-view.js";
 import {
     diagnostics,
+    apiEndpoint,
     createAbortError,
     throwIfAborted,
     fetchWithTimeout,
@@ -77,8 +78,7 @@ function normalizeEmbeddingVector(value) {
 }
 
 function embeddingEndpoint(settings) {
-    const base = String(settings.embeddingApiUrl || "").trim().replace(/\/+$/, "");
-    return base.endsWith("/embeddings") ? base : `${base}/embeddings`;
+    return apiEndpoint(settings.embeddingApiUrl, 'embeddings');
 }
 
 function snapshotEmbeddingSettings(settings) {

@@ -44,6 +44,7 @@ import {
 export {
     getRuntimeDiagnostics,
     resolveLlmRequestTimeoutMs,
+    apiEndpoint, apiTransport, tavernRequest,
     normalizeTemperature,
     fetchWithTimeout,
     readResponseText,
@@ -110,6 +111,7 @@ export const DEFAULT_SETTINGS = {
     // 独立总结 API 设置 (留空，由用户根据自身渠道填写，支持一键拉取模型)
     apiUrl: "",
     apiKey: "",
+    apiTransport: "auto", // 自动拉取优先直连，直连失败且酒馆验证成功后改用后端
     model: "",
     temperature: "",       // 留空时按 0.2 处理
     useJsonMode: true,     // 支持 response_format 的渠道优先使用 JSON 模式，不支持时自动回退
@@ -891,6 +893,18 @@ function finishLedger(previous, ledger, changes, sourceText, round, options) {
         }
     }
     return result;
+}
+
+// Repair only the current snapshot. No new characters, reverse writes or clock changes.
+export function fillMissingPlayerScores(ledger, turn, options) {
+    const context = playerContext({ ...options, statusRounds: [turn],
+        existingNames: characterNameIndex(ledger.characters) }, '', turn.round);
+    if (context.observer) return null;
+    const next = deepClone(ledger);
+    const changed = syncCharacterStatus(next, ledger, turn.round, {
+        ...options, ...context, fillMissingPlayerScores: true,
+    });
+    return changed ? next : null;
 }
 
 function localPlayerStatus(ledger, round, source, options) {

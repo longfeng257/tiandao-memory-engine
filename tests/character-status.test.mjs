@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readCharacterStatus } from '../character-status.js';
 import { applyStateChanges, mergeStateLedger, buildInjectedMemoryPrompt, extractStateChanges, summarizeSingleTurn,
-    createEmptyMemoryData, DEFAULT_SETTINGS, recordStateLedger, getStateLedgerAtMessage } from '../memory-engine.js';
+    createEmptyMemoryData, DEFAULT_SETTINGS, recordStateLedger, getStateLedgerAtMessage, fillMissingPlayerScores } from '../memory-engine.js';
 import { buildStateUpdateInstruction, readMainResponseState } from '../state-protocol.js';
 import { createMemoryBackup, parseMemoryBackup } from '../memory-backup.js';
 
@@ -310,4 +310,90 @@ test('三条状态写入路径使用同向规则，纠正模型反向数据后�
     assert.equal(relations(getStateLedgerAtMessage(restored, 1).ledger, '青禾'), undefined);
     assert.deepEqual(relations(getStateLedgerAtMessage(restored, 3).ledger, '青禾'), { 周洛羽: { 好感度: 3 } });
     assert.deepEqual(relations(getStateLedgerAtMessage(restored, 3).ledger, '周洛羽'), { 青禾: scores.周洛羽 });
+});
+
+const multiRoster = ['青禾', '沈舟', '林岚', '陆离', '陈桥'];
+const multiTop = "\\===SCENE_START===\\\n时间：9月5日 星期六 12:20\\\n地点：北港·渡口茶舍\\\n天气：晴，微风\\\n阶段：行程首日（准备出发）\\\n倒数：距渡轮启航还有1天\\\n人物：青禾、沈舟、林岚、陆离、陈桥\\\n\\===SCENE_END===\\\n\\\n\\<chapter>第02节 · 渡口\\</chapter>\\\n『2026年9月5日｜12:20｜北港·渡口茶舍｜晴，微风』\\\n『沈舟：❤️好感度 65｜💓心动值 0｜关系阶段：挚友』\\\n『林岚：❤️好感度 10｜💓心动值 0｜关系阶段：初识』\\\n『陆离：❤️好感度 10｜💓心动值 0｜关系阶段：初识』\\\n『陈桥：❤️好感度 0｜💓心动值 0｜关系阶段：初识』";
+const multiLedger = () => ({ time: '未知时间', characters: Object.fromEntries(multiRoster.map(name => [name, {}])) });
+const multiOptions = { statusAvatar: '青禾', primaryName: '后来人', playerMode: 'auto', relationshipMemory: true };
+
+test('卡内场景、预设关系栏和独立底栏逐栏读取，时间有无年份均不挡住四位角色', () => {
+    for (const top of [multiTop, multiTop.replaceAll('\\', ''), multiTop.replaceAll('\\\n', '\r\n')]) {
+        for (const bottom of ['<status>陈桥：体力 0</status>', '陈桥：体力 0', '『陈桥：体力 0』']) {
+            const statusText = top + '\n<content>众人在茶舍里落座。</content>\n' + bottom;
+            const next = write(multiLedger(), {}, { ...multiOptions, statusText });
+            assert.deepEqual(next.statusStory.scene, {
+                date: '2026年9月5日', time: '12:20', place: '北港·渡口茶舍', sky: '晴，微风',
+                stage: '行程首日（准备出发）', countdown: '距渡轮启航还有1天',
+            });
+            assert.equal(next.time, '2026年9月5日 12:20');
+            assert.deepEqual(new Set(next.statusStory.names), new Set(multiRoster));
+            assert.equal(next.statusStory.focused, false);
+            assert.equal(next.statusStory.avatar, '青禾');
+            for (const [i, name] of multiRoster.slice(1).entries()) {
+                assert.deepEqual(relations(next, name), {
+                    青禾: { 好感度: [65, 10, 10, 0][i], 心动值: 0, 关系阶段: i ? '初识' : '挚友' },
+                });
+            }
+            assert.equal(next.characters.陈桥.variables.体力, 0);
+            assert.equal(next.characters.青禾.variables, undefined);
+            assert.equal(next.characters.后来人, undefined);
+        }
+    }
+});
+
+test('多栏夹着陌生字段、分隔线或其他场景时仍处理独立关系，冲突只限同一字段', () => {
+    const other = '『2026年9月5日｜12:40｜校门口｜晴』';
+    const extra = '【天气栏】\n自定义标题\n---\n' + multiTop + '\n正文第一句。\n林岚：信任度 98\n正文第二句。';
+    const statusText = extra + '\n' + other + '\n『沈舟：好感度 67｜心动值 0』\n『陈桥→林岚：信任 9』';
+    const next = write(multiLedger(), {}, { ...multiOptions, statusText });
+    assert.equal(next.statusStory, undefined);
+    assert.equal(next.time, '未知时间');
+    assert.deepEqual(relations(next, '沈舟'), { 青禾: { 心动值: 0, 关系阶段: '挚友' } });
+    assert.deepEqual(relations(next, '林岚'), { 青禾: { 好感度: 10, 心动值: 0, 关系阶段: '初识' } });
+    assert.equal(relations(next, '陈桥').林岚.信任, 9);
+    assert.equal(relations(next, '陈桥').青禾.好感度, 0);
+    const disabled = write(multiLedger(), {}, { ...multiOptions, statusText: extra, relationshipMemory: false });
+    assert.deepEqual(relations(disabled, '沈舟'), { 青禾: { 好感度: 65, 心动值: 0 } });
+});
+
+test('卡内单栏可保留局部日期和在册人物，不凭名单建档、授予视角或猜年份', () => {
+    const statusText = multiTop.split('<chapter>')[0].replace('陈桥', '陈桥、其他人');
+    const next = write(multiLedger(), {}, { ...multiOptions, statusText });
+    assert.equal(next.time, '未知时间');
+    assert.equal(next.statusStory.scene.date, '9月5日');
+    assert.deepEqual(new Set(next.statusStory.names), new Set(multiRoster));
+    assert.equal(next.characters.其他人, undefined);
+    assert.equal(next.statusStory.focused, false);
+    assert.equal(next.characters.沈舟.variables, undefined);
+    for (const tag of ['think', 'private', 'script', 'content', 'pre', 'suwei_state', 'blockquote']) {
+        const result = readCharacterStatus('<' + tag + '>' + multiTop + '</' + tag + '>', multiRoster, { avatar: '青禾' });
+        assert.deepEqual(result.rows, []);
+        assert.equal(result.story, null);
+    }
+    const observed = write(multiLedger(), {}, { ...multiOptions, statusText: multiTop, playerMode: 'observer' });
+    assert.equal(observed.characters.沈舟.variables, undefined);
+});
+
+test('本地补录按当轮玩家填空，保留旧值、个人变量、反向关系、场景与时间，不向旁观者写入', () => {
+    const ledger = multiLedger();
+    ledger.characters.青禾.aliases = ['阿禾'];
+    ledger.characters.青禾.variables = { relationships: { 沈舟: { 好感度: 65 } } };
+    ledger.characters.沈舟.variables = { 体力: 88, relationship: { 阿禾: { 好感: 91 } } };
+    ledger.characters.林岚.variables = { relationships: { 青禾: { 好感度: 0 } } };
+    ledger.statusStory = { round: 1, scene: { time: '08:00' } };
+    const before = structuredClone(ledger);
+    const turn = { round: 1, statusAvatar: '阿禾', statusText: multiTop + '\n<status>沈舟：体力 4\n沈舟→陈桥：信任 2</status>' };
+    const next = fillMissingPlayerScores(ledger, turn, multiOptions);
+    assert.deepEqual(ledger, before);
+    assert.deepEqual(next.statusStory, before.statusStory);
+    assert.equal(next.time, '未知时间');
+    assert.deepEqual(next.characters.青禾, before.characters.青禾);
+    assert.deepEqual(next.characters.沈舟.variables, { 体力: 88, relationship: { 阿禾: { 好感: 91 } },
+        relationships: { 青禾: { 心动值: 0, 关系阶段: '挚友' } } });
+    assert.equal(relations(next, '林岚').青禾.好感度, 0);
+    assert.equal(relations(next, '陈桥').青禾.好感度, 0);
+    assert.equal(fillMissingPlayerScores(next, turn, multiOptions), null);
+    assert.equal(fillMissingPlayerScores(ledger, turn, { ...multiOptions, playerMode: 'observer' }), null);
+    assert.equal(fillMissingPlayerScores(ledger, { ...turn, statusAvatar: '其他人' }, multiOptions), null);
 });

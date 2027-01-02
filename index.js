@@ -9,7 +9,7 @@ import {
     MAX_SUMMARY_SAVE_CHARS,
     cleanMessageText,
     callIndependentLLM,
-    fetchWithTimeout,
+    fetchWithTimeout, apiEndpoint, apiTransport, tavernRequest,
     summarizeSingleTurn,
     resummarizePhase,
     rollbackMemoryFromMessageIndex,
@@ -29,7 +29,7 @@ import {
     collectPendingAiTurns,
     collectMissingAiTurns,
     cleanupPlaceholderCharacters,
-    resolvePlayerMode, isObserver, playerContext, readerFilter, castPatch,
+    resolvePlayerMode, isObserver, playerContext, readerFilter, castPatch, fillMissingPlayerScores,
     parseRoundRange,
     isAiReplyMessage,
     isActiveChatContext,
@@ -101,7 +101,7 @@ const PROMPT_KEY = "tiandao_memory_prompt";
 const LS_SETTINGS_KEY = "suwei_memory_settings_backup_v1";
 const MAX_FETCHED_MODELS = 500;
 const SENSITIVE_SETTING_KEYS = new Set(["apiKey", "embeddingApiKey"]);
-const API_PROFILE_FIELDS = ["apiUrl", "apiKey", "model", "temperature", "requestTimeoutSeconds", "streamMode", "useJsonMode"];
+const API_PROFILE_FIELDS = ["apiUrl", "apiKey", "apiTransport", "model", "temperature", "requestTimeoutSeconds", "streamMode", "useJsonMode"];
 
 // 运行时状态控制
 let isBackfilling = false;
@@ -786,6 +786,7 @@ function sanitizeApiProfiles(value) {
         for (const field of API_PROFILE_FIELDS) {
             profile[field] = field === "useJsonMode"
                 ? raw[field] !== false
+                : field === "apiTransport" ? apiTransport(raw[field])
                 : field === "streamMode"
                 ? (raw[field] === "stream" ? "stream" : "non_stream")
                 : field === "apiUrl" || field === "apiKey"
@@ -835,6 +836,7 @@ function getSettings() {
     s.activeApiProfileId = String(s.activeApiProfileId || "").slice(0, 200);
     s.apiUrl = String(s.apiUrl || "").slice(0, 2000);
     s.apiKey = String(s.apiKey || "").slice(0, 2000);
+    s.apiTransport = apiTransport(s.apiTransport);
     s.model = String(s.model || "").slice(0, 200);
     s.temperature = s.temperature === "" ? "" : normalizeTemperature(s.temperature);
     s.embeddingApiUrl = String(s.embeddingApiUrl || "").slice(0, 2000);
@@ -942,6 +944,7 @@ function applyApiProfileToForm(profile) {
     const bindings = {
         apiUrl: "tiandao_api_url",
         apiKey: "tiandao_api_key",
+        apiTransport: "tiandao_api_transport",
         model: "tiandao_model",
         temperature: "tiandao_temp",
         requestTimeoutSeconds: "tiandao_request_timeout",
@@ -953,6 +956,7 @@ function applyApiProfileToForm(profile) {
         if (!el) continue;
         const value = field === "streamMode"
             ? (profile[field] === "stream" ? "stream" : "non_stream")
+            : field === "apiTransport" ? apiTransport(profile[field])
             : (profile[field] ?? (field === "useJsonMode" ? true : ""));
         settings[field] = value;
         if (field === "useJsonMode") {
@@ -2704,6 +2708,44 @@ function enqueueLiveStateUpdates(chat, upToIndex, options = {}) {
     }, "状态同步");
 }
 
+async function restorePlayerScores() {
+    const ctx = getSTContext();
+    if (!canOrganizeStoryMemory()) return;
+    if (!isActiveChatContext(ctx) || memoryOperationBusy() || storyEditingKey || getPendingSummarySave()) {
+        updateStatusBar('请打开聊天，等待当前任务和保存完成后再补录。', true);
+        return;
+    }
+    const active = captureChatSaveIdentity(ctx, ctx.chatMetadata || window.chat_metadata);
+    try {
+        const memory = getChatMemory(), settings = getSettings();
+        const { round, endMessageId } = getStateLedgerCursor(memory);
+        const turn = getCachedRoundIndex(ctx.chat, settings.includeNativeHidden).aiTurns[round - 1];
+        if (!turn || turn.idx !== endMessageId || !isPublicSceneMessage(ctx.chat[endMessageId])) {
+            throw Error('没有与当前账本快照对应的公开回复，已保留原记录。');
+        }
+        const [source] = mainResponseStatuses(ctx.chat, [turn], settings);
+        const next = fillMissingPlayerScores(memory.stateLedger, source, {
+            playerMode: memory.playerMode, primaryName: ctx.name1, relationshipMemory: settings.relationshipMemory,
+        });
+        if (!next) {
+            updateStatusBar('第 ' + round + ' 轮没有可补录的缺失数值。请核对该轮状态栏、玩家署名和参与方式。');
+            return;
+        }
+        const before = clonePlainData(memory), draft = clonePlainData(memory);
+        draft.stateLedger = next;
+        if (!stampLatestL0StateSnapshot(draft)) throw Error('未找到可保存的状态快照。');
+        const latest = draft.archivePool.findLast(entry => entry.level === 0);
+        if (latest) draft.levels[0] = draft.levels[0].map(item => item.id === latest.id ? latest : item);
+        const checkpoint = checkpointBeforeChange('补录第 ' + round + ' 轮角色对玩家的数值', memory);
+        if (!checkpoint) return;
+        await saveCheckpointedEdit(checkpoint, () => overwriteMemoryData(memory, draft), () => overwriteMemoryData(memory, before));
+        if (active()) lastCharacterArchiveHtml = '';
+        await reportSavedMemoryChange(active, checkpoint, '已从第 ' + round + ' 轮补录缺失的角色对玩家数值，已有数值保持不变');
+    } catch (error) {
+        if (active()) updateStatusBar('补录失败，' + memoryOperationError(error), true);
+    }
+}
+
 async function reorganizeCurrentRoundState() {
     flushSettingInputs();
     if (!canOrganizeStoryMemory()) return false;
@@ -4023,16 +4065,70 @@ function setFetchedModelNames(names) {
     updateModelToggle("tiandao_model_toggle_btn", fetchedModelNames.length > 0);
 }
 
-function getModelsEndpoint(baseUrl) {
-    const normalized = String(baseUrl || "").trim().replace(/\/+$/, "");
-    if (normalized.endsWith("/models")) return normalized;
-    if (normalized.endsWith("/chat/completions")) {
-        return `${normalized.slice(0, -"/chat/completions".length)}/models`;
+// Only read-only model discovery can switch routes. Never replay a completion
+// on a second route after a network failure: the first one may already be billed.
+async function lookupModels({ baseUrl, apiKey, transport }, signal, isCurrent) {
+    const headers = apiKey ? { Authorization: 'Bearer ' + apiKey } : {};
+    const bases = /^https?:\/\/[^/?#]+$/iu.test(baseUrl) ? [baseUrl, baseUrl + '/v1'] : [baseUrl];
+    const routes = transport === 'auto' ? ['direct', 'tavern'] : [transport];
+    const failures = [];
+    for (const route of routes) {
+        const host = route === 'tavern';
+        const label = host ? '酒馆后端' : '浏览器直连';
+        for (const base of bases) {
+            if (!isCurrent()) return;
+            const request = host ? tavernRequest(base, apiKey, null, getSTContext())
+                : { url: apiEndpoint(base, 'models'), options: { method: 'GET', headers } };
+            if (!request) {
+                failures.push('酒馆后端不可用或地址含查询参数');
+                break;
+            }
+            if (failures.length) updateStatusBar('⏳ ' + failures.at(-1) + '，正在尝试' + label + (base !== baseUrl ? ' /v1' : '') + '…');
+            const timeout = !host && transport === 'auto' && getSTContext().getRequestHeaders ? 8000 : 30_000;
+            let response, data;
+            try {
+                response = await fetchWithTimeout(request.url, request.options, timeout, signal);
+                if (!isCurrent()) return;
+                if (response.ok) {
+                    const raw = await readResponseText(response, timeout, signal);
+                    if (!isCurrent()) return;
+                    data = JSON.parse(raw);
+                }
+            } catch (error) {
+                if (!isCurrent()) return;
+                if (error?.name === 'SyntaxError') {
+                    failures.push(label + '未返回有效 JSON');
+                    continue;
+                }
+                failures.push(label + (error?.code === 'REQUEST_TIMEOUT' || error?.code === 'RESPONSE_TIMEOUT'
+                    ? '超时' : '失败'));
+                break;
+            }
+            if (!response.ok) {
+                const reason = label + ' HTTP ' + response.status;
+                if (response.status === 401) throw Error(reason + '，认证失败，请检查 Key');
+                if (response.status === 429) throw Error(reason + '，请求过于频繁，请稍后重试');
+                failures.push(reason);
+                if ([404, 405].includes(response.status)) continue;
+                break;
+            }
+            if (data?.error) {
+                failures.push(label + '未能获取模型');
+                continue;
+            }
+            const raw = Array.isArray(data?.data) ? data.data : Array.isArray(data?.models) ? data.models
+                : Array.isArray(data) ? data : null;
+            if (!raw) {
+                failures.push(label + '未返回模型列表');
+                continue;
+            }
+            const names = raw.slice(0, MAX_FETCHED_MODELS).map(item =>
+                typeof item === 'string' ? item : (item?.id || item?.name || '')).filter(name => typeof name === 'string' && name.trim());
+            if (!names.length && base !== bases.at(-1)) continue;
+            return { names, base, route, label };
+        }
     }
-    if (normalized.endsWith("/embeddings")) {
-        return `${normalized.slice(0, -"/embeddings".length)}/models`;
-    }
-    return `${normalized}/models`;
+    throw Error([...new Set(failures)].join('，') + '。请核对地址、Key 和渠道的 /models 接口。');
 }
 
 function isEmbeddingModelName(name) {
@@ -4086,17 +4182,19 @@ function setFetchedEmbeddingModelNames(names) {
     refreshEmbeddingModelOptions();
 }
 
-function bindModelLookup({ buttonId, urlId, keyId, kind, missing, applyNames }) {
+function bindModelLookup({ buttonId, urlId, keyId, kind, missing, applyNames, transportId, urlSetting }) {
     const button = document.getElementById(buttonId);
     const urlInput = document.getElementById(urlId);
     const keyInput = document.getElementById(keyId);
+    const transportInput = transportId && document.getElementById(transportId);
     if (!button || !urlInput || !keyInput) return () => {};
 
     const readCredentials = () => ({
-        baseUrl: urlInput.value.trim().replace(/\/+$/, ""),
+        baseUrl: urlInput.value.trim().replace(/^(https?:\/\/[^/?#]+)\/+$/iu, '$1'),
         apiKey: keyInput.value.trim(),
+        transport: apiTransport(transportInput?.value),
     });
-    const sameCredentials = (a, b) => a.baseUrl === b.baseUrl && a.apiKey === b.apiKey;
+    const sameCredentials = (a, b) => a.baseUrl === b.baseUrl && a.apiKey === b.apiKey && a.transport === b.transport;
     let credentials = readCredentials();
     let active = null;
     const setBusy = busy => button.setAttribute("aria-disabled", String(busy));
@@ -4111,7 +4209,7 @@ function bindModelLookup({ buttonId, urlId, keyId, kind, missing, applyNames }) 
     const checkCredentials = () => {
         if (!sameCredentials(credentials, readCredentials())) invalidate();
     };
-    for (const input of [urlInput, keyInput]) {
+    for (const input of [urlInput, keyInput, transportInput].filter(Boolean)) {
         // 在输入时立即失效，不等待设置的防抖保存。
         input.addEventListener("input", checkCredentials);
         input.addEventListener("change", checkCredentials);
@@ -4135,23 +4233,25 @@ function bindModelLookup({ buttonId, urlId, keyId, kind, missing, applyNames }) 
         setBusy(true);
         try {
             updateStatusBar(`⏳ 正在拉取${kind}列表…`);
-            const headers = snapshot.apiKey ? { Authorization: `Bearer ${snapshot.apiKey}` } : {};
-            const response = await fetchWithTimeout(getModelsEndpoint(snapshot.baseUrl), { method: "GET", headers }, 20_000, request.signal);
-            if (!isCurrent()) return;
-            if (!response.ok) throw new Error(`HTTP ${response.status}`);
-            const responseText = await readResponseText(response, 20_000, request.signal);
-            if (!isCurrent()) return;
-            const data = JSON.parse(responseText);
-            const raw = Array.isArray(data?.data) ? data.data
-                : Array.isArray(data?.models) ? data.models
-                : Array.isArray(data) ? data : [];
-            const names = raw.slice(0, MAX_FETCHED_MODELS)
-                .map(item => typeof item === "string" ? item : (item?.id || item?.name || ""))
-                .filter(Boolean);
-            const { count, note = "" } = applyNames(names);
+            const result = await lookupModels(snapshot, request.signal, isCurrent);
+            if (!isCurrent() || !result) return;
+            const { count, note = "" } = applyNames(result.names);
             if (count) {
+                const changes = [];
+                if (result.base !== snapshot.baseUrl) {
+                    getSettings()[urlSetting] = urlInput.value = result.base;
+                    changes.push('已补全 /v1');
+                }
+                if (transportInput && result.route === 'tavern' && snapshot.transport === 'auto') {
+                    getSettings().apiTransport = transportInput.value = 'tavern';
+                    changes.push('总结已切换到酒馆后端');
+                }
+                if (changes.length) {
+                    credentials = readCredentials();
+                    saveSettings();
+                }
                 // 异步结果不弹出菜单、不改变当前键盘焦点。
-                updateStatusBar(`✅ 已拉取 ${count} 个${kind}，可用模型栏右侧按钮选择${note}`);
+                updateStatusBar(`✅ ${result.label}已拉取 ${count} 个${kind}${changes.map(text => '，' + text).join('')}，可用模型栏右侧按钮选择${note}`);
             } else {
                 updateStatusBar(`⚠️ 渠道未返回模型列表，请手动输入${kind}名称`, true);
             }
@@ -4172,6 +4272,8 @@ function bindModelLookups() {
         buttonId: "tiandao_fetch_models_btn",
         urlId: "tiandao_api_url",
         keyId: "tiandao_api_key",
+        transportId: "tiandao_api_transport",
+        urlSetting: "apiUrl",
         kind: "模型",
         missing: "❌ 请先填写 API 地址 (Base URL)",
         applyNames: names => {
@@ -4183,6 +4285,7 @@ function bindModelLookups() {
         buttonId: "tiandao_fetch_embedding_models_btn",
         urlId: "tiandao_emb_url",
         keyId: "tiandao_emb_key",
+        urlSetting: "embeddingApiUrl",
         kind: "向量模型",
         missing: "❌ 请先填写 Embedding URL",
         applyNames: names => {
@@ -4376,6 +4479,10 @@ function initFloatingWidget() {
         });
     }
     debugContent?.addEventListener("click", event => {
+        if (event.target.closest("[data-restore-player-scores]")) {
+            void restorePlayerScores();
+            return;
+        }
         if (event.target.closest("[data-reorganize-round-state]")) {
             void reorganizeCurrentRoundState();
             return;
@@ -5979,7 +6086,10 @@ function getLedgerFreshness(memoryData) {
     if (mode !== "with_summary") detail = detail.replace("账本将在 L0 总结成功并保存后更新", "账本将在回复完成后的状态同步成功并保存后更新")
         .replace("后续变化将在下一次 L0 总结成功并保存后更新", "后续变化将在下一次回复完成并同步成功后更新");
     if (memoryData.stateSync?.lastError) detail += " 状态同步失败：" + memoryData.stateSync.lastError.message;
-    return { snapshotRound, latestRound, pendingRounds, stale: stale || Boolean(memoryData.stateSync?.lastError), title, detail, mode, archiveProgress };
+    const story = memoryData.stateLedger?.statusStory;
+    const scene = story?.round === snapshotRound ? story.scene : null;
+    const sceneText = scene ? [scene.date + ' ' + scene.time, scene.place, scene.sky, scene.stage, scene.countdown].filter(Boolean).join(' · ') : '';
+    return { snapshotRound, latestRound, pendingRounds, stale: stale || Boolean(memoryData.stateSync?.lastError), title, detail, mode, archiveProgress, sceneText };
 }
 
 // The read view omits successful empty checks. Use the original L0 and live sources for coverage.
@@ -6039,9 +6149,13 @@ function buildLedgerFreshnessHtml(freshness, memoryBusy = false, showReorganize 
     return `<div class="tiandao-ledger-freshness${freshness.stale ? " is-stale" : ""}" role="status">
         <strong>${escapeHTML(freshness.title)}</strong>
         <span>${escapeHTML(freshness.detail)}</span>
+        ${freshness.sceneText ? '<span>状态栏 · ' + escapeHTML(freshness.sceneText) + '</span>' : ''}
         ${freshness.archiveProgress ? `<span>档案核验：${escapeHTML(freshness.archiveProgress)}</span>
             ${/校验失败/.test(freshness.archiveProgress) ? '<small class="tiandao-field-caption">档案核验失败表示该轮分类证据未通过校验，不等同于状态账本同步失败。可在诊断页重新梳理或按原文核对。</small>' : ''}` : ''}
         <div class="sw-ledger-actions">
+            ${showReorganize && freshness.snapshotRound > 0 ? '<button type="button" data-restore-player-scores class="tiandao-btn tiandao-btn-sm" '
+                + (memoryBusy ? 'disabled ' : '') + 'title="仅补齐账本对应回复中角色指向玩家的缺项，保留已有数值">补录第 '
+                + freshness.snapshotRound + ' 轮关系数值（本地）</button>' : ''}
             ${canRetry ? `<button type="button" data-retry-state class="tiandao-btn tiandao-btn-sm" ${memoryBusy ? "disabled" : ""}>${freshness.mode === "main_response" ? "重新读取正文状态（不调用 API）" : "同步状态（调用 API）"}</button>` : ""}
             ${canReorganize ? `<button type="button" data-reorganize-round-state class="tiandao-btn tiandao-btn-sm" ${memoryBusy ? "disabled" : ""} title="${freshness.mode === "main_response" ? "重新解析本轮回复中的状态区块，不改动剧情总结" : "基于上一轮状态快照重新提取本轮状态账本，不改动剧情总结"}">重新整理本轮状态</button>` : ""}
         </div>
@@ -7674,7 +7788,7 @@ function bindApiTest() {
     if (!button) return;
     const label = button.querySelector("span");
     const idleLabel = label?.textContent;
-    const requestFields = ["tiandao_api_url", "tiandao_api_key", "tiandao_model", "tiandao_temp", "tiandao_stream_mode"];
+    const requestFields = ["tiandao_api_url", "tiandao_api_key", "tiandao_api_transport", "tiandao_model", "tiandao_temp", "tiandao_stream_mode"];
     const readInputs = () => requestFields.map(id => document.getElementById(id)?.value.trim());
     let inFlight = false;
     button.addEventListener("click", async () => {
@@ -7694,6 +7808,7 @@ function bindApiTest() {
                 [{ role: "user", content: "请仅回复“连接成功”四个字。" }],
                 { jsonMode: false, timeoutMs: 120_000 },
             );
+            if (!result?.trim()) throw Error('渠道未返回模型回复，请检查模型名称和连接方式');
             if (isCurrent()) updateStatusBar(`✅ API 测试通过！模型回复: ${result.slice(0, 30)}`);
         } catch (error) {
             if (isCurrent()) updateStatusBar(`❌ API 连接失败: ${error.message}`, true);
@@ -7951,6 +8066,7 @@ function bindSettingsUI() {
 
     bindInput("tiandao_api_url", "apiUrl");
     bindInput("tiandao_api_key", "apiKey");
+    bindInput("tiandao_api_transport", "apiTransport");
     bindInput("tiandao_model", "model");
     bindInput("tiandao_temp", "temperature", true);
     bindInput("tiandao_request_timeout", "requestTimeoutSeconds", true);

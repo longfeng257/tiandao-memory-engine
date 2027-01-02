@@ -378,8 +378,10 @@ test("manual ledger edits are stamped into the latest L0 state storage", () => {
 });
 
 test("model lists normalize full endpoint URLs and the launcher uses native keyboard activation", () => {
-    assert.match(indexSource, /function getModelsEndpoint\(baseUrl\)/);
-    assert.match(indexSource, /normalized\.endsWith\("\/chat\/completions"\)/);
+    assert.match(indexSource, /apiEndpoint\(base, 'models'\)/);
+    assert.match(indexSource, /id="tiandao_api_transport"/);
+    assert.match(indexSource, /bindInput\("tiandao_api_transport", "apiTransport"\)/);
+    assert.match(indexSource, /API_PROFILE_FIELDS = \[[^\]]*apiTransport/);
     assert.match(indexSource, /<button type="button" id="tiandao_widget_pill"[^>]*aria-haspopup="dialog"/);
     assert.doesNotMatch(indexSource, /pill\.addEventListener\("keydown"/);
     assert.match(indexSource, /pill\.addEventListener\("click", \(\) => setWidgetExpanded\(true\)\)/);
